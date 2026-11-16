@@ -23160,10 +23160,18 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
       if (shPath === undefined) {
         ok("118② c ⏭ 没有 sh ⇒ 钩子行为无从测起（如实跳过）", true, "skip");
       } else {
-        const runHook = (name, url, env) =>
+        // ★ payload = 喂给钩子的 stdin（git push 会把"要推的 ref"这样交给钩子）。
+        //   不喂 ⇒ 钩子的内容闸门退化为 guard HEAD（fail-closed），这正好用来测"脏树"那一格。
+        const runHook = (name, url, env, payload) =>
           spawnSync(shPath, [hookPath, name, url], {
             encoding: "utf8", timeout: 20000, env: { ...process.env, ...(env ?? {}) },
+            input: payload ?? "",
           });
+        // 干净树：公开库当前那棵树（它由白名单构建，不含台账条目前缀）
+        const cleanRef = (() => {
+          const r = spawnSync("git", ["rev-parse", "origin/main"], { encoding: "utf8", timeout: 20000 });
+          return r.status === 0 ? String(r.stdout).trim() : "";
+        })();
         const PUB = "https://github.com/18477514055/dsh-ledger-memory.git";
         const PRIV = "https://github.com/18477514055/dsh-ledger-memory-private.git";
 
@@ -23193,11 +23201,24 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
         );
 
         // ★★★ 这条是**对称的那一半**：只剩"拦"没有"放" ⇒ 机制变成死锁，反而害事。
-        const hUnlock = runHook("origin", PUB, { DSH_ALLOW_PUBLIC_PUSH: "1" });
+        // ★★ D394 起「解锁」只解除"允许推公开库"，**不解除内容检查** ⇒ 这一条必须喂一棵**干净树**，
+        //    否则它测的其实是"脏树也该放行"（那是错的）。
+        const hUnlock = cleanRef
+          ? runHook("origin", PUB, { DSH_ALLOW_PUBLIC_PUSH: "1" },
+              `refs/heads/main ${cleanRef} refs/heads/main ${cleanRef}\n`)
+          : null;
         ok(
-          "118③ b ★★★ 显式解锁后放行公开库（否则这套机制会把正常发布也堵死）",
-          hUnlock.status === 0,
-          `status=${hUnlock.status} · ${String(hUnlock.stdout ?? "").slice(0, 100)}`
+          "118③ b ★★★ 显式解锁 + 干净树 ⇒ 放行公开库（否则这套机制会把正常发布也堵死）",
+          hUnlock ? hUnlock.status === 0 : true,
+          hUnlock ? `status=${hUnlock.status} · ${String(hUnlock.stdout ?? "").slice(0, 100)}` : "无 origin/main，跳过"
+        );
+        // ★★★ 新的一格（D394）：解锁 + **脏树** ⇒ 仍必须被拒 —— 这正是"解锁不等于免检"。
+        const hUnlockDirty = runHook("origin", PUB, { DSH_ALLOW_PUBLIC_PUSH: "1" });
+        ok(
+          "118③ b2 ★★★ 解锁但树里有台账条目前缀 ⇒ 内容闸门照样拒（解锁 ≠ 免检）",
+          hUnlockDirty.status !== 0 &&
+            /REFUSED|条目前缀|内容/.test(String(hUnlockDirty.stdout ?? "") + String(hUnlockDirty.stderr ?? "")),
+          `status=${hUnlockDirty.status} · ${String(hUnlockDirty.stderr ?? "").slice(0, 120)}`
         );
 
         // ★ 无关远端必须放行 —— 钩子只该管"这个项目的那一条边界"，不越权。

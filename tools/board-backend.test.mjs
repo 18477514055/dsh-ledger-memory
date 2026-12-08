@@ -172,6 +172,31 @@ try {
   fs.appendFileSync(path.join(a.mem,'decisions','D1.md'),'\nFRESH EXTERNAL TEXT\n');
   const freshAfter=model.boardRead(a.root,'decisions','D1');
   check('request-local cache never hides subsequent external edits',()=>{assert.notEqual(freshBefore.etag,freshAfter.etag);assert.match(freshAfter.text,/FRESH EXTERNAL TEXT/);});
+  // ★ D396：`journal` / `principles` 是**可选**记忆面 —— 本项目没登记，是正常空状态，不是「读取失败」。
+  //   用户真机看到的就是这类项目在「流水」标签上被染成三处红字（顶部汇总 / 红框 / 底部说明）。
+  const optional = fixture("optional-faces", false);
+  delete optional.manifest.journal; delete optional.manifest.principles;
+  fs.writeFileSync(path.join(optional.root, ".dsh-ledger.json"), JSON.stringify(optional.manifest));
+  fs.unlinkSync(path.join(optional.mem, "JOURNAL.md")); fs.unlinkSync(path.join(optional.mem, "PRINCIPLES.md"));
+  board.rememberSessionRoot("optional-faces", optional.root);
+  r = await call("/board.json", { root: optional.root, kind: "journal" });
+  check("unregistered memory face is a neutral state, not a read failure", () => {
+    const jr = r.body.rows.find((x) => x.kind === "journal"); const pr = r.body.rows.find((x) => x.kind === "principles");
+    assert.equal(jr.unregistered, true); assert.equal(jr.unavailable, undefined); assert.equal(jr.count, 0);
+    assert.equal(pr.unregistered, true); assert.equal(pr.unavailable, undefined);
+    assert.equal(r.body.selected.ok, false); assert.equal(r.body.selected.unregistered, true);
+  });
+  r = await call("/search.json", { root: optional.root, q: "任何" });
+  check("unregistered faces are not reported as search errors", () => assert.equal((r.body.errors ?? []).length, 0));
+  const brokenFace = fixture("broken-face", false);
+  fs.unlinkSync(path.join(brokenFace.mem, "JOURNAL.md")); fs.mkdirSync(path.join(brokenFace.mem, "JOURNAL.md"));
+  board.rememberSessionRoot("broken-face", brokenFace.root);
+  r = await call("/board.json", { root: brokenFace.root, kind: "journal" });
+  check("a genuine read failure still reports unavailable", () => {
+    const jr = r.body.rows.find((x) => x.kind === "journal");
+    assert.equal(jr.unavailable, true); assert.equal(jr.unregistered, undefined);
+    assert.match(jr.reason, /非普通文件|拒绝读取/);
+  });
   console.log(`BOARD BACKEND: ${passed} passed, 0 failed`);
 } finally {
   board.flushBoardRootsStore(); installed.dispose(); server.closeAllConnections();

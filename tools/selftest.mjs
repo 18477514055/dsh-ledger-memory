@@ -962,7 +962,7 @@ section("情形 1：全新项目的检测与提示");
   // ★ 2026-10-10：新增 `ledger_lock`（把会话锁到某个项目目录）⇒ 13 → 14 个工具。
   // ★ 2026-10-11：新增 `ledger_recall`（把被压段的逐字原文按需读回，含 reasoning）
   //   ⇒ 14 → 15 个工具（承 D79：压缩后要能回溯原文，而不只是摘要）。
-    eq("注册了 22 个工具（D181 ledger_goals · D191 原则授权 · D192 经验教训 · D199 老文件迁移 · D202 多维索引 · **D299 ledger_extension**）", run.registeredTools.size, 22);
+    eq("注册了 23 个工具（D181 ledger_goals · D191 原则授权 · D192 经验教训 · D199 老文件迁移 · D202 多维索引 · **D299 ledger_extension** · **D399 ledger_search**）", run.registeredTools.size, 23);
   for (const n of [
     "ledger_status",
     "ledger_init",
@@ -1578,7 +1578,7 @@ section("情形 7：服务缺失与容错");
     console.log(`        apply 抛了：${e.message}`);
   }
   ok("没有 commands 服务时 apply 不抛错", !threw);
-  eq("没有 commands 时工具仍注册", run.registeredTools.size, 22);
+  eq("没有 commands 时工具仍注册", run.registeredTools.size, 23);
   rmrf(initedRoot);
 }
 
@@ -5964,15 +5964,16 @@ section("情形 27：官方设置面板");
     // ★★★★ 2026-10-13（D157/D158）：36 → **37**（新增 `triageKeepTotalMax`）。
     // ★★★★★ 2026-10-13（D179）：37 → **38**（新增 `hardMaintenanceGate`，收尾维护硬门）。
     // ★★★★★ 2026-10-20（D285）：42 → **43**（新增 `diagFile`，回合内压缩诊断落盘）。
-    eq("★ 回报了四十三项元数据（…D244 midTurnCompact · D285 diagFile）", r.body.specs?.length, 43);
+    // ★★★★★ 2026-11-21（D401）：43 → **44**（新增 `epilogueHook`，尾置自检钩子 L-1）。
+    eq("★ 回报了四十四项元数据（…D285 diagFile · D401 epilogueHook）", r.body.specs?.length, 44);
     ok(
-      "★★ 四十三项的键与代码里登记的一致（★ 逐项列出，改错一个当场红）",
+      "★★ 四十四项的键与代码里登记的一致（★ 逐项列出，改错一个当场红）",
       JSON.stringify([...r.body.specs.map((s) => s.key)].sort()) ===
         JSON.stringify([
           "autoCompact", "blockHistoryMax", "blockInjection", "capsuleArtifactMax",
           "capsuleErrorChars", "capsuleErrorMax", "capsuleMaxChars", "capsuleStoreSessions",
           "capsuleUserMsgChars", "capsuleUserMsgMax", "changeRegisterMax", "deltaRemovePoints",
-          "deltaTriggerPoints", "diagFile", "fileAnchor", "hardMaintenanceGate", "highFidelityCompact", "highFidelityCompactRatio",
+          "deltaTriggerPoints", "diagFile", "epilogueHook", "fileAnchor", "hardMaintenanceGate", "highFidelityCompact", "highFidelityCompactRatio",
           "incrementalCompact", "logBriefChars", "logDefaultLimit", "logLevels",
           "maxActiveLines", "maxArchiveList", "maxReadChars", "midTurnCompact", "minCompressPoints", "mode", "nudgeMinRatio",
           "pressureTiers", "recallMaxChars", "requireFlushBeforeCompact", "settingPrecedence", "shadowedIndexMax",
@@ -9148,10 +9149,10 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
   const constNames = [...regSeg.matchAll(/\[([A-Z][A-Z0-9_]+),\s*\(\)\s*=>/g)].map((m) => m[1]);
   const toolCount = literalNames.length + constNames.length;
   eq(
-    "★ 口径：工具数 = 22（D181 ledger_goals · D191 原则授权 · D192 经验教训 · D199 老文件迁移 · D202 多维索引 · **D299 ledger_extension**）" +
+    "★ 口径：工具数 = 23（D181 ledger_goals · D191 原则授权 · D192 经验教训 · D199 老文件迁移 · D202 多维索引 · **D299 ledger_extension** · **D399 ledger_search**）" +
       "　★ 判据认**两种写法**：字符串字面量 + 常量（D192 的老版本只认前者，漏了常量）",
     toolCount,
-    22
+    23
   );
   void toolEntries;
 
@@ -9160,7 +9161,7 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
   const ssEnd = libSrc.indexOf("\n];", ssStart);
   const ssSeg = libSrc.slice(ssStart, ssEnd === -1 ? ssStart + 40000 : ssEnd);
   const settingKeys = [...ssSeg.matchAll(/\n\s{2}\{\s*\n\s{4}key:\s*"([A-Za-z]+)"/g)].map((m) => m[1]);
-  eq("★ 口径：设置项数 = 43（…D244 midTurnCompact · D285 diagFile）", settingKeys.length, 43);
+  eq("★ 口径：设置项数 = 44（…D285 diagFile · D401 epilogueHook）", settingKeys.length, 44);
 
   // ── ③ 子命令数 ───────────────────────────────────────────────────────────
   //   ★★ 2026-10-13（D180）：加入 `principles`；★ 并**实测**到 `triage` 在源码里
@@ -9270,8 +9271,10 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
   //   ★★ 2026-10-26（v1.6.2 全量审计补丁 · 情形 127 补登记 + 新增情形 128）：
   //     补上情形 127 漏掉的 `section("情形 127：…")` 调用，并新增情形 128（七项全量审计修复回归守卫 F-01~F-07）
   //     ⇒ 115 → **117**；带编号 114 → **116**。
-  eq("★ 口径：section 总数 = 121（情形 1~132）", sectionCalls, 121);
-  eq("★ 口径：其中带「情形 N」编号的 = 120", numbered, 120);
+  //   ★★ 2026-11-21（D401）：新增情形 135（尾置自检钩子 L-1）⇒ 123 → **124**；带编号 122 → **123**。
+  //     ★ 第三十几次当场变红 —— 这条守卫每加一个情形都会响，这正是它存在的意义。
+  eq("★ 口径：section 总数 = 125（情形 1~136）", sectionCalls, 125);
+  eq("★ 口径：其中带「情形 N」编号的 = 124", numbered, 124);
 
   // ── ⑤ 工具名形态一致性 ───────────────────────────────────────────────────
   //   ★ D192：判据要认**两种写法**（字面量 + 常量）——
@@ -21226,7 +21229,7 @@ section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必�
   );
   ok(
     "106① e ★ revision 清单走 writeFileAtomic（它被截断 ⇒ 多会话保护静默失效且无人报错）",
-    /writeFileAtomic\s*\(\s*path\.join\(root,\s*MANIFEST_REL\)/.test(p1c),
+    /writeFileAtomic\s*\(\s*path\.join\(root,\s*(?:MANIFEST_REL|targetRel)\)/.test(p1c),
   );
   // 反向：active 那条路上**不许**再有裸的 writeFileSync(abs, next)
   ok(
@@ -23599,7 +23602,7 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //
   //   ★ 本项目纪律：**"文件存在 / 模块可解析 / 配置里有 / 版本号对"一律不构成"能用"的证据。**
   //   ⇒ 这一条真做三件事：① 转发导出是**同一引用**（不是同名副本）；
-  //     ② `createLogCollector` 真能建、真能喂事件；③ `deriveSettingsView` 真算得出 43 项
+  //     ② `createLogCollector` 真能建、真能喂事件；③ `deriveSettingsView` 真算得出 44 项
   //     且 `options` 已展开（留函数的话 `JSON.stringify` 会**静默丢掉**它）。
   const d323E2E = spawnSync(process.execPath, [path.join(HERE, "_probe-d323-e2e.mjs")], {
     encoding: "utf8", timeout: 120000,
@@ -23607,7 +23610,7 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   const d323E2EOut = String(d323E2E.stdout ?? "");
   const d323E2EM = /(\d+) PASS \/ (\d+) FAIL/.exec(d323E2EOut);
   ok(
-    "120⑲ ★★★ F-07 搬家后**真行为**不变（同一引用 + 采集器真能喂 + 设置视图真出 43 项）10 项",
+    "120⑲ ★★★ F-07 搬家后**真行为**不变（同一引用 + 采集器真能喂 + 设置视图真出 44 项）10 项",
     d323E2E.status === 0 && d323E2EM !== null && Number(d323E2EM[2]) === 0,
     d323E2EM === null ? String(d323E2E.stderr ?? "").slice(-300) || d323E2EOut.slice(-200) : `${d323E2EM[1]} PASS / ${d323E2EM[2]} FAIL`
   );
@@ -28370,6 +28373,316 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
     }
   }
 }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 133：D398（自动生成产物不进待读榜 + 折叠必须报数）与 D399（ledger_search 引擎）
+//
+// ★ 为什么补这一组（这是**上一轮欠的账**）：D398/D399 当时只有独立探针在守
+//   （`_probe-d398-wakeup.mjs` / `_probe-d399-search.mjs`），而探针**不是每次改动都会跑**
+//   ⇒ 任何一次"顺手改个文案/改个正则"都可能让它们悄悄退化，而自检全绿。
+// ★ 判据纪律：只吃**被测对象自己**的输出（纯函数直接调；注册面用长前缀锚）。
+// ═══════════════════════════════════════════════════════════════════════════
+section("情形 133：注入瘦身与记忆检索（D398 / D399）");
+{
+  // 133① D398：折叠行必须"真数透传"，零折叠时不许出现噪声
+  {
+    const p3 = await import("../lib/part3.js");
+    const line = p3.renderAutoGenCollapseLine({ autoGenFiles: 170, autoGenDirs: 6 });
+    ok(
+      "133① a 折叠行透传真数（170 份临时产物 + 6 个整目录）",
+      line.includes("已折叠 170 份临时产物") && line.includes("6 个整目录"),
+      line.trim().slice(0, 40),
+    );
+    ok("133① b 零折叠 ⇒ 空串（与旧版注入逐字一致，零噪声）", p3.renderAutoGenCollapseLine({ autoGenFiles: 0, autoGenDirs: 0 }) === "");
+    ok("133① c 没传 stats 也不炸（其它调用方兼容）", p3.renderAutoGenCollapseLine(undefined) === "");
+  }
+  // 133② D399：分词与符号锚点（纯函数）
+  {
+    const sm = await import("../lib/search.js");
+    ok("133② a 中文二元组切得出来（压缩线 ⇒ 压缩/缩线）", sm.tokenize("压缩线").includes("压缩") && sm.tokenize("压缩线").includes("缩线"));
+    ok("133② b 裸百分比是符号锚点（70%）", sm.anchorsOf("我们定的是 70%").includes("70%"));
+    ok("133② c 卡号是符号锚点（D240 ⇒ d240）", sm.anchorsOf("见 D240").includes("d240"));
+  }
+  // 133③ D399：引擎契约（确定性 / 锚点权重 / 相对判据 / 上限）—— 手搓语料，不依赖本机库
+  {
+    const sm = await import("../lib/search.js");
+    const docs = [
+      { ref: "decisions/D383.md", scope: "decisions", title: "D383 · 水位口径", text: "内核线 = min(0.8W, W - maxTokens - 65536)。我方 70% 刻意设在 80% 前，见 D240。" },
+      { ref: "decisions/D1.md", scope: "decisions", title: "D1 · 别的", text: "完全无关的一条，只提到压缩。" },
+      { ref: "docs/junk.md", scope: "archive", title: "量子纠缠", text: "拓扑绝缘体与泡利不相容。" },
+    ];
+    const a = sm.searchDocs(docs, "70% 内核 maxTokens", { topK: 2 });
+    const b = sm.searchDocs(docs, "70% 内核 maxTokens", { topK: 2 });
+    eq("133③ a 榜首是那张真卡（符号锚点权重起作用）", a.rows[0]?.ref, "decisions/D383.md");
+    ok(
+      "133③ b 同一查询两次顺序完全相同（确定性，否则模型每次看到不同的榜）",
+      JSON.stringify(a.rows.map((r) => r.ref)) === JSON.stringify(b.rows.map((r) => r.ref)),
+    );
+    const junk = sm.searchDocs(docs, "量子纠缠 泡利不相容", { topK: 3 });
+    // ★ 这里**不能**用"无关查询榜首分 < 真查询的一半"—— 那是在 670 份真语料上成立的经验关系，
+    //   在 3 份手搓语料里 idf 性质完全不同（我第一版就写了它，当场红）。⇒ 换成**与语料规模无关**的判据：
+    //   无关查询**不能把那张真卡排到榜首**（它应该排出自己那一份，而不是随便抓一张）。
+    ok(
+      "133③ c 无关查询不得把真卡排到榜首（相对判据要在同规模语料上比）",
+      junk.rows[0]?.ref !== "decisions/D383.md",
+      `榜首 ${junk.rows[0]?.ref ?? "（空）"} · 分 ${junk.topScore}`,
+    );
+    ok("133③ d 结果带 topScore + weak（模型才有依据不硬套）", typeof a.topScore === "number" && typeof a.weak === "boolean");
+    ok("133③ e 空查询 ⇒ 空结果，不瞎给", sm.searchDocs(docs, "", { topK: 3 }).rows.length === 0);
+    ok("133③ f topK 有上限（不会一次吐 99 行）", sm.searchDocs(docs, "压缩", { topK: 99 }).rows.length <= 20);
+  }
+  // 133④ D399：工具真的注册了，且**描述里写清"分数不是答案"**（数量口径由情形 43 管，这里管语义）
+  {
+    const idx = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "index.js"), "utf8");
+    ok("133④ a 注册表里有 ledger_search", /\["ledger_search", defineSearchTool\]/.test(idx));
+    const src4 = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "part4.js"), "utf8");
+    const at4 = src4.indexOf('name: "ledger_search"');
+    const seg = src4.slice(at4, at4 + 6000);
+    ok("133④ b 描述里点明「分数只表示字面重合、不是答案」", /NOT evidence that the card answers/i.test(seg));
+    ok("133④ c 描述里给了弱信号时的正确动作（说没搜到，而不是编）", /say so instead of inventing/i.test(seg));
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 134：**无第二个 AI 基线**（D397 · 用户 2026-11-21 划的边界）
+//
+// ★ 用户原话：「即使不引入任何第二个AI也能正常工作…第二个AI只能作为效果更好的增量」
+// ⇒ 这组断言守的不是"某个功能对不对"，而是**这条边界有没有被偷偷挪动**：
+//   ① 插件代码里**不许**出现任何模型客户端（一出现就意味着某条能力离不开外部模型）
+//   ② 零 AI 的那几个引擎**必须一直在**（它们是"没有第二个 AI 也能工作"的实体）
+//   ③ 设置面里**不许**有默认开启的"第二个 AI"开关（默认必须是机械版）
+// ★ 判据纪律：三条都**先证明扫描有输入**（模块数、specs 数、导出名），否则就是空判据。
+// ═══════════════════════════════════════════════════════════════════════════
+section("情形 134：无第二个 AI 基线（D397）");
+{
+  // 134① 源码级：lib/ 里不许有任何模型客户端依赖
+  {
+    const libDir = path.join(PROJECT_ROOT, "lib");
+    const mods = fs.readdirSync(libDir).filter((f) => f.endsWith(".js"));
+    const MODEL_CLIENT = /(from\s+"(?:openai|@anthropic-ai\/sdk|@google\/generative-ai|@google\/genai|cohere-ai|ollama|axios|node-fetch|undici)"|require\(\s*"(?:openai|axios|node-fetch|undici)"\s*\))/;
+    const hits = [];
+    for (const f of mods) {
+      const src = fs.readFileSync(path.join(libDir, f), "utf8");
+      if (MODEL_CLIENT.test(src)) hits.push(f);
+    }
+    ok("134① a 扫描本身有输入（否则这条是空判据）", mods.length >= 20, `${mods.length} 个模块`);
+    eq("134① b lib/ 里没有任何模型客户端依赖（第二个 AI 不是前提）", hits.join(","), "");
+    // ★ 不扫 `fetch(` 本身 —— `client.js` 要对**本地看板服务**发请求，那是合法的；
+    //   `part5.js` 里那个 "fetch (" 是英文单词（工具描述里"取回 seq"），不是代码。
+    //   ⇒ 扫**模型服务的主机名**才是真判据：一个都不许出现。
+    const MODEL_HOST = /(api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|openrouter\.ai|dashscope\.aliyuncs\.com|api\.deepseek\.com)/;
+    const hostHits = mods.filter((f) => MODEL_HOST.test(fs.readFileSync(path.join(libDir, f), "utf8")));
+    eq("134① c lib/ 里没有任何模型服务主机名（不调任何外部模型 API）", hostHits.join(","), "");
+  }
+
+  // 134② 零 AI 引擎必须一直在位（它们就是"没有第二个 AI 也能工作"的实体）
+  {
+    const sm = await import("../lib/search.js");
+    const need = ["searchDocs", "buildCorpus", "tokenize", "anchorsOf"];
+    const missing = need.filter((k) => typeof sm[k] !== "function");
+    eq("134② a 零 AI 检索引擎的 4 个入口都在", missing.join(","), "");
+    const p3b = await import("../lib/part3.js");
+    ok("134② b 折叠行渲染仍是纯函数（长在 part3；不读盘、不联网）", typeof p3b.renderAutoGenCollapseLine === "function");
+  }
+
+  // 134③ 设置面：不许有默认开启的"第二个 AI"开关（默认必须是机械版）
+  {
+    const specs = mod.__test.settingSpecsForTest();
+    ok("134③ a 设置面扫描有输入（否则这条是空判据）", Array.isArray(specs) && specs.length >= 30, `${specs?.length ?? 0} 项`);
+    const AIISH = /curator|judge|secondAi|second_ai|外接|第二.*AI|llm|model/i;
+    const bad = (specs ?? []).filter((s) => AIISH.test(String(s.key)) && s.default === true);
+    eq("134③ b 没有任何「第二个 AI」类设置默认开启", bad.map((s) => s.key).join(","), "");
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 135：**尾置自检钩子（L-1）**（D401 · 零 AI、条件触发、独立短块）
+//
+// ★ 它治的是用户 2026-11-18 亲口点的那个缺陷（逐字）：
+//   *"无法让模型真正无感的记住所有细节，持续推进，你看现在就需要我提醒了。"*
+//   病灶不是"记不住数字"，是**该在开口前查一下原文，却直接开口了**
+//   —— 于是把「压缩线 70%」当成任意值，"发现"了一个不存在的缺陷。
+//
+// ★★ 这组断言守的是**四条几何约束**（任何一条破了,这个功能就退化成"有害常驻"）：
+//   ① 只在命中时开口（无关回合必须一个字都不发）；
+//   ② 一回合最多一次 + 查过即静默 + 可关（三条静默路径都要真的静默）；
+//   ③ 绝不能被塞进被指纹去重的大块里（否则"台账越稳，它越不出现"）；
+//   ④ 体积必须小（它是加法，不许变成第二个 15,860 字符）。
+// ★ 判据纪律：每条都先证明"扫描有输入",否则就是空判据（见情形 134 / D400 的教训）。
+// ═══════════════════════════════════════════════════════════════════════════
+section("情形 135：尾置自检钩子 L-1（D401）");
+{
+  const ep = await import("../lib/epilogue.js");
+
+  // 135① 纯函数：**只在命中时开口**（无关回合必须静默）
+  {
+    ok(
+      "135① a 触发信号表有输入（3 条文本信号 + 压缩后那条，共 4 类）",
+      Array.isArray(ep.EPILOGUE_TRIGGERS) && ep.EPILOGUE_TRIGGERS.length === 3,
+      `${ep.EPILOGUE_TRIGGERS?.length ?? 0} 条`
+    );
+    // ★ 用**本机的真实原话**当夹具（那句正是把 70% 当成缺陷的那一次）。
+    const t1 = ep.detectEpilogueTriggers({
+      userText: "等一下你又忘记了，我们最开始设置成70%，就是为了80%内核强制压缩",
+    });
+    ok("135① b 用户纠正句 ⇒ 命中 correction", t1.ids.includes("correction"), t1.ids.join(","));
+    ok("135① c 同一句里谈百分比 ⇒ 命中 threshold", t1.ids.includes("threshold"), t1.ids.join(","));
+    const t2 = ep.detectEpilogueTriggers({
+      userText: "之前我们不是处理过另外一个问题吗？就是某个渠道只有600多k就会自动压缩",
+    });
+    ok("135① d 历史回溯句 ⇒ 命中 precedent", t2.ids.includes("precedent"), t2.ids.join(","));
+    // ★★★ 压缩后第一拍**必须命中**，即使这一回合用户一个字都没说
+    //   （本次事故恰好就发生在这个时刻：压完重注 → 模型把 70% 当任意值）。
+    const t3 = ep.detectEpilogueTriggers({ userText: "", afterCompaction: true });
+    ok("135① e 压缩后第一拍即使没有用户原话也命中 compaction", t3.ids.includes("compaction"), t3.ids.join(","));
+    // ★ 无关回合必须**一个字都不发** —— 这条就是"别退化成有害常驻"的守卫。
+    const t4 = ep.detectEpilogueTriggers({ userText: "继续工作" });
+    eq("135① f 无关回合（「继续工作」）⇒ 一条都不命中", t4.ids.join(","), "");
+  }
+
+  // 135② 三条静默路径（缺一条就是"该闭嘴时还在说话"）
+  {
+    const base = { userText: "你又忘了，70% 是为了内核 80% 才这么设的" };
+    eq(
+      "135② a 本回合已经发过 ⇒ 静默（一回合最多一次，否则每拍追加=自己喂胖上下文）",
+      ep.detectEpilogueTriggers({ ...base, sent: true }).ids.join(","),
+      ""
+    );
+    eq(
+      "135② b 本回合已经查过记忆面 ⇒ 静默（报告 Q3 的「查过即闭嘴」）",
+      ep.detectEpilogueTriggers({ ...base, alreadyQueried: true }).ids.join(","),
+      ""
+    );
+    eq(
+      "135② c 设置项关掉 ⇒ 静默（必须能一键回到完全无痕的旧行为）",
+      ep.detectEpilogueTriggers({ ...base, enabled: false }).ids.join(","),
+      ""
+    );
+    eq(
+      "135② d 一条输入都没有 ⇒ 静默，且**不许抛**（失败方向是不发，不是炸掉注入）",
+      ep.detectEpilogueTriggers(undefined).ids.join(","),
+      ""
+    );
+  }
+
+  // 135③ 渲染：**"不发"必须是一个明确的值**（空串会被当成"要发一条空消息"）
+  {
+    eq("135③ a 空 labels ⇒ undefined（不是空串）", ep.renderEpilogueHook([]), undefined);
+    eq("135③ b 非数组 ⇒ undefined", ep.renderEpilogueHook(undefined), undefined);
+    const h = ep.renderEpilogueHook(["用户纠正", "阈值口径"]);
+    ok("135③ c 命中时给出的是**动作**（先核对原文），不是口号", typeof h === "string" && /ledger_search|ledger_read/.test(h), String(h).slice(0, 80));
+    ok(
+      "135③ d 点名了那个具体的坑（两条阈值线 / 刻意设下的防御线 = Chesterton's Fence）",
+      /防御线/.test(h) && /缺陷/.test(h),
+      String(h).slice(0, 120)
+    );
+    ok(
+      "135③ e 明写「查不到就说没查到」（否则模型会用编一个理由来满足上一条）",
+      /没查到/.test(h),
+      String(h).slice(0, 120)
+    );
+    ok(
+      "135③ f 体积守住上限（它是加法，不许变成第二个 15,860 字符）",
+      h.length <= ep.EPILOGUE_MAX_CHARS && ep.EPILOGUE_MAX_CHARS <= 600,
+      `${h.length} 字符 / 上限 ${ep.EPILOGUE_MAX_CHARS}`
+    );
+  }
+
+  // 135④ 接线与几何约束（纯函数全绿**不等于**接上了；接错地方等于白做）
+  {
+    const idxSrc = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "index.js"), "utf8");
+    ok("135④ a 扫描本身有输入（index.js 真读到了）", idxSrc.length > 50000, `${idxSrc.length} 字符`);
+    ok(
+      "135④ b 注入链真的调了 detectEpilogueTriggers（不是只 import 了）",
+      /detectEpilogueTriggers\s*\(/.test(idxSrc.replace(/^import[\s\S]*?;\s*$/gm, "")),
+      "未找到真调用"
+    );
+    ok("135④ c 注入链真的调了 renderEpilogueHook", /renderEpilogueHook\s*\(\s*trg\.labels\s*\)/.test(idxSrc));
+    // ★★★ 这条是本设计最关键的几何约束：钩子一旦被塞进 `renderInjection` 那一大块，
+    //   就会被**指纹去重**吃掉 —— 而"台账没变的回合"恰恰最需要它（报告 001 机理一）。
+    const p3Src = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "part3.js"), "utf8");
+    ok(
+      "135④ d 钩子**没有**被塞进 renderInjection 所在模块（否则被指纹去重吃掉）",
+      p3Src.length > 100000 && !/epilogue/i.test(p3Src),
+      "part3 里出现了 epilogue 字样"
+    );
+    // ★ 记录用户原话必须认 `source.kind === "user"`：我们自己的注入也以 role: "user" 落盘，
+    //   用 role 判会把注入当成用户原话 ⇒ 注入里有"默认/水位/阈值" ⇒ **每回合必触发**。
+    ok(
+      "135④ e 记的是**用户本人**的原话（`source?.kind === \"user\"`，不是 role）",
+      /source\?\.kind === "user"/.test(idxSrc) && /state\.epilogue/.test(idxSrc)
+    );
+    // ★ 「查过即静默」的对象必须包含 D399 那个检索引擎 —— 否则本回合调了 ledger_search 也照样再念一遍。
+    ok(
+      "135④ f 「查过即静默」覆盖 ledger_search / ledger_read / ledger_recall",
+      ["ledger_search", "ledger_read", "ledger_recall"].every((k) => ep.MEMORY_QUERY_TOOLS.has(k)),
+      [...ep.MEMORY_QUERY_TOOLS].join(",")
+    );
+    // ★ 设置项必须真的登记、真的默认开、真的有消费者（否则面板上是空承诺）。
+    const specs = mod.__test.settingSpecsForTest();
+    const spec = (specs ?? []).find((s) => s.key === "epilogueHook");
+    ok("135④ g 设置项 epilogueHook 已登记且是布尔", spec !== undefined && spec.kind === "boolean");
+    eq("135④ h 默认**开**（零 AI 机械版才是默认那个 —— D397 的 I2）", mod.__test.settingDefaultsForTest().epilogueHook, true);
+    ok("135④ i 面板改了真生效（同一份设置真的被注入链读）", /currentSettings\(\)\.epilogueHook/.test(idxSrc));
+    ok(
+      "135④ j 状态真的建在 newState 里（不是临时变量，否则一回合记不住）",
+      /epilogue: new Map\(\)/.test(fs.readFileSync(path.join(PROJECT_ROOT, "lib", "defs.js"), "utf8"))
+    );
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 136：V4 中立协议（.ledger-memory.json + ledger-fp-*）防读写分裂与双前缀剥离
+// ═══════════════════════════════════════════════════════════════════════════
+section("情形 136：V4 中立协议防读写分裂与双前缀剥离");
+{
+  const db = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "daemon-bridge.js")).href);
+  const p1 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part1.js")).href);
+  const p2 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part2.js")).href);
+  const fp = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "fingerprint.js")).href);
+  const cops = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "card-ops.js")).href);
+
+  const dirV4 = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-v4-136-"));
+  const dirBoth = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-v4both-136-"));
+  try {
+    const v4Path = path.join(dirV4, ".ledger-memory.json");
+    const v3Path = path.join(dirV4, ".dsh-ledger.json");
+    fs.writeFileSync(v4Path, JSON.stringify({ protocolVersion: 4, revision: 7, active: "LEDGER.md" }, null, 2) + "\n", "utf8");
+    fs.writeFileSync(path.join(dirV4, "LEDGER.md"), "# V4 台账\n", "utf8");
+
+    eq("136① a detectManifestRel 识别 V4 清单", db.detectManifestRel(dirV4), ".ledger-memory.json");
+    const mV4 = p2.readManifest(dirV4);
+    eq("136① b readManifest 读到 V4 revision=7", mV4?.revision, 7);
+    eq("136① c inspect.manifestPath 指向 .ledger-memory.json", path.basename(p2.inspect(dirV4).manifestPath), ".ledger-memory.json");
+
+    const nextRev = p1.bumpRevision(dirV4);
+    eq("136② a bumpRevision 返回 8", nextRev, 8);
+    eq("136② b ★ V4 清单 revision 真正写回为 8（无读写分裂）", JSON.parse(fs.readFileSync(v4Path, "utf8")).revision, 8);
+    eq("136② c ★ 绝不凭空造出 .dsh-ledger.json", fs.existsSync(v3Path), false);
+
+    // 双清单并存时优先写回 V4，不碰 V3
+    fs.writeFileSync(path.join(dirBoth, ".dsh-ledger.json"), JSON.stringify({ protocolVersion: 3, revision: 1, active: "LEDGER.md" }, null, 2) + "\n", "utf8");
+    fs.writeFileSync(path.join(dirBoth, ".ledger-memory.json"), JSON.stringify({ protocolVersion: 4, revision: 99, active: "LEDGER.md" }, null, 2) + "\n", "utf8");
+    eq("136③ a 双清单并存时 bumpRevision 返回 100", p1.bumpRevision(dirBoth), 100);
+    eq("136③ b 双清单并存时 V4 更新为 100", JSON.parse(fs.readFileSync(path.join(dirBoth, ".ledger-memory.json"), "utf8")).revision, 100);
+    eq("136③ c 双清单并存时 V3 保持原值 1", JSON.parse(fs.readFileSync(path.join(dirBoth, ".dsh-ledger.json"), "utf8")).revision, 1);
+
+    // V4 双前缀指纹生成、读取与卡片标题/教训剥离干净
+    const pid = "0123456789abcdef";
+    const stampedV4 = fp.applyFingerprint3("## D1 标题测试\n\n正文一行\n", { kind: "decisions", project: pid, key: "D1" }, { brand: "v4" }).text;
+    ok("136④ a applyFingerprint3(brand=v4) 写出 ledger-fp-front/ledger-id/ledger-fp-link",
+      stampedV4.includes("ledger-fp-front:") && stampedV4.includes("<!--ledger-id:") && stampedV4.includes("[ledger-fp-link]: ledger-memory-fp"));
+    const rV4 = fp.readFingerprint3(stampedV4);
+    ok("136④ b readFingerprint3 校验 V4 三载体通过", rV4.ok === true && rV4.id.project === pid);
+    eq("136④ c cardHeadingOf 干净剥除 V4 <!--ledger-id:...--> 尾巴", cops.cardHeadingOf(stampedV4), "D1 标题测试");
+    const lessonV4 = fp.applyFingerprint3("## 教训 L1 · 测试教训\n- 现象：无\n", { kind: "lessons", project: pid, key: "L1" }, { brand: "v4" }).text;
+    const parsedL = p2.parseLessonEntries(lessonV4);
+    eq("136④ d parseLessonEntries 解析 V4 教训卡无脏尾巴", parsedL[0]?.kind, "测试教训");
+  } finally {
+    try { fs.rmSync(dirV4, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(dirBoth, { recursive: true, force: true }); } catch {}
+  }
 }
 
 if (failCount > 0) {

@@ -18,6 +18,8 @@ const suites = [
   ['kind-mapping',['tools/_probe-d386-board-read.mjs']],
   ['recent-roots',['tools/_probe-d388-follow-recent.mjs']],
   ['persisted-roots',['tools/_probe-d389-board-roots-store.mjs']],
+  // ★ 2026-11-21（D402）：看板「归档」标签（只读浏览 + 路径越界守卫）。
+  ['archive-view',['tools/_probe-d402-archive.mjs']],
   ['selftest',['tools/selftest.mjs']],
 ];
 let failures = 0;

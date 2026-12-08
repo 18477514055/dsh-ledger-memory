@@ -218,7 +218,7 @@ pnpm 会把那一行**自己改成** `- dsh-ledger-memory@0.1.0 || 1.0.0`（追�
 
 ### 设置面板
 
-**设置 → 项目台账（台账 / 压缩 / 日志）**，共 **43 项**配置，分为四页：**常规**、**注入**、**扩展记忆**、**高级**。主要可调项包括：配置优先级、压缩水位、
+**设置 → 项目台账（台账 / 压缩 / 日志）**，共 **44 项**配置，分为四页：**常规**、**注入**、**扩展记忆**、**高级**。主要可调项包括：配置优先级、压缩水位、
 收尾硬门、回合末卡片、活动日志各档开关、活跃台账行数上限、变更登记保留条数、
 水位提醒档位、逐字胶囊的采集范围与 `ledger_recall` 单次回读上限、文件锚定的权重阈值等。
 
@@ -254,7 +254,7 @@ pnpm 会把那一行**自己改成** `- dsh-ledger-memory@0.1.0 || 1.0.0`（追�
 > **收尾硬门**默认开启 —— 未完成时该回合的压缩不会发生（宁可让水位上涨至 78% 触发强制压缩，
 > 也不保留"未落盘即压缩"的窗口）。注入指令的措辞按硬门状态分为两套，二者不自相矛盾。
 
-## 二十二个工具
+## 二十三个工具
 
 以下工具由模型在对话中调用，也可要求模型调用：
 
@@ -277,6 +277,7 @@ pnpm 会把那一行**自己改成** `- dsh-ledger-memory@0.1.0 || 1.0.0`（追�
 | `ledger_goals` | 维护**目标树**（卡片联成树；目标完成时补记一条教训） |
 | `ledger_lessons` | 维护**经验与教训**（经验需注明出处，教训需注明根因） |
 | `ledger_index` | 为卡片目录生成**多维索引表**（融合模型判断、时间、稳定性与星级） |
+| `ledger_search` | **按词搜全记忆面**（决策卡 / 经验教训 / 目标 / 归档 / 分流碎片 / 活跃台账）。零 AI、只读、确定：给「ref + 分数 + 命中词 + 一行片段」，**不给结论** —— 分数只表示字面重合，下结论前仍要 `ledger_read` 读原文。★ 它的由来：`ledger_recall` 要 `seq`、`ledger_index` 不收查询词，模型想问「当初为什么这么定」时手上**没有可用的检索**（实测 `ledger_recall` 上线后调用 0 次）。 |
 | `ledger_extension` | 维护自定义**扩展记忆**（6 种模式，按需挂载项目专属记忆单元） |
 | `ledger_propose_principle` | **提议**一条根本原则（模型仅可提议） |
 | `ledger_principles_access` | 请求使用者开启**授权窗口**，之后可修改根本原则 |
@@ -379,6 +380,17 @@ pnpm 会把那一行**自己改成** `- dsh-ledger-memory@0.1.0 || 1.0.0`（追�
 
 > 采集类档位仅识别**会话的工作目录**，不会推断子项目。
 > 在包含多个项目的目录中开会话时，采集类档位无法写出内容 —— 此行为为有意设计。
+
+## 跨平台协议 V4 与「记忆枢纽 / Ledger Core」生态（1.8.0+）
+
+从 **1.8.0** 起，本插件在保持 100% 向下兼容既有 V2 / V3（`.dsh-ledger.json` + `dsh-fp-*`）的前提下，原生兼容跨平台中立协议 **V4**（`.ledger-memory.json` + `ledger-fp-front` / `<!--ledger-id:...-->` / `[ledger-fp-link]: ledger-memory-fp`），并内置异步非阻塞 Daemon 协同桥（`lib/daemon-bridge.js`）：
+
+- **零额外依赖、独立运行**：未安装跨平台管理器时，DSH 插件完全独立运行；若本机启动了 **记忆枢纽（Ledger Core）** 控制台或后台 Daemon，插件会自动以异步只读/非阻塞方式共享状态与工具流水。
+- **跨平台同系列产品**：
+  - 桌面控制台与核心仓：[ledger-memory（记忆枢纽 / Ledger Core）](https://github.com/18477514055/ledger-memory)（通过 GitHub Releases 下载与更新管理器）
+  - Antigravity 插件：`agy-ledger-memory`（[GitHub](https://github.com/18477514055/agy-ledger-memory) / npm）
+  - Codex 适配器：`codex-ledger-memory`（[GitHub](https://github.com/18477514055/codex-ledger-memory) / npm）
+  - Pi 扩展：`pi-ledger-memory`（[GitHub](https://github.com/18477514055/pi-ledger-memory) / npm）
 
 ## 依赖与许可
 

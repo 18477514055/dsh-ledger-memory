@@ -12,7 +12,11 @@ import fs from "node:fs";
 import path from "node:path";
 
 const repo = path.resolve(import.meta.dirname, "..");
-const GIT = "C:\\Program Files\\Git\\cmd\\git.exe";
+const GIT =
+  process.env.GIT_BIN?.trim() ||
+  (process.platform === "win32" && fs.existsSync("C:\\Program Files\\Git\\cmd\\git.exe")
+    ? "C:\\Program Files\\Git\\cmd\\git.exe"
+    : "git");
 const git = (...a) =>
   execFileSync(GIT, a, { cwd: repo, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
 

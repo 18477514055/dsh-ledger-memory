@@ -7,8 +7,17 @@
     "LICENSE",
     "cordis.patch.yml",
     ".publicallow.json",
+    ".github/workflows/ci.yml",
     "lib/**",
-    "tools/**",
+    "tools/selftest.mjs",
+    "tools/board-*.mjs",
+    "tools/run-board-validation.mjs",
+    "tools/public-tree.mjs",
+    "tools/public-sync.mjs",
+    "tools/install-hooks.mjs",
+    "tools/pre-push.hook.sh",
+    "tools/diagnose-compaction-*.mjs",
+    "tools/rollback-team.mjs",
     ".gitignore"
   ],
   "deny": [
@@ -23,6 +32,11 @@
         "id": "ledger-entry",
         "re": "- \\[[0-9a-f]{4}\\] ",
         "why": "台账条目前缀（行首的「减号-空格-[四位会话标记]-空格」）。★ 不要加行首锚：泄露形态是「字符串里嵌着条目前缀」，行首根本不是它；也不要要求后面跟两个星号 —— 常见变体只到「减号-空格-[四位标记]-空格-时间占位」为止。★ 本行故意不写真实样本：写了清单就会自己命中自己（实测过，还连带把一个真实条目标题写进了公开库）。"
+      },
+      {
+        "id": "local-user-path",
+        "re": "[A-Za-z]:\\\\Users\\\\[0-9A-Za-z_.-]+\\\\",
+        "why": "拦截本机 Windows 用户绝对路径进入公开仓库（POSIX ERE 兼容规则，不含个人词）"
       },
       {
         "id": "internal-path",

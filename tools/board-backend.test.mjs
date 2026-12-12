@@ -8,6 +8,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "ledger-board-backend-"));
 process.env.DSH_HOME = home;
 const board = await import("../lib/board-http.js");
 const model = await import("../lib/board-model.js");
+const settingsHttp = await import("../lib/settings-http.js");
 let passed = 0;
 function check(name, fn) { fn(); passed++; console.log(`PASS ${name}`); }
 const routes = new Map(); let rejection; let missingAuth = false;
@@ -196,6 +197,29 @@ try {
     const jr = r.body.rows.find((x) => x.kind === "journal");
     assert.equal(jr.unavailable, true); assert.equal(jr.unregistered, undefined);
     assert.match(jr.reason, /非普通文件|拒绝读取/);
+  });
+
+  // DSH 0.3.0-rc.1+ connection.admit() 双兼容契约验证
+  let capturedFacts = null;
+  const admitScope = (admitFn) => ({
+    get: (k) => (k === "connection" ? { admit: admitFn } : k === "webServer" ? { protocol: "http:" } : undefined),
+  });
+  const sampleReq = { method: "GET", url: "/dsh-ledger-memory-board/board.json?sid=s1", headers: { host: "127.0.0.1:4321" } };
+  check("DSH 0.3.x connection.admit live peer allowed with full URL", () => {
+    const v = settingsHttp.authorizeRequest(admitScope((facts) => { capturedFacts = facts; return { peer: { signal: { aborted: false } } }; }), sampleReq);
+    assert.equal(v.allowed, true);
+    assert.equal(capturedFacts.url, "http://127.0.0.1:4321/dsh-ledger-memory-board/board.json?sid=s1");
+    assert.equal(capturedFacts.transport, "http");
+  });
+  check("DSH 0.3.x connection.admit rejection 403/401/503 propagated", () => {
+    assert.equal(settingsHttp.authorizeRequest(admitScope(() => ({ rejection: 403 })), sampleReq).status, 403);
+    assert.equal(settingsHttp.authorizeRequest(admitScope(() => ({ rejection: 401 })), sampleReq).status, 401);
+    assert.equal(settingsHttp.authorizeRequest(admitScope(() => ({ rejection: 503 })), sampleReq).status, 503);
+  });
+  check("DSH 0.3.x connection.admit aborted/missing peer or throw fails closed", () => {
+    assert.equal(settingsHttp.authorizeRequest(admitScope(() => ({ peer: { signal: { aborted: true } } })), sampleReq).status, 401);
+    assert.equal(settingsHttp.authorizeRequest(admitScope(() => ({})), sampleReq).status, 401);
+    assert.equal(settingsHttp.authorizeRequest(admitScope(() => { throw new Error("boom"); }), sampleReq).status, 403);
   });
   console.log(`BOARD BACKEND: ${passed} passed, 0 failed`);
 } finally {

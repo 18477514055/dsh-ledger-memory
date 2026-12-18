@@ -23299,13 +23299,28 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
           );
         }
         // ★★★ 新的一格（D394）：解锁 + **脏树** ⇒ 仍必须被拒 —— 这正是"解锁不等于免检"。
-        const hUnlockDirty = runHook("origin", PUB, { DSH_ALLOW_PUBLIC_PUSH: "1" });
-        ok(
-          "118③ b2 ★★★ 解锁但树里有台账条目前缀 ⇒ 内容闸门照样拒（解锁 ≠ 免检）",
-          hUnlockDirty.status !== 0 &&
-            /REFUSED|条目前缀|内容/.test(String(hUnlockDirty.stdout ?? "") + String(hUnlockDirty.stderr ?? "")),
-          `status=${hUnlockDirty.status} · ${String(hUnlockDirty.stderr ?? "").slice(0, 120)}`
+        //    ★ 前提：当前 HEAD 必须真的含台账条目前缀（研发树里被白名单挡下的探针）；
+        //      公开快照本身是干净树 ⇒ 没有「脏树」这个夹具，如实 SKIP。
+        const guardHead = spawnSync(
+          process.execPath,
+          [path.join(repoRoot, "tools", "public-tree.mjs"), "--guard", "HEAD"],
+          { cwd: repoRoot, encoding: "utf8", timeout: 30000 }
         );
+        const headIsDirty = guardHead.status !== 0;
+        if (headIsDirty) {
+          const hUnlockDirty = runHook("origin", PUB, { DSH_ALLOW_PUBLIC_PUSH: "1" });
+          ok(
+            "118③ b2 ★★★ 解锁但树里有台账条目前缀 ⇒ 内容闸门照样拒（解锁 ≠ 免检）",
+            hUnlockDirty.status !== 0 &&
+              /REFUSED|条目前缀|内容/.test(String(hUnlockDirty.stdout ?? "") + String(hUnlockDirty.stderr ?? "")),
+            `status=${hUnlockDirty.status} · ${String(hUnlockDirty.stderr ?? "").slice(0, 120)}`
+          );
+        } else {
+          skip(
+            "118③ b2 ★★★ 解锁但树里有台账条目前缀 ⇒ 内容闸门照样拒（解锁 ≠ 免检）",
+            "当前 HEAD 是干净树（公开快照/干净克隆不含台账条目前缀）⇒ 没有「脏树」夹具可测；本项未测到，不是闸门失效"
+          );
+        }
 
         // ★ 无关远端必须放行 —— 钩子只该管"这个项目的那一条边界"，不越权。
         const hOther = runHook("backup", "https://example.invalid/some/other/repo.git");

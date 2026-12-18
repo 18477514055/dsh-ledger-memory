@@ -292,6 +292,20 @@ function skip(label, why) {
   console.log(`  SKIP  ${label}\n        ${why}`);
 }
 
+/**
+ * 私有研发探针是否随当前源码树分发。
+ * 公开仓库是有意裁剪的白名单快照，许多研发/反向验证探针不在其中；
+ * 依赖缺失探针的断言必须如实 SKIP（未测到），不能报红误导使用者。
+ * 返回 true 表示可以继续跑（探针在树内）；false 表示已为每个 label 记 SKIP。
+ */
+function needProbe(file, labels) {
+  if (fs.existsSync(path.join(HERE, file))) return true;
+  for (const label of labels) {
+    skip(label, `${file} 不在公开源码快照（私有研发探针不随公开树分发）—— 本项未测到，不是包缺陷`);
+  }
+  return false;
+}
+
 function section(title) {
   console.log(`\n── ${title} ${"─".repeat(Math.max(0, 60 - title.length))}`);
 }
@@ -8566,6 +8580,8 @@ section("情形 27：官方设置面板");
   const isSourceTree = fs
     .readdirSync(toolsDir)
     .some((n) => n !== "selftest.mjs" && n.endsWith(".mjs"));
+  // 公开快照含有可分发工具（public-tree/board-* 等），但没有私有研发探针。
+  const hasPrivateProbeSuite = fs.existsSync(path.join(toolsDir, "_probe-assertion-can-fail.mjs"));
   const dangerous = (() => {
     const found = [];
     for (const nm of fs.readdirSync(toolsDir)) {
@@ -8860,21 +8876,28 @@ section("情形 27：官方设置面板");
   //   ★★ 这个数**是我实测出来的**（先按推测填 81、跑自检当场红、看到"实际扫到 80"才改回），
   //     不是靠推理 —— 台账已记：**这个数不许靠推理，必须让自检自己数出来。**
   const DANGEROUS_EXPECTED = 80;
-  ok(
-    isSourceTree
-      ? `★★★ 自发现扫到的「会改写源码的探针」数 = ${DANGEROUS_EXPECTED}（加/删探针时须同步改这里）`
-      : "★★★ 自发现会改写源码的探针（⏭ 跳过：本包只含 tools/selftest.mjs，无探针可扫）",
-    isSourceTree ? dangerous.length === DANGEROUS_EXPECTED : true,
-    isSourceTree
-      ? `实际扫到 ${dangerous.length} 个：${dangerous.join(", ")}`
-      : `tools/ 里只有 selftest.mjs（发布包形态）`
-  );
-  // ★ 再留一条"不为空"的下限断言：万一上面那条被误改成 0，这条还能托住。
-  ok(
-    isSourceTree ? "★★ 且扫到的探针数不为 0（否则扫描本身失效）" : "★★ 探针数下限（⏭ 发布包内跳过）",
-    isSourceTree ? dangerous.length >= 1 : true,
-    `dangerous.length=${dangerous.length}`
-  );
+  if (!hasPrivateProbeSuite) {
+    skip(
+      `★★★ 自发现扫到的「会改写源码的探针」数 = ${DANGEROUS_EXPECTED}（加/删探针时须同步改这里）`,
+      "私有研发探针不随公开源码快照分发（tools/ 只有可分发工具）—— 本项未测到，不是扫描失效"
+    );
+    skip(
+      "★★ 且扫到的探针数不为 0（否则扫描本身失效）",
+      "私有研发探针不随公开源码快照分发 —— 本项未测到，不是扫描失效"
+    );
+  } else {
+    ok(
+      `★★★ 自发现扫到的「会改写源码的探针」数 = ${DANGEROUS_EXPECTED}（加/删探针时须同步改这里）`,
+      dangerous.length === DANGEROUS_EXPECTED,
+      `实际扫到 ${dangerous.length} 个：${dangerous.join(", ")}`
+    );
+    // ★ 再留一条"不为空"的下限断言：万一上面那条被误改成 0，这条还能托住。
+    ok(
+      "★★ 且扫到的探针数不为 0（否则扫描本身失效）",
+      dangerous.length >= 1,
+      `dangerous.length=${dangerous.length}`
+    );
+  }
 
   // ③ 运行时真正需要的三样必须在
   for (const need of ["lib", "cordis.patch.yml"]) {
@@ -22746,11 +22769,11 @@ section("情形 115：V3 §3.1 自动暂存默认关闭，且不能被旧配置�
   // ── ⑦ 真跑那个探针（它建真 git 仓库、查索引实况）──────────────────────
   //   ★ 结构断言证明不了「没有别处绕过它去 stage」⇒ 必须真跑。
   //   ★ 本文件只 import 了 `spawnSync`（不是 execFileSync）—— 用已导入的那个。
-  const probeRun = spawnSync(process.execPath, [path.join(HERE, "_probe-v31-autostage-deny.mjs")], {
-    encoding: "utf8",
-    timeout: 120000,
-  });
-  {
+  if (needProbe("_probe-v31-autostage-deny.mjs", ["115⑦ ★ 探针 _probe-v31-autostage-deny 全过（真建仓库查索引）"])) {
+    const probeRun = spawnSync(process.execPath, [path.join(HERE, "_probe-v31-autostage-deny.mjs")], {
+      encoding: "utf8",
+      timeout: 120000,
+    });
     const out = String(probeRun.stdout ?? "");
     const m = /PASS (\d+) · FAIL (\d+)/.exec(out);
     ok(
@@ -22900,7 +22923,7 @@ section("情形 116：扩展记忆去掉「原则型」模式（D311 · 用户�
   }
 
   // ── ⑥ 真跑那个探针（行为层，静态判据替代不了）──────────────────────────
-  {
+  if (needProbe("_probe-d299-extension.mjs", ["116⑥ ★ 探针 _probe-d299-extension 全过（含「传 principles 必须被拒」+「6 种模式全建」）"])) {
     const pr = spawnSync(process.execPath, [path.join(HERE, "_probe-d299-extension.mjs")], {
       encoding: "utf8",
       timeout: 180000,
@@ -23080,7 +23103,7 @@ section("情形 117：安全边界与失败传播（D313 · GPT 静态审查 001
   }
 
   // ── ⑤ 真跑那个探针（行为层，静态判据替代不了）──────────────────────────
-  {
+  if (needProbe("_probe-gpt001-findings.mjs", ["117⑤ ★ 探针 _probe-gpt001-findings 全过（4 条 P1 的完整复现+修复证据）"])) {
     const pr = spawnSync(process.execPath, [path.join(HERE, "_probe-gpt001-findings.mjs")], {
       encoding: "utf8", timeout: 180000,
     });
@@ -23345,9 +23368,16 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   // ── ⑤ 方法论守卫：有 SKIP 时不许说"全部通过" ───────────────────────
   {
     const probePath = path.join(HERE, "_probe-private-repo-workflow.mjs");
-    const src = fs.existsSync(probePath) ? fs.readFileSync(probePath, "utf8") : "";
-    ok("118⑤ a 发布分级探针存在", fs.existsSync(probePath), probePath);
-    if (src !== "") {
+    if (!fs.existsSync(probePath)) {
+      for (const label of [
+        "118⑤ a 发布分级探针存在",
+        "118⑤ b ★★★ 探针的结论行分两态：skipped 为空才说「全部通过」，否则必须说「不算全绿」",
+      ]) {
+        skip(label, "_probe-private-repo-workflow.mjs 不在公开源码快照（私有研发探针不随公开树分发）—— 本项未测到，不是包缺陷");
+      }
+    } else {
+      const src = fs.readFileSync(probePath, "utf8");
+      ok("118⑤ a 发布分级探针存在", true, probePath);
       // ★ 判据只吃**结构位**：结论分支里必须同时出现 skipped 与「不算全绿」。
       //   这不是扫正文找关键词 —— 它守的是"结论有两态"这件事本身。
       ok(
@@ -23373,6 +23403,14 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
 //     ⇒ 它们红了也没人知道。**探针存在 ≠ 探针被跑**。
 //
 {
+  const have119A = needProbe("_probe-gemini002-findings.mjs", [
+    "119① ★ 探针 _probe-gemini002-findings 全过（2 项 P1 回归 + 3 项边界尾项）",
+    "119② ★★★ 探针真的跑了它自己的身体（输出里有它自己的标记，不是被 import 的脚本替它结束）",
+  ]);
+  const have119B = needProbe("_probe-gemini001-findings.mjs", [
+    "119③ ★ 探针 _probe-gemini001-findings 也常驻在自检里（001 那 7 项不许悄悄回退）",
+  ]);
+  if (have119A && have119B) {
   const pr = spawnSync(process.execPath, [path.join(HERE, "_probe-gemini002-findings.mjs")], {
     encoding: "utf8", timeout: 180000,
   });
@@ -23415,6 +23453,7 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
       m1 === null ? String(pr1.stderr ?? "").slice(-300) || out1.slice(-200) : "PASS " + m1[1] + " FAIL " + m1[2] + " status=" + pr1.status
     );
   }
+  }
 }
 
 // 情形 120（2026-10-24 · 用户口述规范）：**"压缩连成一体"与"用户说不要就一个字都不发"**
@@ -23426,36 +23465,45 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
 //   （重写就是"两处各一份"，本项目反复栽）。
 {
   // ── ① 连续链路：过线→抽起→义务做完⇒立刻压→不重复压→掉线下重新武装
-  const pc = spawnSync(process.execPath, [path.join(HERE, "_probe-continuity-chain.mjs")], {
-    encoding: "utf8", timeout: 180000,
-  });
-  const outc = String(pc.stdout ?? "");
-  const mc = /(\d+) PASS \/ (\d+) FAIL/.exec(outc);
-  ok(
+  if (needProbe("_probe-continuity-chain.mjs", [
     "120① ★★★ 压缩连成一体：义务做完 ⇒ 同回合立刻压，无需用户发话（10 项）",
-    pc.status === 0 && mc !== null && Number(mc[2]) === 0,
-    mc === null ? String(pc.stderr ?? "").slice(-300) || outc.slice(-200) : `${mc[1]} PASS / ${mc[2]} FAIL`
-  );
-
-  // ── ② 反向自证：探针真的跑了它自己（不是被 import 的东西替它结束）
-  //    ★ 与 119② 同一条纪律：探针输出里必须有它**专属的**标记。
-  ok(
     "120② ★★★ 探针真的跑了它自己的身体（有专属标记，不是别人的 exit 0）",
-    /第 2 拍：模型做完了台账 \+ 分流/.test(outc),
-    outc.slice(0, 200)
-  );
+  ])) {
+    const pc = spawnSync(process.execPath, [path.join(HERE, "_probe-continuity-chain.mjs")], {
+      encoding: "utf8", timeout: 180000,
+    });
+    const outc = String(pc.stdout ?? "");
+    const mc = /(\d+) PASS \/ (\d+) FAIL/.exec(outc);
+    ok(
+      "120① ★★★ 压缩连成一体：义务做完 ⇒ 同回合立刻压，无需用户发话（10 项）",
+      pc.status === 0 && mc !== null && Number(mc[2]) === 0,
+      mc === null ? String(pc.stderr ?? "").slice(-300) || outc.slice(-200) : `${mc[1]} PASS / ${mc[2]} FAIL`
+    );
+
+    // ── ② 反向自证：探针真的跑了它自己（不是被 import 的东西替它结束）
+    //    ★ 与 119② 同一条纪律：探针输出里必须有它**专属的**标记。
+    ok(
+      "120② ★★★ 探针真的跑了它自己的身体（有专属标记，不是别人的 exit 0）",
+      /第 2 拍：模型做完了台账 \+ 分流/.test(outc),
+      outc.slice(0, 200)
+    );
+  }
 
   // ── ③ 静默：用户选"问题记录 / 什么都不做" ⇒ 一个字都不发（且未定论时仍要发）
-  const ps = spawnSync(process.execPath, [path.join(HERE, "_probe-no-ledger-silence.mjs")], {
-    encoding: "utf8", timeout: 180000,
-  });
-  const outs = String(ps.stdout ?? "");
-  const ms = /(\d+) PASS \/ (\d+) FAIL/.exec(outs);
-  ok(
+  if (needProbe("_probe-no-ledger-silence.mjs", [
     "120③ ★★★ 用户说「不要台账」⇒ 常规注入/压缩后重注/水位提醒 全部静默（13 项双向）",
-    ps.status === 0 && ms !== null && Number(ms[2]) === 0,
-    ms === null ? String(ps.stderr ?? "").slice(-300) || outs.slice(-200) : `${ms[1]} PASS / ${ms[2]} FAIL`
-  );
+  ])) {
+    const ps = spawnSync(process.execPath, [path.join(HERE, "_probe-no-ledger-silence.mjs")], {
+      encoding: "utf8", timeout: 180000,
+    });
+    const outs = String(ps.stdout ?? "");
+    const ms = /(\d+) PASS \/ (\d+) FAIL/.exec(outs);
+    ok(
+      "120③ ★★★ 用户说「不要台账」⇒ 常规注入/压缩后重注/水位提醒 全部静默（13 项双向）",
+      ps.status === 0 && ms !== null && Number(ms[2]) === 0,
+      ms === null ? String(ps.stderr ?? "").slice(-300) || outs.slice(-200) : `${ms[1]} PASS / ${ms[2]} FAIL`
+    );
+  }
 
   // ── ④ 新项目**默认生第三代**（用户 2026-10-24 拍板："初始的话默认三代现在立刻马上去做"）
   //
@@ -23464,21 +23512,26 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //     （因为不传参数时它长得就像"一直如此"）。
   //   ★ 探针**四条边界都测**：默认三代 / flat 退回 / 既有项目不偷升 / 回执说清。
   //     只测第一条是骗人的绿（"能建三代"不等于"没有偷偷升级别人的项目"）。
-  const pi = spawnSync(process.execPath, [path.join(HERE, "_probe-init-default-v3.mjs")], {
-    encoding: "utf8", timeout: 180000,
-  });
-  const outi = String(pi.stdout ?? "");
-  const mi = /(\d+) PASS \/ (\d+) FAIL/.exec(outi);
-  ok(
+  if (needProbe("_probe-init-default-v3.mjs", [
     "120④ ★★★ 新项目默认生第三代（含 flat 退回 / 不偷升既有项目 / 回执说清）17 项",
-    pi.status === 0 && mi !== null && Number(mi[2]) === 0,
-    mi === null ? String(pi.stderr ?? "").slice(-300) || outi.slice(-200) : `${mi[1]} PASS / ${mi[2]} FAIL`
-  );
-  ok(
     "120⑤ ★★★ 该探针真的跑了它自己的身体（有专属标记）",
-    /全新项目 \+ 不传 layout\/memoryRoot/.test(outi),
-    outi.slice(0, 160)
-  );
+  ])) {
+    const pi = spawnSync(process.execPath, [path.join(HERE, "_probe-init-default-v3.mjs")], {
+      encoding: "utf8", timeout: 180000,
+    });
+    const outi = String(pi.stdout ?? "");
+    const mi = /(\d+) PASS \/ (\d+) FAIL/.exec(outi);
+    ok(
+      "120④ ★★★ 新项目默认生第三代（含 flat 退回 / 不偷升既有项目 / 回执说清）17 项",
+      pi.status === 0 && mi !== null && Number(mi[2]) === 0,
+      mi === null ? String(pi.stderr ?? "").slice(-300) || outi.slice(-200) : `${mi[1]} PASS / ${mi[2]} FAIL`
+    );
+    ok(
+      "120⑤ ★★★ 该探针真的跑了它自己的身体（有专属标记）",
+      /全新项目 \+ 不传 layout\/memoryRoot/.test(outi),
+      outi.slice(0, 160)
+    );
+  }
 
   // ── ⑤ 补完收尾工具后**不许复述回答**（用户 2026-10-25 报的真实体验缺陷，D315）
   //
@@ -23487,34 +23540,43 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //     而文案恰恰是最容易被后续重构顺手抹掉的东西（"只是措辞"）。
   //     没有这条守卫，用户在下次遇到时才会发现"又来了"。
   //   ★ 探针测的是**两个入口都拼进去了**，不是只测有一处能拼（只修一处 = 修一半）。
-  const pr = spawnSync(process.execPath, [path.join(HERE, "_probe-no-restate.mjs")], {
-    encoding: "utf8", timeout: 120000,
-  });
-  const outr = String(pr.stdout ?? "");
-  const mr = /(\d+) PASS \/ (\d+) FAIL/.exec(outr);
-  ok(
+  if (needProbe("_probe-no-restate.mjs", [
     "120⑥ ★★★ 补完收尾工具后不再复述回答（两个入口同一份文案 + 语义边界）13 项",
-    pr.status === 0 && mr !== null && Number(mr[2]) === 0,
-    mr === null ? String(pr.stderr ?? "").slice(-300) || outr.slice(-200) : `${mr[1]} PASS / ${mr[2]} FAIL`
-  );
-  ok(
     "120⑦ ★★★ 该探针真的跑了它自己的身体（有专属标记）",
-    /文案实体在 part6 定义/.test(outr),
-    outr.slice(0, 160)
-  );
+  ])) {
+    const pr = spawnSync(process.execPath, [path.join(HERE, "_probe-no-restate.mjs")], {
+      encoding: "utf8", timeout: 120000,
+    });
+    const outr = String(pr.stdout ?? "");
+    const mr = /(\d+) PASS \/ (\d+) FAIL/.exec(outr);
+    ok(
+      "120⑥ ★★★ 补完收尾工具后不再复述回答（两个入口同一份文案 + 语义边界）13 项",
+      pr.status === 0 && mr !== null && Number(mr[2]) === 0,
+      mr === null ? String(pr.stderr ?? "").slice(-300) || outr.slice(-200) : `${mr[1]} PASS / ${mr[2]} FAIL`
+    );
+    ok(
+      "120⑦ ★★★ 该探针真的跑了它自己的身体（有专属标记）",
+      /文案实体在 part6 定义/.test(outr),
+      outr.slice(0, 160)
+    );
+  }
 
   // ★ 反向验证器也常驻：**探针本身不许是恒真断言**。
   //   ★ 它会真的复制 lib 到 %TEMP% 再破坏 ⇒ 是真阳性（每跑一次自检多花几秒，值得）。
   //   ★ 判据：它输出"5/5 符合预期"才算过 —— 只看 exit code 会被"0 个用例"骗过去。
-  const pv = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-no-restate.mjs")], {
-    encoding: "utf8", timeout: 300000,
-  });
-  const outv = String(pv.stdout ?? "");
-  ok(
+  if (needProbe("_reverse-verify-no-restate.mjs", [
     "120⑧ ★★★ 上面那条探针**能被证伪**（4 种破坏 5/5 全部按预期变红）",
-    pv.status === 0 && /反向验证 5\/5 符合预期/.test(outv),
-    pv.status === 0 ? "5/5" : String(pv.stderr ?? "").slice(-300) || outv.slice(-300)
-  );
+  ])) {
+    const pv = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-no-restate.mjs")], {
+      encoding: "utf8", timeout: 300000,
+    });
+    const outv = String(pv.stdout ?? "");
+    ok(
+      "120⑧ ★★★ 上面那条探针**能被证伪**（4 种破坏 5/5 全部按预期变红）",
+      pv.status === 0 && /反向验证 5\/5 符合预期/.test(outv),
+      pv.status === 0 ? "5/5" : String(pv.stderr ?? "").slice(-300) || outv.slice(-300)
+    );
+  }
 
   // ── ⑥ Gemini 静态审查 004 的 P1/P2（D317，用户 2026-10-25 指示"接收Gemini004报告"）
   //
@@ -23523,27 +23585,35 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //     这类缺陷**平时完全看不出来** —— 一切 `ok:true`，只有真去翻源码根才发现多了几个文件。
   //   ★ 探针里有 5 条是"真调函数 + 真看磁盘"（造一个 memoryRoot 越界的项目，看源码根有没有多出东西），
   //     不是读源码正则 —— 那 5 条才能证明"真的挡住"。
-  const p4 = spawnSync(process.execPath, [path.join(HERE, "_probe-gemini004-findings.mjs")], {
-    encoding: "utf8", timeout: 180000,
-  });
-  const out4 = String(p4.stdout ?? "");
-  const m4 = /(\d+) PASS \/ (\d+) FAIL/.exec(out4);
-  ok(
+  if (needProbe("_probe-gemini004-findings.mjs", [
     "120⑨ ★★★ Gemini004 的 P1/P2 修复仍在（越界写盘 4 处 + 归档路径校验 + SECURITY 真实路径）19 项",
-    p4.status === 0 && m4 !== null && Number(m4[2]) === 0,
-    m4 === null ? String(p4.stderr ?? "").slice(-300) || out4.slice(-200) : `${m4[1]} PASS / ${m4[2]} FAIL`
-  );
+  ])) {
+    const p4 = spawnSync(process.execPath, [path.join(HERE, "_probe-gemini004-findings.mjs")], {
+      encoding: "utf8", timeout: 180000,
+    });
+    const out4 = String(p4.stdout ?? "");
+    const m4 = /(\d+) PASS \/ (\d+) FAIL/.exec(out4);
+    ok(
+      "120⑨ ★★★ Gemini004 的 P1/P2 修复仍在（越界写盘 4 处 + 归档路径校验 + SECURITY 真实路径）19 项",
+      p4.status === 0 && m4 !== null && Number(m4[2]) === 0,
+      m4 === null ? String(p4.stderr ?? "").slice(-300) || out4.slice(-200) : `${m4[1]} PASS / ${m4[2]} FAIL`
+    );
+  }
   //   ★ 反向验证器：证明上面那条**不是恒真断言**（5 种破坏，含"D307 型：用了却没 import"）。
   //   ★ 判据看"6/6 符合预期"，不看 exit code —— 只看 exit 会被"0 个用例"骗过去。
-  const p4r = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-gemini004.mjs")], {
-    encoding: "utf8", timeout: 600000,
-  });
-  const out4r = String(p4r.stdout ?? "");
-  ok(
+  if (needProbe("_reverse-verify-gemini004.mjs", [
     "120⑩ ★★★ 上面那条探针**能被证伪**（5 种破坏 6/6 全部按预期变红）",
-    p4r.status === 0 && /反向验证 6\/6 符合预期/.test(out4r),
-    p4r.status === 0 ? "6/6" : String(p4r.stderr ?? "").slice(-300) || out4r.slice(-300)
-  );
+  ])) {
+    const p4r = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-gemini004.mjs")], {
+      encoding: "utf8", timeout: 600000,
+    });
+    const out4r = String(p4r.stdout ?? "");
+    ok(
+      "120⑩ ★★★ 上面那条探针**能被证伪**（5 种破坏 6/6 全部按预期变红）",
+      p4r.status === 0 && /反向验证 6\/6 符合预期/.test(out4r),
+      p4r.status === 0 ? "6/6" : String(p4r.stderr ?? "").slice(-300) || out4r.slice(-300)
+    );
+  }
 
   // ── ⑦ D318：`part2.js` 拆出 `pure-ops.js` 之后，**行为必须一模一样**
   //
@@ -23552,26 +23622,34 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //     （`mergeGitignore` 写成 `{ok,added:n}`、`stageOutcomeOf` 写成 `{staged:number,…}`），
   //     两次都是**读源码才发现的**，不是探针发现的 ⇒ 必须补自动对拍。
   //   ★ 探针里有 19 条：同一引用 / 返回 key 集合 / 真调三个函数 / 外部调用方零改动 / 不成环。
-  const splitProbe = spawnSync(process.execPath, [path.join(HERE, "_probe-split-equivalence.mjs")], {
-    encoding: "utf8", timeout: 120000,
-  });
-  const splitOut = String(splitProbe.stdout ?? "");
-  const splitM = /(\d+) PASS \/ (\d+) FAIL/.exec(splitOut);
-  ok(
+  if (needProbe("_probe-split-equivalence.mjs", [
     "120⑪ ★★★ 拆分后行为不变（同一引用 / 返回形状 / 真调 / 零改动 / 不成环）19 项",
-    splitProbe.status === 0 && splitM !== null && Number(splitM[2]) === 0,
-    splitM === null ? String(splitProbe.stderr ?? "").slice(-300) || splitOut.slice(-200) : `${splitM[1]} PASS / ${splitM[2]} FAIL`
-  );
+  ])) {
+    const splitProbe = spawnSync(process.execPath, [path.join(HERE, "_probe-split-equivalence.mjs")], {
+      encoding: "utf8", timeout: 120000,
+    });
+    const splitOut = String(splitProbe.stdout ?? "");
+    const splitM = /(\d+) PASS \/ (\d+) FAIL/.exec(splitOut);
+    ok(
+      "120⑪ ★★★ 拆分后行为不变（同一引用 / 返回形状 / 真调 / 零改动 / 不成环）19 项",
+      splitProbe.status === 0 && splitM !== null && Number(splitM[2]) === 0,
+      splitM === null ? String(splitProbe.stderr ?? "").slice(-300) || splitOut.slice(-200) : `${splitM[1]} PASS / ${splitM[2]} FAIL`
+    );
+  }
   //   ★ 反向验证器：证明上面那条**不是恒真断言**（4 种破坏，全部取自本轮真实犯过的错）。
-  const splitRev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-split.mjs")], {
-    encoding: "utf8", timeout: 600000,
-  });
-  const splitRevOut = String(splitRev.stdout ?? "");
-  ok(
+  if (needProbe("_reverse-verify-split.mjs", [
     "120⑫ ★★★ 上面那条探针**能被证伪**（4 种破坏 5/5 全部按预期变红）",
-    splitRev.status === 0 && /反向验证 5\/5 符合预期/.test(splitRevOut),
-    splitRev.status === 0 ? "5/5" : String(splitRev.stderr ?? "").slice(-300) || splitRevOut.slice(-300)
-  );
+  ])) {
+    const splitRev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-split.mjs")], {
+      encoding: "utf8", timeout: 600000,
+    });
+    const splitRevOut = String(splitRev.stdout ?? "");
+    ok(
+      "120⑫ ★★★ 上面那条探针**能被证伪**（4 种破坏 5/5 全部按预期变红）",
+      splitRev.status === 0 && /反向验证 5\/5 符合预期/.test(splitRevOut),
+      splitRev.status === 0 ? "5/5" : String(splitRev.stderr ?? "").slice(-300) || splitRevOut.slice(-300)
+    );
+  }
 
   // ── ⑬ D320：Gemini 004 的 F-03（清单路径全量预检）与 F-05（清单坏档 ≠ 没有清单）
   //
@@ -23580,25 +23658,33 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //     被当成"从没建过台账" ⇒ 丢掉 memoryRoot ⇒ **静默降级 V2** ⇒ 记忆写进源码根。
   //   ★★ 本轮我踩的坑也在这条探针的射程内：`unsafePaths` 曾经是普通属性、按求值顺序先算完
   //     ⇒ 字段被降级了但拒绝记录全丢（D167「把失败说成没发生」）。现在它是 getter。
-  const d320 = spawnSync(process.execPath, [path.join(HERE, "_probe-d320-f03-f05.mjs")], {
-    encoding: "utf8", timeout: 120000,
-  });
-  const d320Out = String(d320.stdout ?? "");
-  const d320M = /(\d+) PASS \/ (\d+) FAIL/.exec(d320Out);
-  ok(
+  if (needProbe("_probe-d320-f03-f05.mjs", [
     "120⑬ ★★★ F-03/F-05 修复仍在（11 个清单路径全过预检 + 坏档拒绝写）24 项",
-    d320.status === 0 && d320M !== null && Number(d320M[2]) === 0,
-    d320M === null ? String(d320.stderr ?? "").slice(-300) || d320Out.slice(-200) : `${d320M[1]} PASS / ${d320M[2]} FAIL`
-  );
-  const d320Rev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-d320.mjs")], {
-    encoding: "utf8", timeout: 600000,
-  });
-  const d320RevOut = String(d320Rev.stdout ?? "");
-  ok(
+  ])) {
+    const d320 = spawnSync(process.execPath, [path.join(HERE, "_probe-d320-f03-f05.mjs")], {
+      encoding: "utf8", timeout: 120000,
+    });
+    const d320Out = String(d320.stdout ?? "");
+    const d320M = /(\d+) PASS \/ (\d+) FAIL/.exec(d320Out);
+    ok(
+      "120⑬ ★★★ F-03/F-05 修复仍在（11 个清单路径全过预检 + 坏档拒绝写）24 项",
+      d320.status === 0 && d320M !== null && Number(d320M[2]) === 0,
+      d320M === null ? String(d320.stderr ?? "").slice(-300) || d320Out.slice(-200) : `${d320M[1]} PASS / ${d320M[2]} FAIL`
+    );
+  }
+  if (needProbe("_reverse-verify-d320.mjs", [
     "120⑭ ★★★ 上面那条探针**能被证伪**（4 种破坏 5/5 全部按预期变红）",
-    d320Rev.status === 0 && /反向验证 5\/5 符合预期/.test(d320RevOut),
-    d320Rev.status === 0 ? "5/5" : String(d320Rev.stderr ?? "").slice(-300) || d320RevOut.slice(-300)
-  );
+  ])) {
+    const d320Rev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-d320.mjs")], {
+      encoding: "utf8", timeout: 600000,
+    });
+    const d320RevOut = String(d320Rev.stdout ?? "");
+    ok(
+      "120⑭ ★★★ 上面那条探针**能被证伪**（4 种破坏 5/5 全部按预期变红）",
+      d320Rev.status === 0 && /反向验证 5\/5 符合预期/.test(d320RevOut),
+      d320Rev.status === 0 ? "5/5" : String(d320Rev.stderr ?? "").slice(-300) || d320RevOut.slice(-300)
+    );
+  }
 
   // ── ⑮ D322：Gemini 004 的 F-08（原子写收敛）/ F-09（反向依赖边）/ F-10（engines + 变异探针分离）
   //
@@ -23609,25 +23695,33 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //     ⇒ 删它不改行为，却切掉全库唯一一条 partN→入口的反向依赖。
   //   ★ F-10：engines `>=22.19.0` 已覆盖 `import.meta.dirname`（需 ≥20.11）**不是缺陷**；
   //     但变异探针串行跑 24 次全量 selftest（18~24 分钟）确实该从日常 probes 分离。
-  const d322 = spawnSync(process.execPath, [path.join(HERE, "_probe-d322-f08-f09-f10.mjs")], {
-    encoding: "utf8", timeout: 120000,
-  });
-  const d322Out = String(d322.stdout ?? "");
-  const d322M = /(\d+) PASS \/ (\d+) FAIL/.exec(d322Out);
-  ok(
+  if (needProbe("_probe-d322-f08-f09-f10.mjs", [
     "120⑮ ★★★ F-08/F-09/F-10 修复仍在（原子写收敛 + 无反向边 + engines 覆盖 + 探针分离）6 项",
-    d322.status === 0 && d322M !== null && Number(d322M[2]) === 0,
-    d322M === null ? String(d322.stderr ?? "").slice(-300) || d322Out.slice(-200) : `${d322M[1]} PASS / ${d322M[2]} FAIL`
-  );
-  const d322Rev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-d322.mjs")], {
-    encoding: "utf8", timeout: 600000,
-  });
-  const d322RevOut = String(d322Rev.stdout ?? "");
-  ok(
+  ])) {
+    const d322 = spawnSync(process.execPath, [path.join(HERE, "_probe-d322-f08-f09-f10.mjs")], {
+      encoding: "utf8", timeout: 120000,
+    });
+    const d322Out = String(d322.stdout ?? "");
+    const d322M = /(\d+) PASS \/ (\d+) FAIL/.exec(d322Out);
+    ok(
+      "120⑮ ★★★ F-08/F-09/F-10 修复仍在（原子写收敛 + 无反向边 + engines 覆盖 + 探针分离）6 项",
+      d322.status === 0 && d322M !== null && Number(d322M[2]) === 0,
+      d322M === null ? String(d322.stderr ?? "").slice(-300) || d322Out.slice(-200) : `${d322M[1]} PASS / ${d322M[2]} FAIL`
+    );
+  }
+  if (needProbe("_reverse-verify-d322.mjs", [
     "120⑯ ★★★ 上面那条探针**能被证伪**（4 种破坏 5/5 全部按预期变红）",
-    d322Rev.status === 0 && /反向验证 5\/5 符合预期/.test(d322RevOut),
-    d322Rev.status === 0 ? "5/5" : String(d322Rev.stderr ?? "").slice(-300) || d322RevOut.slice(-300)
-  );
+  ])) {
+    const d322Rev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-d322.mjs")], {
+      encoding: "utf8", timeout: 600000,
+    });
+    const d322RevOut = String(d322Rev.stdout ?? "");
+    ok(
+      "120⑯ ★★★ 上面那条探针**能被证伪**（4 种破坏 5/5 全部按预期变红）",
+      d322Rev.status === 0 && /反向验证 5\/5 符合预期/.test(d322RevOut),
+      d322Rev.status === 0 ? "5/5" : String(d322Rev.stderr ?? "").slice(-300) || d322RevOut.slice(-300)
+    );
+  }
 
   // ── ⑰⑱ D323：Gemini 005 的 F-07（part2/part3 贴到 262,144 B 硬上限）+ F-01~F-06 复核
   //
@@ -23638,25 +23732,33 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //     ⇒ 调用面零改动（D307/D318/D319 同一做法）。
   //   ★★ 这道守卫守三件事，缺一件都不算成功：容量回到安全区 / 调用面零改动 / 两层授权没搬掉一层。
   //     —— 只量收益（容量）而不管代价（接线），就是 D167「把失败说成没发生」同型。
-  const d323 = spawnSync(process.execPath, [path.join(HERE, "_probe-d323-f07-split.mjs")], {
-    encoding: "utf8", timeout: 120000,
-  });
-  const d323Out = String(d323.stdout ?? "");
-  const d323M = /(\d+) PASS \/ (\d+) FAIL/.exec(d323Out);
-  ok(
+  if (needProbe("_probe-d323-f07-split.mjs", [
     "120⑰ ★★★ F-07 搬家守卫（容量回到安全区 + 调用面零改动 + 两层授权没搬掉一层）14 项",
-    d323.status === 0 && d323M !== null && Number(d323M[2]) === 0,
-    d323M === null ? String(d323.stderr ?? "").slice(-300) || d323Out.slice(-200) : `${d323M[1]} PASS / ${d323M[2]} FAIL`
-  );
-  const d323Rev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-d323.mjs")], {
-    encoding: "utf8", timeout: 600000,
-  });
-  const d323RevOut = String(d323Rev.stdout ?? "");
-  ok(
+  ])) {
+    const d323 = spawnSync(process.execPath, [path.join(HERE, "_probe-d323-f07-split.mjs")], {
+      encoding: "utf8", timeout: 120000,
+    });
+    const d323Out = String(d323.stdout ?? "");
+    const d323M = /(\d+) PASS \/ (\d+) FAIL/.exec(d323Out);
+    ok(
+      "120⑰ ★★★ F-07 搬家守卫（容量回到安全区 + 调用面零改动 + 两层授权没搬掉一层）14 项",
+      d323.status === 0 && d323M !== null && Number(d323M[2]) === 0,
+      d323M === null ? String(d323.stderr ?? "").slice(-300) || d323Out.slice(-200) : `${d323M[1]} PASS / ${d323M[2]} FAIL`
+    );
+  }
+  if (needProbe("_reverse-verify-d323.mjs", [
     "120⑱ ★★★ 上面那条探针**能被证伪**（4 种破坏 4/4 全部按预期变红，且每条都有真 FAIL 行）",
-    d323Rev.status === 0 && /4 条符合预期 \/ 0 条不符合/.test(d323RevOut),
-    d323Rev.status === 0 ? "4/4" : String(d323Rev.stderr ?? "").slice(-300) || d323RevOut.slice(-300)
-  );
+  ])) {
+    const d323Rev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-d323.mjs")], {
+      encoding: "utf8", timeout: 600000,
+    });
+    const d323RevOut = String(d323Rev.stdout ?? "");
+    ok(
+      "120⑱ ★★★ 上面那条探针**能被证伪**（4 种破坏 4/4 全部按预期变红，且每条都有真 FAIL 行）",
+      d323Rev.status === 0 && /4 条符合预期 \/ 0 条不符合/.test(d323RevOut),
+      d323Rev.status === 0 ? "4/4" : String(d323Rev.stderr ?? "").slice(-300) || d323RevOut.slice(-300)
+    );
+  }
 
   // ── ⑲ D323：搬家后的**真行为**（不是"文件存在/能 import"）
   //
@@ -23664,16 +23766,20 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //   ⇒ 这一条真做三件事：① 转发导出是**同一引用**（不是同名副本）；
   //     ② `createLogCollector` 真能建、真能喂事件；③ `deriveSettingsView` 真算得出 44 项
   //     且 `options` 已展开（留函数的话 `JSON.stringify` 会**静默丢掉**它）。
-  const d323E2E = spawnSync(process.execPath, [path.join(HERE, "_probe-d323-e2e.mjs")], {
-    encoding: "utf8", timeout: 120000,
-  });
-  const d323E2EOut = String(d323E2E.stdout ?? "");
-  const d323E2EM = /(\d+) PASS \/ (\d+) FAIL/.exec(d323E2EOut);
-  ok(
+  if (needProbe("_probe-d323-e2e.mjs", [
     "120⑲ ★★★ F-07 搬家后**真行为**不变（同一引用 + 采集器真能喂 + 设置视图真出 44 项）10 项",
-    d323E2E.status === 0 && d323E2EM !== null && Number(d323E2EM[2]) === 0,
-    d323E2EM === null ? String(d323E2E.stderr ?? "").slice(-300) || d323E2EOut.slice(-200) : `${d323E2EM[1]} PASS / ${d323E2EM[2]} FAIL`
-  );
+  ])) {
+    const d323E2E = spawnSync(process.execPath, [path.join(HERE, "_probe-d323-e2e.mjs")], {
+      encoding: "utf8", timeout: 120000,
+    });
+    const d323E2EOut = String(d323E2E.stdout ?? "");
+    const d323E2EM = /(\d+) PASS \/ (\d+) FAIL/.exec(d323E2EOut);
+    ok(
+      "120⑲ ★★★ F-07 搬家后**真行为**不变（同一引用 + 采集器真能喂 + 设置视图真出 44 项）10 项",
+      d323E2E.status === 0 && d323E2EM !== null && Number(d323E2EM[2]) === 0,
+      d323E2EM === null ? String(d323E2E.stderr ?? "").slice(-300) || d323E2EOut.slice(-200) : `${d323E2EM[1]} PASS / ${d323E2EM[2]} FAIL`
+    );
+  }
 
   // ── 121：v1.6.2 全量审计回归守卫（跨平台绝对路径门禁 + 原则/日志越界门禁 + 路由卸载 + 会话隔离 + 广播指纹）
   {
@@ -24915,26 +25021,32 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //   ★★ **F-02 如实降级为弱断言**：实测 junction 在 dirent 里 `isDirectory()=false`
   //     ⇒ 摘掉链接守卫后它仍被文件名正则挡掉 ⇒ **本机造不出那个洞**。
   //     所以那条只证明"本机这个形状没泄露"，**不声称"守卫已验证"**（纪律第 6/8 条）。
-  const d325 = spawnSync(process.execPath, [path.join(HERE, "_probe-d325-symlink-fallback.mjs")], {
-    encoding: "utf8", timeout: 120000,
-  });
-  const d325Out = String(d325.stdout ?? "");
-  const d325M = /PROBE-COMPLETE pass=(\d+) fail=(\d+)/.exec(d325Out);
-  ok(
+  if (needProbe("_probe-d325-symlink-fallback.mjs", [
     "120㉒ ★★★ Gemini 007 的 F-01/F-07 用 junction 真验（migrate 拒嵌套链接 + listExtensions 单参不崩）",
-    d325.status === 0 && d325M !== null && Number(d325M[2]) === 0,
-    d325M === null ? String(d325.stderr ?? "").slice(-300) || d325Out.slice(-200) : `pass=${d325M[1]} fail=${d325M[2]}`
-  );
-  const d325Rev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-d325.mjs")], {
-    encoding: "utf8", timeout: 300000,
-  });
-  const d325RevOut = String(d325Rev.stdout ?? "");
-  // ★ 退出码 2 = "没有不符合，但有本机无法验证的" ⇒ **既不算全绿，也不算失败**，如实报出来。
-  ok(
+  ]) & needProbe("_reverse-verify-d325.mjs", [
     "120㉓ ★★★ 上面那条探针**能被证伪**（F-01/F-07 两条破坏都见红；F-02 如实记「本机无法验证」）",
-    d325Rev.status === 2 && /2 条符合预期 \/ 0 条不符合 \/ 1 条本机无法验证/.test(d325RevOut),
-    d325Rev.status === 2 ? "2/2 见红 + 1 条无法验证（已如实记）" : String(d325Rev.stderr ?? "").slice(-300) || d325RevOut.slice(-300)
-  );
+  ])) {
+    const d325 = spawnSync(process.execPath, [path.join(HERE, "_probe-d325-symlink-fallback.mjs")], {
+      encoding: "utf8", timeout: 120000,
+    });
+    const d325Out = String(d325.stdout ?? "");
+    const d325M = /PROBE-COMPLETE pass=(\d+) fail=(\d+)/.exec(d325Out);
+    ok(
+      "120㉒ ★★★ Gemini 007 的 F-01/F-07 用 junction 真验（migrate 拒嵌套链接 + listExtensions 单参不崩）",
+      d325.status === 0 && d325M !== null && Number(d325M[2]) === 0,
+      d325M === null ? String(d325.stderr ?? "").slice(-300) || d325Out.slice(-200) : `pass=${d325M[1]} fail=${d325M[2]}`
+    );
+    const d325Rev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-d325.mjs")], {
+      encoding: "utf8", timeout: 300000,
+    });
+    const d325RevOut = String(d325Rev.stdout ?? "");
+    // ★ 退出码 2 = "没有不符合，但有本机无法验证的" ⇒ **既不算全绿，也不算失败**，如实报出来。
+    ok(
+      "120㉓ ★★★ 上面那条探针**能被证伪**（F-01/F-07 两条破坏都见红；F-02 如实记「本机无法验证」）",
+      d325Rev.status === 2 && /2 条符合预期 \/ 0 条不符合 \/ 1 条本机无法验证/.test(d325RevOut),
+      d325Rev.status === 2 ? "2/2 见红 + 1 条无法验证（已如实记）" : String(d325Rev.stderr ?? "").slice(-300) || d325RevOut.slice(-300)
+    );
+  }
 
   // ── ⑳㉑ D324：Gemini 006 报告的 6 项（10 子项）—— 我自己的独立守卫
   //
@@ -24944,25 +25056,31 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
   //     ⇒ 它的"已修复"必须自己验一遍，不能因为它说了就信。
   //   ★ 本层与 121 的分工：121 是它给的行为断言；这里是**我按报告原文逐条重写的判据**
   //     + 一条反向验证，且**每一条都在 121 之外独立成立**（两条路都绿才算真绿）。
-  const d324 = spawnSync(process.execPath, [path.join(HERE, "_probe-d324-f01-f06.mjs")], {
-    encoding: "utf8", timeout: 120000,
-  });
-  const d324Out = String(d324.stdout ?? "");
-  const d324M = /(\d+) PASS \/ (\d+) FAIL/.exec(d324Out);
-  ok(
+  if (needProbe("_probe-d324-f01-f06.mjs", [
     "120⑳ ★★★ Gemini 006 的 6 项（10 子项）行为验证（跨平台路径 / logDirOf 门禁 / 路由注销 / 会话隔离 / 广播指纹 / 隐私）33 项",
-    d324.status === 0 && d324M !== null && Number(d324M[2]) === 0 && /PROBE-COMPLETE/.test(d324Out),
-    d324M === null ? String(d324.stderr ?? "").slice(-300) || d324Out.slice(-200) : `${d324M[1]} PASS / ${d324M[2]} FAIL`
-  );
-  const d324Rev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-d324.mjs")], {
-    encoding: "utf8", timeout: 600000,
-  });
-  const d324RevOut = String(d324Rev.stdout ?? "");
-  ok(
+  ]) & needProbe("_reverse-verify-d324.mjs", [
     "120㉑ ★★★ 上面那条探针**能被证伪**（6 种破坏 6/6 全红，且每条都有真 FAIL 行 + 探针跑完哨兵）",
-    d324Rev.status === 0 && /6 条符合预期 \/ 0 条不符合/.test(d324RevOut),
-    d324Rev.status === 0 ? "6/6" : String(d324Rev.stderr ?? "").slice(-300) || d324RevOut.slice(-300)
-  );
+  ])) {
+    const d324 = spawnSync(process.execPath, [path.join(HERE, "_probe-d324-f01-f06.mjs")], {
+      encoding: "utf8", timeout: 120000,
+    });
+    const d324Out = String(d324.stdout ?? "");
+    const d324M = /(\d+) PASS \/ (\d+) FAIL/.exec(d324Out);
+    ok(
+      "120⑳ ★★★ Gemini 006 的 6 项（10 子项）行为验证（跨平台路径 / logDirOf 门禁 / 路由注销 / 会话隔离 / 广播指纹 / 隐私）33 项",
+      d324.status === 0 && d324M !== null && Number(d324M[2]) === 0 && /PROBE-COMPLETE/.test(d324Out),
+      d324M === null ? String(d324.stderr ?? "").slice(-300) || d324Out.slice(-200) : `${d324M[1]} PASS / ${d324M[2]} FAIL`
+    );
+    const d324Rev = spawnSync(process.execPath, [path.join(HERE, "_reverse-verify-d324.mjs")], {
+      encoding: "utf8", timeout: 600000,
+    });
+    const d324RevOut = String(d324Rev.stdout ?? "");
+    ok(
+      "120㉑ ★★★ 上面那条探针**能被证伪**（6 种破坏 6/6 全红，且每条都有真 FAIL 行 + 探针跑完哨兵）",
+      d324Rev.status === 0 && /6 条符合预期 \/ 0 条不符合/.test(d324RevOut),
+      d324Rev.status === 0 ? "6/6" : String(d324Rev.stderr ?? "").slice(-300) || d324RevOut.slice(-300)
+    );
+  }
   // ── 126：v1.6.2 全量代码审计 6 项发现（F-01 ~ F-06）回归守卫 ──────────────────────
   section("情形 126：v1.6.2 全量代码审计修复守卫（card-ops 边界与模板排除 / part8 注册表符号链接与校验对齐 / V3 归档与日志路径基准 / workspace-tools 越界与同分钟碰撞）");
   {
@@ -25992,22 +26110,25 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
         const scanned = part6Mod129.scanMemorySurface(tmp129, part2Mod129.inspect(tmp129));
         const overlaps = scanned.filter((f) => f.rel === "docs/overlap.md");
 
-        const unboundProbe = spawnSync(
-          process.execPath,
-          [path.join(PROJECT_ROOT, "tools", "_probe-unbound-after-split.mjs")],
-          { encoding: "utf8", timeout: 60000 }
-        );
-
         ok(
           "129⑤ F-05：V3 项目下 projectRoot 与 memoryBase 存在同名相对路径文件时 scanMemorySurface 两份均收录不互相遮蔽",
           overlaps.length === 2,
           `overlaps=${overlaps.length}`
         );
-        ok(
+        if (needProbe("_probe-unbound-after-split.mjs", [
           "129⑥ F-06：_probe-unbound-after-split 覆盖全部宿主模块且 0 处未绑定标识符（退出码 0）",
-          unboundProbe.status === 0 && unboundProbe.stdout.includes("✓ 全部已绑定"),
-          `status=${unboundProbe.status}`
-        );
+        ])) {
+          const unboundProbe = spawnSync(
+            process.execPath,
+            [path.join(PROJECT_ROOT, "tools", "_probe-unbound-after-split.mjs")],
+            { encoding: "utf8", timeout: 60000 }
+          );
+          ok(
+            "129⑥ F-06：_probe-unbound-after-split 覆盖全部宿主模块且 0 处未绑定标识符（退出码 0）",
+            unboundProbe.status === 0 && unboundProbe.stdout.includes("✓ 全部已绑定"),
+            `status=${unboundProbe.status}`
+          );
+        }
       } finally {
         fs.rmSync(tmp129, { recursive: true, force: true });
       }

@@ -18,7 +18,8 @@
     "tools/pre-push.hook.sh",
     "tools/diagnose-compaction-*.mjs",
     "tools/rollback-team.mjs",
-    ".gitignore"
+    ".gitignore",
+    ".gitattributes"
   ],
   "deny": [
     "**/node_modules/**",

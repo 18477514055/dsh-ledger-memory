@@ -1,0 +1,10 @@
+# 跨平台 CI：测试与探针含大量按 LF 写的行级断言；显式钉死为 LF，
+# 避免 Windows runner 的 core.autocrlf=true 把工作树改成 CRLF 造成假红/假绿。
+* text=auto eol=lf
+*.sh text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.txt text eol=lf

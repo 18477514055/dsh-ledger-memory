@@ -221,6 +221,54 @@ try {
     assert.equal(settingsHttp.authorizeRequest(admitScope(() => ({})), sampleReq).status, 401);
     assert.equal(settingsHttp.authorizeRequest(admitScope(() => { throw new Error("boom"); }), sampleReq).status, 403);
   });
+  const { injectHttpRoutes } = await import("../lib/index.js");
+  check("Cordis HTTP scope: modern auth, legacy, missing provider and teardown", () => {
+    function simulate(legacy, available, deny) {
+      const results = [];
+      let attach, dispose, mounted;
+      function context(keys) {
+        return {
+          inject(names, fn) {
+            const run = () => fn(context([...keys, ...names]));
+            if (names.includes("connection.authentication")) attach = run;
+            else dispose = run();
+          },
+          get(name) {
+            if (name === "webServer" && keys.includes(name)) return { protocol: "http:" };
+            if (name !== "connection") return;
+            if (legacy) return { requestRejection: () => deny };
+            return { admit() {
+              if (!keys.includes("connection.authentication")) throw Error('cannot get property "connection.authentication" without inject');
+              return deny ? { rejection: deny } : { peer: {} };
+            } };
+          },
+        };
+      }
+      injectHttpRoutes(context([]), (scope) => {
+        assert.ok(scope.get("webServer"));
+        mounted = scope;
+        return () => results.push("disposed");
+      });
+      const request = () => {
+        const v = settingsHttp.authorizeRequest(mounted, sampleReq);
+        results.push(v.allowed ? 200 : v.status);
+      };
+      request();
+      if (available) {
+        const detach = attach();
+        request();
+        detach();
+        request();
+      }
+      dispose();
+      return results;
+    }
+    assert.deepEqual(simulate(false, true), [503, 200, 503, "disposed"]);
+    assert.deepEqual(simulate(false, true, 401), [503, 401, 503, "disposed"]);
+    assert.deepEqual(simulate(false, false), [503, "disposed"]);
+    assert.deepEqual(simulate(true, false), [200, "disposed"]);
+    assert.deepEqual(simulate(true, false, 403), [403, "disposed"]);
+  });
   console.log(`BOARD BACKEND: ${passed} passed, 0 failed`);
 } finally {
   board.flushBoardRootsStore(); installed.dispose(); server.closeAllConnections();

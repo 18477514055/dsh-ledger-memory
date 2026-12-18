@@ -1424,7 +1424,8 @@ section("情形 6b：/ledger 裸敲弹选择卡片");
   // ★ 2026-10-10：加了 `handoff`（写交接单）⇒ 8 项变 9 项。
   // ★ 2026-10-10：加了 `mode`（切压缩模式）⇒ 9 项变 10 项。
   // ★ 2026-10-10：加了 `lock`（把会话锁到某个项目目录）⇒ 10 项变 11 项。
-  eq("卡片列全十二个子命令（D180 新增 principles）", run.asked[0].request.questions[0].options.length, 12);
+  // ★ 2026-12-16（D404）：每张插件卡片追加「不回复任何东西（静默关闭）」⇒ 12 → 13
+  eq("卡片列全十二个子命令（D180 新增 principles）+ 静默关闭", run.asked[0].request.questions[0].options.length, 13);
   eq("点「显示活跃台账」⇒ 真的执行 show", r1.kind, "success");
   ok("返回的是台账正文", r1.text.includes("项目台账"), r1.text.slice(0, 150));
   // ★ 关键：卡片里选出来的，与手打 `/ledger show` 必须**一模一样**
@@ -1765,11 +1766,11 @@ section("情形 11：ledger_checkpoint 四选一");
   ok("问了用户一次", run.asked.length === 1, `asked=${run.asked.length}`);
   eq("走的是阻塞式 ask（非 askTimed）", run.asked[0].mode, "ask");
   eq("问题 id 固定", run.asked[0].request.questions[0].id, "ledger-turn-end");
-  eq("恰好四个选项", run.asked[0].request.questions[0].options.length, 4);
+  eq("V5 精简为三个选项 + 静默关闭（Q2/Q11 交接单退居二线）", run.asked[0].request.questions[0].options.length, 4);
   ok(
-    "四个选项就是用户原话的那四个",
+    "前三个选项为精简收尾项（末尾追加静默关闭，交接单已移出主路径）",
     run.asked[0].request.questions[0].options.map((o) => o.label).join("|") ===
-      "不记录台账|只记录台账|记录台账 + 执行压缩|记录台账 + 写交接单",
+      "不记录台账|只记录台账|记录台账 + 执行压缩|不回复任何东西（静默关闭）",
     run.asked[0].request.questions[0].options.map((o) => o.label).join("|")
   );
   eq("带上了 agent（否则卡片没有归属会话）", run.asked[0].request.agent !== undefined, true);
@@ -2151,7 +2152,7 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     eq("卡片已经送出去了", run.asked.length, 1);
     eq("自动路径也走阻塞式 ask", run.asked[0].mode, "ask");
     eq("自动路径不带 wait（没有 tool callId）", run.asked[0].request.wait, undefined);
-    eq("自动路径四个选项一致", run.asked[0].request.questions[0].options.length, 4);
+    eq("自动路径三个选项 + 静默关闭一致（V5 交接单退居二线）", run.asked[0].request.questions[0].options.length, 4);
     eq("steer 还没发生（答复未到）", steered.length, 0);
 
     release();
@@ -3313,7 +3314,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     eq("★ 卡片是 first-turn 而不是四选一", run.asked[0].request.questions[0].id, "ledger-first-turn");
     const opts = run.asked[0].request.questions[0].options.map((o) => o.label);
     // ★ 2026-10-10：加了第四项「锁定到某个子项目」（用户拍板：首轮卡片就该有这个选择）。
-    eq("四个选项（含锁定到子项目）", opts.length, 4);
+    eq("四个选项（含锁定到子项目）+ 静默关闭（D404）", opts.length, 5);
     ok("有「建项目」", opts.some((o) => o.includes("建项目")), opts.join("|"));
     ok("有「不建」那条", opts.some((o) => o.includes("不建")), opts.join("|"));
     ok("★★ 有「锁定」那条（对话建在总工作区时用）", opts.some((o) => o.includes("锁定")), opts.join("|"));
@@ -3482,7 +3483,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     fs.mkdirSync(path.join(root, "_a"), { recursive: true });
     for (const [d, card] of [["decisions", "D1.md"], ["lessons", "L1.md"], ["goals", "g1.md"]]) {
       fs.mkdirSync(path.join(root, d), { recursive: true });
-      fs.writeFileSync(path.join(root, d, card), "# 卡\n\n- x\n", "utf8");
+      fs.writeFileSync(path.join(root, d, card), "# 卡\n> **V5抬头**：`status: active`\n\n- x\n", "utf8");
     }
 
     // ① 默认 ⇒ 零卡片
@@ -3753,7 +3754,7 @@ section("情形 21：已有项目的台账合规检测与重构");
       ["goals", "g1.md"],
     ]) {
       fs.mkdirSync(path.join(dir, d), { recursive: true });
-      fs.writeFileSync(path.join(dir, d, cardName), "# 卡\n\n- x\n", "utf8");
+      fs.writeFileSync(path.join(dir, d, cardName), "# 卡\n> **V5抬头**：`status: active`\n\n- x\n", "utf8");
     }
     return dir;
   };
@@ -4014,7 +4015,7 @@ section("情形 21：已有项目的台账合规检测与重构");
 
     eq("弹了一张卡", run.asked.length, 1);
     eq("★ 卡片是 conform 而不是建项目", run.asked[0].request.questions[0].id, "ledger-conform");
-    ok("问题里说清了哪里不符合", /不符合/.test(run.asked[0].request.questions[0].question), run.asked[0].request.questions[0].question);
+    ok("问题里说清了哪里可补充完善（去生硬黑话）", /可补充完善|不符合/.test(run.asked[0].request.questions[0].question), run.asked[0].request.questions[0].question);
     eq("steer 唤醒了 AI", steered.length, 1);
     const t = steered[0].content[0].text;
     ok("★ 指示先预览再执行", /ledger_conform/.test(t) && /apply/.test(t), t);
@@ -9273,8 +9274,13 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
   //     ⇒ 115 → **117**；带编号 114 → **116**。
   //   ★★ 2026-11-21（D401）：新增情形 135（尾置自检钩子 L-1）⇒ 123 → **124**；带编号 122 → **123**。
   //     ★ 第三十几次当场变红 —— 这条守卫每加一个情形都会响，这正是它存在的意义。
-  eq("★ 口径：section 总数 = 125（情形 1~136）", sectionCalls, 125);
-  eq("★ 口径：其中带「情形 N」编号的 = 124", numbered, 124);
+  //   ★★ 2026-12-16（D403）：新增情形 137（扫描配额按 kind 分层）⇒ 125 → **126**；带编号 124 → **125**。
+  //     ★ 同样没有照抄 —— 先按本条自己那套正则复算（%TEMP%\probe-d403-section-count.mjs）：
+  //       126 / 125，最后一条是 `section("情形 137：按 kind 各自配额（结论面不再被碎片饿死）")`。
+  //   ★★ 2026-12-16（D404）：新增情形 138（每张卡片自带「不回复任何东西（静默关闭）」）⇒ 126 → **127**；带编号 125 → **126**
+  //   ★★ 2026-12-16（V5）：新增情形 139（V5 协议全套能力验收）⇒ 127 → **128**；带编号 126 → **127**
+  eq("★ 口径：section 总数 = 128（情形 1~139）", sectionCalls, 128);
+  eq("★ 口径：其中带「情形 N」编号的 = 127", numbered, 127);
 
   // ── ⑤ 工具名形态一致性 ───────────────────────────────────────────────────
   //   ★ D192：判据要认**两种写法**（字面量 + 常量）——
@@ -10751,23 +10757,22 @@ section("情形 36：交接单闭环（第③层）");
         messages: [],
       });
       const text = (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-      // ★ 判据用**实际文案里的词**（`先读上一次的交接单`），不要凭印象写。
-      //   我第一版写的是 `下一次交接单` —— 而实现里叫「上一次」⇒ 假红。
+      // ★ V5（Q2 拍板）：交接单已彻底退出主路径强引导，同仓对话共享台账与 STATE.md
       ok(
-        "★★★ 新会话的注入里**主动点名**了那一份交接单（这就是「无缝衔接」）",
-        /交接单/.test(text) && /先读/.test(text) && /上一次/.test(text),
+        "★★★ V5 新会话注入不再强制引导「先读上一次的交接单」（交接单已降级为外部对话可选件）",
+        !/先读上一次的交接单/.test(text) && /STATE\.md/.test(text),
         text.slice(0, 800)
       );
       ok(
-        "★★ 而且给的是**文件名**（不是只给目录 —— 只给目录等于让模型自己挑）",
-        /_handoff[\\/][0-9]{4}-\d{2}-\d{2}-\d{4}-/.test(text),
+        "★★ 且注入中明确说明仅导出给外部对话时才按需用 ledger_handoff",
+        /ledger_handoff/.test(text),
         text.slice(0, 800)
       );
       rmrf(root);
     }
   }
 
-  // 36c：没有交接单时，注入要**如实说还没有**，并指出写它的工具
+  // 36c：没有交接单时，注入不再催促写交接单，但仍提及按需导出工具
   {
     const root = mkProj("handoff-none");
     const run = makeCtx({});
@@ -10779,15 +10784,15 @@ section("情形 36：交接单闭环（第③层）");
     });
     const text = (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
     ok(
-      "★ 还没写过 ⇒ 说有这个目录、且说清「还没有交接单」",
-      /交接单/.test(text) && /还没有交接单/.test(text),
+      "★ 还没写过 ⇒ 不再在常规注入中催促「还没有交接单」",
+      !/还没有交接单/.test(text),
       text.slice(-900)
     );
-    ok("★★ 并指出用哪个工具写（否则模型不知道该干嘛）", /ledger_handoff/.test(text), text.slice(0, 900));
+    ok("★★ 并保留按需使用 ledger_handoff 的说明", /ledger_handoff/.test(text), text.slice(0, 900));
     rmrf(root);
   }
 
-  // 36d：多次交接 ⇒ 注入指向**最新那一份**（按文件名排序，不是 mtime）
+  // 36d：多次交接 ⇒ 底层 latestHandoffIn 仍按文件名排序取最新那份（不依赖 mtime）
   {
     const root = mkProj("handoff-latest");
     const run = makeCtx({});
@@ -10803,15 +10808,12 @@ section("情形 36：交接单闭环（第③层）");
     fs.utimesSync(path.join(dir, "2026-10-09-1800-晚的那份.md"), past, past);
 
     const sid = "session-hof00000-0004";
-    const d = await runPreStep(run, {
-      agent: { session: { header: { id: sid, cwd: root }, id: sid }, steer: () => {} },
-      messages: [],
-    });
-    const text = (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
+    const { latestHandoffIn } = await import("../lib/part2.js");
+    const pickedHandoff = latestHandoffIn(root, dir);
     ok(
-      "★★★ 指向的是**文件名最新**那份（`晚的那份`），而不是 mtime 最新的那份",
-      /晚的那份/.test(text) && !/早的那份/.test(text),
-      text.slice(0, 800)
+      "★★★ latestHandoffIn 指向的是**文件名最新**那份（`晚的那份`），而不是 mtime 最新的那份",
+      typeof pickedHandoff === "string" && pickedHandoff.includes("晚的那份") && !pickedHandoff.includes("早的那份"),
+      String(pickedHandoff)
     );
 
     // 36e：**永不覆盖** —— 同一分钟同一主题再写一次，不能盖掉已有的
@@ -12406,7 +12408,7 @@ section("情形 49：手搓消息必须带 producer-owned source（真机事故 
     }
   }
   // ★ 期望数写上：**调用点变少也是变化**，不能静默通过（否则有人删掉一处判据就失效了）。
-  eq("★ 静态扫到 `agent.steer(` 调用点 = 7（已剥离注释与字符串；D241 加回合末抽起）", steerSites.length, 7);
+  eq("★ 静态扫到 `agent.steer(` 调用点 = 8（含 V5 升级卡片选择确认升级路径）", steerSites.length, 8);
 
   const noSource = steerSites.filter((s) => s.obj === null || !/\bsource\s*:/.test(s.obj));
   ok(
@@ -22594,9 +22596,12 @@ section("情形 114：作废卡必须降权，且不许误伤「卡内局部结�
       const DEP = /已作废|已废弃|已撤销|已被取代|被否/;
       const heads = cards.map((c) => {
         const text = T.readCard(projRoot, DIR, c.key) ?? "";
+        // ★ V5 迁移后卡顶有 YAML/front-matter：标题要吃第一个 Markdown 标题行，
+        //   不能再把「第一个非空行」（现在是 `---`）当 heading。
+        const headingLine = text.split(/\r?\n/).find((l) => /^#{1,3}\s+/.test(l)) ?? "";
         return {
           key: c.key,
-          heading: (text.split(/\r?\n/).find((l) => l.trim() !== "") ?? "").replace(/^#+\s*/, "").trim(),
+          heading: headingLine.replace(/^#+\s*/, "").trim(),
         };
       });
       const miss = heads.filter((b) => DEP.test(b.heading) && w(b.heading).done !== true);
@@ -23123,13 +23128,27 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
     ok("118 ⏭ 发布包形态：没有 .git，跳过远端配置检查（如实跳过，不假装通过）", true, "no .git");
   } else {
     // ── ① 裸 push 必须默认落私有库 ─────────────────────────────────────
+    //   ★ 这是**本机发布工作区**的本地 git 配置；CI / 新 clone 没有 private 远端，
+    //     也就无从（更不该）验证 remote.pushDefault。那种环境如实 SKIP，不报假红。
     const pd = gitRun(["config", "--get", "remote.pushDefault"]);
     const pdVal = String(pd.stdout ?? "").trim();
-    ok(
-      "118① a ★★★ 裸 `git push` 默认落私有库（remote.pushDefault = private）",
-      pdVal === "private",
-      `remote.pushDefault = ${JSON.stringify(pdVal)}`
-    );
+    const remoteList = String(gitRun(["remote"]).stdout ?? "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const hasPrivateRemote = remoteList.includes("private");
+    if (hasPrivateRemote) {
+      ok(
+        "118① a ★★★ 裸 `git push` 默认落私有库（remote.pushDefault = private）",
+        pdVal === "private",
+        `remote.pushDefault = ${JSON.stringify(pdVal)}`
+      );
+    } else {
+      skip(
+        "118① a ★★★ 裸 `git push` 默认落私有库（remote.pushDefault = private）",
+        "干净克隆/CI 没有 private 远端；remote.pushDefault 是本机发布工作区配置，不在版本库里（不是包坏了）"
+      );
+    }
     // ★ 反向对照：如果它是 origin，那么"忘了打远端名"就直发公网 —— 这正是要防的那件事。
     ok(
       "118① b 反向对照：默认远端**不是** origin（否则裸 push 就直发公网）",
@@ -23138,9 +23157,30 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
     );
 
     // ── ②③ 钩子：公开库必须拦、且必须有解锁路 ─────────────────────────
-    const hookPath = path.join(repoRoot, ".git", "hooks", "pre-push");
-    const hasHook = fs.existsSync(hookPath);
-    ok("118② a pre-push 钩子存在（机制装上了，不只写在文档里）", hasHook, hookPath);
+    //   ★ `.git/hooks/*` 不会随 clone 分发 ⇒ CI 改测**受版本控制的模板**
+    //     `tools/pre-push.hook.sh`；本机发布工作区仍要求钩子已安装。
+    const installedHookPath = path.join(repoRoot, ".git", "hooks", "pre-push");
+    const templateHookPath = path.join(repoRoot, "tools", "pre-push.hook.sh");
+    const hasInstalledHook = fs.existsSync(installedHookPath);
+    const hasTemplate = fs.existsSync(templateHookPath);
+    if (hasPrivateRemote) {
+      ok("118② a pre-push 钩子存在（机制装上了，不只写在文档里）", hasInstalledHook, installedHookPath);
+    } else if (hasTemplate) {
+      skip(
+        "118② a pre-push 钩子存在（机制装上了，不只写在文档里）",
+        "干净克隆不携带 .git/hooks/pre-push（Git 不版本化本地钩子）；受控模板 tools/pre-push.hook.sh 已在库内，下面直接对模板跑行为断言"
+      );
+    } else {
+      ok("118② a pre-push 钩子存在（机制装上了，不只写在文档里）", false, "既无本机钩子也无受控模板 tools/pre-push.hook.sh");
+    }
+    const hookPath = hasInstalledHook && hasPrivateRemote
+      ? installedHookPath
+      : hasTemplate
+        ? templateHookPath
+        : hasInstalledHook
+          ? installedHookPath
+          : "";
+    const hasHook = hookPath !== "";
 
     if (!hasHook) {
       ok("118② b ⏭ 钩子不存在 ⇒ 下面几条无从测起（如实跳过）", true, "skip");
@@ -23170,11 +23210,24 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
             encoding: "utf8", timeout: 20000, env: { ...process.env, ...(env ?? {}) },
             input: payload ?? "",
           });
-        // 干净树：公开库当前那棵树（它由白名单构建，不含台账条目前缀）
-        const cleanRef = (() => {
-          const r = spawnSync("git", ["rev-parse", "origin/main"], { encoding: "utf8", timeout: 20000 });
-          return r.status === 0 ? String(r.stdout).trim() : "";
-        })();
+        // 干净树：公开库当前那棵树（它由白名单构建，不含台账条目前缀）。
+        // ★ 只在 origin 真是公开库时才有「干净 origin/main」可测；GitHub 上私有库
+        //   checkout 里 origin 指向 dsh-ledger-memory-private、origin/main 是研发
+        //   HEAD（含被白名单挡下的本机脚本）⇒ 既不是干净树也不是本测试的夹具。
+        const originUrl = String(gitRun(["remote", "get-url", "origin"]).stdout ?? "").trim();
+        const originIsPublic =
+          /github\.com[/:]18477514055\/dsh-ledger-memory(?:\.git)?$/i.test(originUrl) &&
+          !/ledger-memory-private/i.test(originUrl);
+        const cleanRef = originIsPublic
+          ? (() => {
+              const r = spawnSync("git", ["rev-parse", "origin/main"], {
+                cwd: repoRoot,
+                encoding: "utf8",
+                timeout: 20000,
+              });
+              return r.status === 0 ? String(r.stdout).trim() : "";
+            })()
+          : "";
         const PUB = "https://github.com/18477514055/dsh-ledger-memory.git";
         const PRIV = "https://github.com/18477514055/dsh-ledger-memory-private.git";
 
@@ -23210,11 +23263,18 @@ section("情形 118：发布分级 —— 先私有后公开（D314）");
           ? runHook("origin", PUB, { DSH_ALLOW_PUBLIC_PUSH: "1" },
               `refs/heads/main ${cleanRef} refs/heads/main ${cleanRef}\n`)
           : null;
-        ok(
-          "118③ b ★★★ 显式解锁 + 干净树 ⇒ 放行公开库（否则这套机制会把正常发布也堵死）",
-          hUnlock ? hUnlock.status === 0 : true,
-          hUnlock ? `status=${hUnlock.status} · ${String(hUnlock.stdout ?? "").slice(0, 100)}` : "无 origin/main，跳过"
-        );
+        if (hUnlock) {
+          ok(
+            "118③ b ★★★ 显式解锁 + 干净树 ⇒ 放行公开库（否则这套机制会把正常发布也堵死）",
+            hUnlock.status === 0,
+            `status=${hUnlock.status} · ${String(hUnlock.stdout ?? "").slice(0, 100)}`
+          );
+        } else {
+          skip(
+            "118③ b ★★★ 显式解锁 + 干净树 ⇒ 放行公开库（否则这套机制会把正常发布也堵死）",
+            "当前 origin 不是公开库（CI 检出的是私有研发仓库，origin/main 含被白名单挡下的探针）⇒ 没有干净公开树可作夹具；放行成功的断言在有公开库 origin 的开发工作区仍会执行"
+          );
+        }
         // ★★★ 新的一格（D394）：解锁 + **脏树** ⇒ 仍必须被拒 —— 这正是"解锁不等于免检"。
         const hUnlockDirty = runHook("origin", PUB, { DSH_ALLOW_PUBLIC_PUSH: "1" });
         ok(
@@ -28682,6 +28742,581 @@ section("情形 136：V4 中立协议防读写分裂与双前缀剥离");
   } finally {
     try { fs.rmSync(dirV4, { recursive: true, force: true }); } catch {}
     try { fs.rmSync(dirBoth, { recursive: true, force: true }); } catch {}
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 137：按 kind 各自配额（D403）—— 结论面不再被 _stash 的碎片饿死
+// ═══════════════════════════════════════════════════════════════════════════
+section("情形 137：按 kind 各自配额（结论面不再被碎片饿死）");
+{
+  const p2 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part2.js")).href);
+  const p6 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part6.js")).href);
+  const tmp137 = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-137-"));
+  try {
+    fs.mkdirSync(path.join(tmp137, "mem", "_stash"), { recursive: true });
+    fs.mkdirSync(path.join(tmp137, "mem", "decisions"), { recursive: true });
+    fs.mkdirSync(path.join(tmp137, "docs"), { recursive: true });
+    fs.writeFileSync(path.join(tmp137, "mem", "LEDGER.md"), "# t\n", "utf8");
+    fs.writeFileSync(path.join(tmp137, "docs", "guide.md"), "# guide\n", "utf8");
+    fs.writeFileSync(path.join(tmp137, "mem", "decisions", "D1.md"), "## D1 · 测试决定\n", "utf8");
+    for (let i = 0; i < 450; i += 1) fs.writeFileSync(path.join(tmp137, "mem", "_stash", "f" + String(i).padStart(4, "0") + ".md"), "- 碎片 " + i + "\n", "utf8");
+    fs.writeFileSync(path.join(tmp137, ".dsh-ledger.json"), JSON.stringify({ version: 1, protocolVersion: 3, memoryRoot: "mem", active: "LEDGER.md", decisionsDir: "decisions", lessonsDir: "lessons", goalsDir: "goals", archiveDir: "_ledger-archive" }), "utf8");
+    const info137 = p2.inspect(tmp137);
+    const scanned137 = p6.scanMemorySurface(tmp137, info137);
+    const byKind137 = {};
+    for (const f of scanned137) byKind137[f.kind] = (byKind137[f.kind] || 0) + 1;
+    ok("137① a 夹具够狠：_stash 有 450 份 > 每类预算 400", fs.readdirSync(path.join(tmp137, "mem", "_stash")).length === 450);
+    ok("137① b ★ 结论面被扫到（conclusion ≥ 1）—— 修复前为 0", (byKind137.conclusion || 0) >= 1, JSON.stringify(byKind137));
+    ok("137① c 单类仍是有界的：fragment 恰为 400 份（自己的预算，而不是被全局连坐）", byKind137.fragment === 400, JSON.stringify(byKind137));
+    ok("137① d material 未被饿死（docs/guide.md 仍在）", scanned137.some((f) => f.kind === "material" && f.rel.includes("guide.md")));
+    const counts137 = new Map();
+    for (const f of scanned137) {
+      const k = f.surface + "\u0000" + f.rel.split("/").slice(0, -1).join("/");
+      if (!counts137.has(k)) counts137.set(k, { label: f.surface, rel: f.rel.includes("/") ? f.rel.split("/").slice(0, -1).join("/") : "（项目根）", kind: f.kind, why: f.surfaceWhy, count: 0 });
+      counts137.get(k).count += 1;
+    }
+    const map137 = p6.renderSurfaceMap([...counts137.values()]);
+    ok("137② a 面地图出现「③ 已有的结论与历史」段", map137.includes("③ 已有的结论与历史"));
+    ok("137② b 面地图点名了「决策卡」", map137.includes("决策卡"));
+    const realInfo137 = p2.inspect(PROJECT_ROOT);
+    const realScanned137 = p6.scanMemorySurface(PROJECT_ROOT, realInfo137);
+    const realBase137 = realInfo137.memoryBase || path.join(PROJECT_ROOT, realInfo137.memoryRoot || "");
+    const cardDirs137 = [realInfo137.decisionsDir, realInfo137.lessonsDir, realInfo137.goalsDir]
+      .filter((d) => typeof d === "string" && d !== "")
+      .map((d) => path.join(realBase137, d));
+    const hasRealCards137 = cardDirs137.some((d) => {
+      try {
+        return fs.statSync(d).isDirectory() && fs.readdirSync(d).some((n) => n.endsWith(".md"));
+      } catch {
+        return false;
+      }
+    });
+    if (!hasRealCards137) {
+      skip(
+        "137③ a 真项目：conclusion 被扫到（>0）",
+        "本项目自己的 decisions/lessons/goals 卡片不在版本库（干净克隆即如此）—— 数据不在，不是扫描缺陷；上面的夹具断言已覆盖该行为"
+      );
+    } else {
+      ok("137③ a 真项目：conclusion 被扫到（>0）", realScanned137.some((f) => f.kind === "conclusion"));
+    }
+  } finally {
+    try { fs.rmSync(tmp137, { recursive: true, force: true }); } catch {}
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 138：每张插件卡片都自带「不回复任何东西（静默关闭）」+ 选它零 steer（D404）
+//   ★ 用户 2026-12-16：「允许由我们插件带来的所有条目，都自带一个选项。
+//     这个选项的作用就是不回复任何东西，模型也不会被触发。」
+//   ★ 另一半用户原话：「现在的卡片很多即使选了不用改那个选项之后，模型也会被触发」
+//     ⇒ 本情形同时守「不用改」这条老选项不再 steer（旧实现会白白唤醒一轮）。
+// ═══════════════════════════════════════════════════════════════════════════
+section("情形 138：每张插件卡片自带「不回复任何东西（静默关闭）」+ 选它零 steer（D404）");
+{
+  const defs138 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "defs.js")).href);
+  const p3_138 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part3.js")).href);
+  const SILENT = defs138.SILENT_OPTION_LABEL;
+  const settle138 = async () => {
+    for (let i = 0; i < 12; i += 1) await new Promise((r) => setTimeout(r, 0));
+  };
+
+  // ① 纯函数契约
+  ok("138① a SILENT_OPTION_LABEL 非空字符串", typeof SILENT === "string" && SILENT.length > 0, String(SILENT));
+  const baseOpts138 = [{ label: "甲", description: "a" }];
+  const withSilent138 = defs138.withSilentOption(baseOpts138);
+  ok(
+    "138① b withSilentOption 在末尾追加一项且不改原数组",
+    withSilent138.length === 2 && withSilent138[1].label === SILENT && baseOpts138.length === 1,
+    withSilent138.map((o) => o.label).join("|")
+  );
+  ok(
+    "138① c withSilentOption 幂等（不会重复追加）",
+    defs138.withSilentOption(withSilent138).length === 2 &&
+      defs138.withSilentOption(withSilent138).map((o) => o.label).join("|") === withSilent138.map((o) => o.label).join("|")
+  );
+  eq("138① d choiceOfLabel(SILENT) = silent", p3_138.choiceOfLabel(SILENT), "silent");
+  eq("138① e conformChoiceOf(SILENT) = silent", p3_138.conformChoiceOf(SILENT), "silent");
+  eq("138① f firstTurnChoiceOf(SILENT) = silent", p3_138.firstTurnChoiceOf(SILENT), "silent");
+
+  // ② 回合末四选一：卡片带静默项；选静默 ⇒ 0 steer
+  {
+    const run = makeCtx({ withUserQuestions: true });
+    mod.apply(run.ctx, { turnEndOffer: true });
+    run.setAnswer(() => ({ answers: [{ id: "ledger-turn-end", selected: [SILENT] }] }));
+    const steered = [];
+    const agent = { session: { header: { id: "s138-turn", cwd: tmpProject("d404-turn") }, id: "s138-turn" }, steer: (m) => steered.push(m) };
+    await fire(run, "agent/turn-stopping", { agent, turn: 2 });
+    await settle138();
+    const opts = run.asked[0]?.request?.questions?.[0]?.options?.map((o) => o.label) ?? [];
+    ok("138② a 回合末四选一卡片带静默项", opts.includes(SILENT), opts.join("|"));
+    eq("138② b 在回合末卡片选「不回复任何东西」⇒ steer 0 次（模型不被触发）", steered.length, 0);
+    rmrf(agent.session.header.cwd);
+  }
+
+  // ③ ledger_checkpoint 工具：卡片带静默项；choice=silent 且 next 明说静默
+  {
+    const root = tmpProject("d404-ckpt");
+    const run = makeCtx({ withUserQuestions: true });
+    mod.apply(run.ctx, {});
+    run.setAnswer(() => ({ answers: [{ id: "ledger-turn-end", selected: [SILENT] }] }));
+    const T = run.registeredTools;
+    const r = await T.get("ledger_checkpoint").execute({}, { ...execFor(root, "s138-ckpt"), callId: "call-138" });
+    const opts = run.asked[0]?.request?.questions?.[0]?.options?.map((o) => o.label) ?? [];
+    ok("138③ a ledger_checkpoint 卡片带静默项", opts.includes(SILENT), opts.join("|"));
+    eq("138③ b 选静默 ⇒ choice=silent", r.choice, "silent");
+    ok("138③ c next 明说静默关闭、不要调用工具", /静默关闭/.test(String(r.next)) && /不要/.test(String(r.next)), String(r.next));
+    rmrf(root);
+  }
+
+  // ④ 合规卡片：卡片带静默项；选静默 ⇒ 0 steer；选「不用改」⇒ 也 0 steer（用户点名的旧缺陷）
+  const mkNonConf138 = (tag) => {
+    const dir = tmpProject(tag);
+    fs.writeFileSync(path.join(dir, "LEDGER.md"), "# 台账\n" + Array.from({ length: 30 }, (_, i) => `- ${i}`).join("\n") + "\n", "utf8");
+    fs.writeFileSync(path.join(dir, ".dsh-ledger.json"), JSON.stringify({ version: 1, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_a", maxActiveLines: 10, revision: 1 }), "utf8");
+    fs.writeFileSync(path.join(dir, "DECISIONS.md"), "# 决策\n", "utf8");
+    fs.mkdirSync(path.join(dir, "_a"), { recursive: true });
+    return dir;
+  };
+  for (const [tag, picked] of [["silent", SILENT], ["skip", "不用改"]]) {
+    const root = mkNonConf138(`d404-conform-${tag}`);
+    const run = makeCtx({ withUserQuestions: true });
+    mod.apply(run.ctx, { settingPrecedence: "project" });
+    run.setAnswer(() => ({ answers: [{ id: "ledger-conform", selected: [picked] }] }));
+    const steered = [];
+    const agent = { session: { header: { id: `s138-conform-${tag}`, cwd: root }, id: `s138-conform-${tag}` }, steer: (m) => steered.push(m) };
+    await fire(run, "agent/turn-stopping", { agent, turn: 1 });
+    await settle138();
+    if (tag === "silent") {
+      const opts = run.asked[0]?.request?.questions?.[0]?.options?.map((o) => o.label) ?? [];
+      eq("138④ a 合规卡片确实弹出", run.asked[0]?.request?.questions?.[0]?.id, "ledger-conform");
+      ok("138④ b 合规卡片带静默项", opts.includes(SILENT), opts.join("|"));
+      eq("138④ c 合规卡片选静默 ⇒ steer 0 次", steered.length, 0);
+    } else {
+      eq("138④ d 合规卡片选「不用改」⇒ steer 0 次（不再白唤一轮）", steered.length, 0);
+    }
+    rmrf(root);
+  }
+
+  // ⑤ 首轮建项目卡片：带静默项；选静默 ⇒ 0 steer
+  {
+    const root = tmpProject("d404-first");
+    const run = makeCtx({ withUserQuestions: true });
+    mod.apply(run.ctx, {});
+    run.setAnswer(() => ({ answers: [{ id: "ledger-first-turn", selected: [SILENT] }] }));
+    const steered = [];
+    const agent = { session: { header: { id: "s138-first", cwd: root }, id: "s138-first" }, steer: (m) => steered.push(m) };
+    await fire(run, "agent/turn-stopping", { agent, turn: 1 });
+    await settle138();
+    const opts = run.asked[0]?.request?.questions?.[0]?.options?.map((o) => o.label) ?? [];
+    eq("138⑤ a 首轮卡片确实弹出", run.asked[0]?.request?.questions?.[0]?.id, "ledger-first-turn");
+    ok("138⑤ b 首轮卡片带静默项", opts.includes(SILENT), opts.join("|"));
+    eq("138⑤ c 首轮卡片选静默 ⇒ steer 0 次", steered.length, 0);
+    rmrf(root);
+  }
+
+  // ⑥ ledger_principles_access 卡片：带静默项；选静默 ⇒ 未授权
+  {
+    const root = tmpProject("d404-principle");
+    const run = makeCtx({ withUserQuestions: true });
+    mod.apply(run.ctx, {});
+    run.setAnswer(() => ({ answers: [{ id: "ledger-principles-access", selected: [SILENT] }] }));
+    const T = run.registeredTools;
+    const r = await T.get("ledger_principles_access").execute({ reason: "selftest" }, { agent: { session: { header: { id: "s138-pa", cwd: root } }, id: "s138-pa" }, callId: "c138pa" });
+    const opts = run.asked[0]?.request?.questions?.[0]?.options?.map((o) => o.label) ?? [];
+    ok("138⑥ a 原则授权卡片带静默项", opts.includes(SILENT), opts.join("|"));
+    eq("138⑥ b 原则授权卡片选静默 ⇒ 未授权", r.authorized, false);
+    rmrf(root);
+  }
+
+  // ⑦ 裸 /ledger 子命令卡片：带静默项；选静默 ⇒ 纯关闭（零文本、不执行子命令）
+  {
+    const root = tmpProject("d404-ledger-menu");
+    const run = makeCtx({ withUserQuestions: true });
+    mod.apply(run.ctx, {});
+    run.setAnswer(() => ({ answers: [{ id: "ledger-subcommand", selected: [SILENT] }] }));
+    const cmd = run.registeredCommands.get("ledger");
+    const res = await cmd.handler({ commandId: "c138", agent: { session: { header: { id: "s138-cmd", cwd: root } } }, rawInput: "", attachments: [], signal: new AbortController().signal });
+    const opts = run.asked[0]?.request?.questions?.[0]?.options?.map((o) => o.label) ?? [];
+    ok("138⑦ a /ledger 裸敲选择卡片带静默项", opts.includes(SILENT), opts.join("|"));
+    eq("138⑦ b 选静默 ⇒ 静默返回（文本为空）", res.text, "");
+    rmrf(root);
+  }
+
+  // ⑧ 结构面：所有 userQuestions.ask 的 options 都经 withSilentOption（源码级，防以后新卡漏加）
+  {
+    const srcAll138 = ["part2-tools.js", "part3.js", "part5.js"].map((f) => fs.readFileSync(path.join(PROJECT_ROOT, "lib", f), "utf8")).join("\n");
+    // 每一处 `options:` 定义（卡片）都应来自 withSilentOption 包裹/追加过的常量
+    const allOptions138 = [...srcAll138.matchAll(/^\s*options:\s*(.+),\s*$/gm)].map((m) => m[1].trim());
+    // `.map((o) => o.label)` = 软失败回执里给模型看的纯标签列表（不是卡片选项），不算卡片 options
+    const rawOptions138 = allOptions138.filter((x) => !/\.map\(/.test(x));
+    // ★ 唯一的例外：part2-tools 的 OPTIONS 本身在定义处就是 `withSilentOption([...])`（见下面的定义断言）
+    const isWrapped138 = (x) => /withSilentOption\(/.test(x) || x === "OPTIONS";
+    ok("138⑧ a 源码里卡片 options 赋值处存在（≥5）", rawOptions138.length >= 5, rawOptions138.join(" ;; "));
+    ok(
+      "138⑧ b 每一处卡片 options 都是 withSilentOption(...) 包裹的（以后新卡漏加当场红）",
+      rawOptions138.every(isWrapped138),
+      rawOptions138.filter((x) => !isWrapped138(x)).join(" ;; ")
+    );
+    ok(
+      "138⑧ c 例外 OPTIONS 的定义确实用 withSilentOption 包裹",
+      /const OPTIONS\s*=\s*withSilentOption\(/.test(srcAll138),
+      "part2-tools.js 的 OPTIONS 定义不是 withSilentOption"
+    );
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 139：V5 协议全套能力验收（11 态标准抬头 / 断点续传批补 / lessons 纠偏替代 /
+//          低门槛选块归档与 outputTokens 四级防误沉 / 双段 STATE.md + 压后 goalsBlock /
+//          记忆地图 2.0 + 零 AI 动态唤醒 / 悬空旧卡代际作废 + V5 温和升级询问）
+// ═══════════════════════════════════════════════════════════════════════════
+section("情形 139：V5 协议全套能力验收");
+{
+  const v5p = await import("../lib/v5-protocol.js");
+  const v5c = await import("../lib/v5-cooling.js");
+  const v5s = await import("../lib/v5-state.js");
+  const v5r = await import("../lib/v5-recall.js");
+  const v5u = await import("../lib/v5-card-ui.js");
+  const fpMod = await import("../lib/fingerprint.js");
+  const p3Mod = await import("../lib/part3.js");
+  const p2Mod = await import("../lib/part2.js");
+
+  // ── 139① 11 态规格与前 20–30 行标准抬头 + 指纹协同 ──────────────────────
+  {
+    eq("139① a 11 态齐全（含 custom）", v5p.V5_STATUS_LIST.length, 11);
+    ok("139① b 包含 custom 与 failed/rejected/superseded", v5p.V5_STATUS_LIST.includes("custom") && v5p.V5_STATUS_LIST.includes("failed") && v5p.V5_STATUS_LIST.includes("superseded"));
+    eq("139① c superseded/deprecated 地图权重为 0（硬退出常规榜）", v5p.v5StatusSpecOf("superseded").weightMultiplier === 0 && v5p.v5StatusSpecOf("deprecated").weightMultiplier === 0, true);
+    eq("139① d failed/rejected 进入防重踩警示池", v5p.v5StatusSpecOf("failed").inWarningPool === true && v5p.v5StatusSpecOf("rejected").inWarningPool === true, true);
+    eq("139① e legacy 老卡取消缺值红利（权重 0.6 < active 1.0）", v5p.v5StatusSpecOf("legacy").weightMultiplier < 1.0, true);
+
+    const cardText = v5p.applyV5HeaderToText(
+      "## D1 · 测试卡\n\n详细正文在这里。\n",
+      {
+        status: "custom",
+        customLabel: "架构冻结",
+        confidence: "verified",
+        scope: ["归档机制", "V5"],
+        triggers: ["选块归档", "lostLines"],
+        files: ["lib/part4.js"],
+        summary: "选块归档替代手抄 400 行",
+        progress: "已完成",
+        rationale: "降低模型维护门槛",
+      },
+      { kind: "decisions", project: "0011223344556677", key: "D1" }
+    );
+    const parsed = v5p.parseV5Header(cardText);
+    const r3 = fpMod.readFingerprint3(cardText);
+    ok("139① f V5 抬头往返解析准确（status=custom + customLabel + triggers + summary）",
+      parsed.isV5 === true && parsed.status === "custom" && parsed.customLabel === "架构冻结" && parsed.triggers.includes("lostLines") && parsed.summary.includes("选块归档"),
+      JSON.stringify(parsed)
+    );
+    ok("139① g 套用 V5 抬头后三重指纹自证位完全合法", r3.ok === true, JSON.stringify(r3));
+  }
+
+  // ── 139② 断点续传老卡全量批补（ledger_migrate op: v5 / v5_commit） ───────
+  {
+    const root = tmpProject("v5-migrate");
+    const run = makeCtx({});
+    mod.apply(run.ctx, {});
+    const initTool = run.registeredTools.get("ledger_init");
+    const migTool = run.registeredTools.get("ledger_migrate");
+    const writeTool = run.registeredTools.get("ledger_write");
+    const exec = { agent: { session: { header: { id: "s139-mig", cwd: root }, id: "s139-mig" } } };
+    await initTool.execute({ root, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", maxActiveLines: 300 }, exec);
+    const memBase = p2Mod.memoryBaseOf(p2Mod.inspect(root), root);
+    // 放入 3 张无 V5 抬头的老决策卡
+    for (const k of ["D1", "D2", "D3"]) {
+      fs.writeFileSync(path.join(memBase, "decisions", `${k}.md`), `## ${k} · 老决策 ${k}\n\n旧正文。\n`, "utf8");
+    }
+    const b1 = await migTool.execute({ root, op: "v5", batchSize: 2 }, exec);
+    ok("139② a 首批拉取 2 张老卡且剩余 3 张", b1.ok === true && b1.batch.length === 2 && b1.remainingCount === 3, JSON.stringify(b1));
+    ok("139② b 断点续传进度文件已落盘", fs.existsSync(path.join(memBase, v5p.V5_UPGRADE_PROGRESS_REL)));
+    const c1 = await migTool.execute({
+      root,
+      op: "v5_commit",
+      updates: b1.batch.map((x) => ({
+        relPath: x.relPath,
+        kind: x.kind,
+        key: x.key,
+        status: "active",
+        summary: `结论 ${x.key}`,
+        triggers: [`别名_${x.key}`],
+      })),
+    }, exec);
+    ok("139② c 首批提交后剩余 1 张（未提前盖章 V5）", c1.ok === true && c1.appliedCount === 2 && c1.remainingCount === 1 && c1.allCompleted === false, JSON.stringify(c1));
+    const b2 = await migTool.execute({ root, op: "v5", batchSize: 2 }, exec);
+    const c2 = await migTool.execute({
+      root,
+      op: "v5_commit",
+      updates: b2.batch.map((x) => ({
+        relPath: x.relPath,
+        kind: x.kind,
+        key: x.key,
+        status: "done",
+        summary: `完成 ${x.key}`,
+      })),
+    }, exec);
+    const mfAfter = p2Mod.readManifest(root);
+    ok("139② d 全部补齐后 allCompleted=true 且清单 protocolVersion 自动升至 5", c2.allCompleted === true && mfAfter?.protocolVersion === 5, JSON.stringify({ c2, pv: mfAfter?.protocolVersion }));
+
+    // 顺手验新卡 supersedes 自动回写旧卡 D1 → superseded
+    const wNew = await writeTool.execute({
+      root,
+      target: "decisions",
+      content: "## D4 · 新结论替代 D1\n\n详细依据。\n",
+      v5: { status: "active", supersedes: ["D1"], summary: "D4 取代 D1", triggers: ["新口径"] },
+    }, exec);
+    const d1Hdr = v5p.parseV5Header(fs.readFileSync(path.join(memBase, "decisions", "D1.md"), "utf8"));
+    ok("139② e 新写决策卡传 supersedes 自动回写旧卡为 superseded + replacedBy=D4", wNew.ok === true && d1Hdr.status === "superseded" && d1Hdr.replacedBy === "D4", JSON.stringify(d1Hdr));
+    rmrf(root);
+  }
+
+  // ── 139③ ledger_lessons 纠偏 revise / 替代 supersede / 退役 retire ─────────
+  {
+    const root = tmpProject("v5-lessons");
+    const run = makeCtx({});
+    mod.apply(run.ctx, {});
+    const initTool = run.registeredTools.get("ledger_init");
+    const lesTool = run.registeredTools.get("ledger_lessons");
+    const exec = { agent: { session: { header: { id: "s139-les", cwd: root }, id: "s139-les" } } };
+    await initTool.execute({ root, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", maxActiveLines: 300 }, exec);
+
+    const a1 = await lesTool.execute({ root, op: "add", type: "教训", kind: "尺子错", title: "错误旧教训", cause: "当时猜错了", fix: "旧错做法", files: ["lib/part6.js"], triggers: ["旧错坑"] }, exec);
+    ok("139③ a add 自动带 V5 抬头", a1.ok === true && a1.v5Status === "active", JSON.stringify(a1));
+
+    const sup = await lesTool.execute({ root, op: "supersede", id: a1.id, title: "正确新教训", cause: "实测根因", fix: "正确做法", files: ["lib/part6.js"], triggers: ["新避坑"], reason: "原结论有误" }, exec);
+    ok("139③ b supersede 生成新卡且把旧错卡标为 superseded", sup.ok === true && sup.oldMarkedSuperseded === true && sup.newId !== a1.id, JSON.stringify(sup));
+
+    const lDef = await lesTool.execute({ root, op: "list" }, exec);
+    const lAll = await lesTool.execute({ root, op: "list", includeRetired: true }, exec);
+    ok("139③ c 默认 list 隐藏已替代旧错条，includeRetired:true 可完整回溯", lDef.count === 1 && lDef.retiredHidden === 1 && lAll.count === 2, JSON.stringify({ def: lDef.count, hidden: lDef.retiredHidden, all: lAll.count }));
+
+    const rev = await lesTool.execute({ root, op: "revise", id: sup.newId, fix: "修正后的精确做法", reason: "补充边界" }, exec);
+    ok("139③ d revise 原地纠偏成功且自动留写前备份", rev.ok === true && typeof rev.backup === "string", JSON.stringify(rev));
+
+    const ret = await lesTool.execute({ root, op: "retire", id: sup.newId, reason: "环境已升级不再适用" }, exec);
+    const lAfterRet = await lesTool.execute({ root, op: "list" }, exec);
+    ok("139③ e retire 标 deprecated 并退出默认活跃列表", ret.ok === true && ret.v5Status === "deprecated" && lAfterRet.count === 0, JSON.stringify({ ret, count: lAfterRet.count }));
+    rmrf(root);
+  }
+
+  // ── 139④ 低门槛选块归档 + outputTokens 刻度 + 4 级渐进防误下沉 ──────────────
+  {
+    const root = tmpProject("v5-cooling");
+    const run = makeCtx({});
+    mod.apply(run.ctx, {});
+    const initTool = run.registeredTools.get("ledger_init");
+    const writeTool = run.registeredTools.get("ledger_write");
+    const archTool = run.registeredTools.get("ledger_archive");
+    const exec = { agent: { session: { header: { id: "s139-cool", cwd: root }, id: "s139-cool" } } };
+    await initTool.execute({ root, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", maxActiveLines: 300 }, exec);
+    const sampleLedger = [
+      "# 项目台账",
+      "",
+      "## 一、总纲与硬规矩",
+      "- 绝不引入第二 AI。",
+      "",
+      "## 二、已完成旧模块（done）",
+      "<!-- v5:done -->",
+      "- 早期一次性迁移脚本已完工。",
+      "",
+      "## 三、当前核心检索模块",
+      "- 正在调优 file-anchor.js 与 search.js 的 BM25 召回权重。",
+      "",
+    ].join("\n");
+    await writeTool.execute({ root, target: "active", mode: "replace", content: sampleLedger }, exec);
+
+    const memBase = p2Mod.memoryBaseOf(p2Mod.inspect(root), root);
+    // 累加 80K 净产出 outputTokens（非 totalTokens）
+    v5c.recordV5WorkOutput(memBase, 80000);
+    const planRes = await archTool.execute({ root, plan: true, taskContext: "调优 file-anchor.js 与 search.js 的 BM25 召回" }, exec);
+    ok("139④ a plan:true 返回全部区块且记录累计净产出 outputTokens", planRes.ok === true && planRes.cumOutputTokens >= 80000 && planRes.blocks.length === 3, JSON.stringify(planRes));
+    ok("139④ b 已完成块进入冷却候选；铁律与当前高相关块被强制保护不下沉",
+      planRes.coolingCandidates.some((c) => c.id === "B2") &&
+      planRes.protectedBlocks.some((p) => p.id === "B1") &&
+      planRes.protectedBlocks.some((p) => p.id === "B3"),
+      JSON.stringify({ cand: planRes.coolingCandidates, prot: planRes.protectedBlocks })
+    );
+
+    // 低门槛选块归档：只传 blocks: ["B2"]，不传 entries 与 newActive！
+    const blkArch = await archTool.execute({ root, blocks: ["B2"], tier: 2, label: "V5选块测试" }, exec);
+    const activeAfter = fs.readFileSync(path.join(memBase, "LEDGER.md"), "utf8");
+    const archContent = fs.readFileSync(path.join(memBase, blkArch.archivedTo), "utf8");
+    ok("139④ c 低门槛选块归档 L2 成功（零手抄 newActive），原文进只追加归档且底部自动留极简指针",
+      blkArch.ok === true && blkArch.blockArchive === true && blkArch.tier === 2 &&
+      archContent.includes("早期一次性迁移脚本已完工") &&
+      activeAfter.includes(v5c.V5_POINTER_SECTION_HEADING) &&
+      !activeAfter.includes("早期一次性迁移脚本已完工"),
+      JSON.stringify(blkArch)
+    );
+    // L1 折叠摘要模式测试
+    const blkFold = await archTool.execute({ root, blocks: ["B2"], tier: 1, summary: "检索调优阶段精简摘要" }, exec);
+    const activeFold = fs.readFileSync(path.join(memBase, "LEDGER.md"), "utf8");
+    ok("139④ d 选块归档 L1 模式原地保留折叠精简摘要标记", blkFold.ok === true && activeFold.includes("<!-- v5:tier=1 -->") && activeFold.includes("检索调优阶段精简摘要"), JSON.stringify(blkFold));
+    rmrf(root);
+  }
+
+  // ── 139⑤ 双段 STATE.md + 压后首轮补全 goalsBlock ──────────────────────────
+  {
+    const root = tmpProject("v5-state");
+    const run = makeCtx({});
+    mod.apply(run.ctx, {});
+    const initTool = run.registeredTools.get("ledger_init");
+    const logWriteTool = run.registeredTools.get("ledger_log_write");
+    const goalsTool = run.registeredTools.get("ledger_goals");
+    const execA = { agent: { session: { header: { id: "sess-aaaa-1111", cwd: root }, id: "sess-aaaa-1111" } } };
+    const execB = { agent: { session: { header: { id: "sess-bbbb-2222", cwd: root }, id: "sess-bbbb-2222" } } };
+    await initTool.execute({ root, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", maxActiveLines: 300 }, execA);
+    await goalsTool.execute({ root, op: "upsert", id: "g1", title: "攻克 V5 长期记忆", parent: "-", status: "root" }, execA);
+    await logWriteTool.execute({
+      root,
+      title: "会话 A 推进",
+      hotState: { cursor: "编辑 part4.js", deadEnds: ["不要按回合数算冷却"], tempRules: ["绝不引入第二 AI"] },
+    }, execA);
+    await logWriteTool.execute({
+      root,
+      title: "会话 B 排查",
+      hotState: { cursor: "排查 card-ui", nextAction: "跑完 selftest" },
+    }, execB);
+    const info = p2Mod.inspect(root);
+    const memBase = p2Mod.memoryBaseOf(info, root);
+    const stateMd = fs.readFileSync(path.join(memBase, v5s.V5_STATE_MD_REL), "utf8");
+    ok("139⑤ a STATE.md 双段合一且并发保留会话 A 与 B 互不覆盖",
+      stateMd.includes("项目此刻全貌") && stateMd.includes("sess-aaa") && stateMd.includes("sess-bbb") && stateMd.includes("不要按回合数算冷却"),
+      stateMd.slice(0, 600)
+    );
+    const afterCmp = p3Mod.renderInjection(info, undefined, { capsule: { userMessages: ["原话"] } });
+    ok("139⑤ b 压缩后首轮注入已补全 goalsBlock 与 STATE.md 此刻状态锚点",
+      afterCmp.includes("攻克 V5 长期记忆") && afterCmp.includes("此刻状态锚点"),
+      afterCmp.slice(0, 600)
+    );
+    rmrf(root);
+  }
+
+  // ── 139⑥ 记忆地图 2.0 + 零 AI 尾置动态唤醒（重定向 + 防重踩 + lessons ≤2 + 去重） ──
+  {
+    const root = tmpProject("v5-recall");
+    const run = makeCtx({});
+    mod.apply(run.ctx, {});
+    const initTool = run.registeredTools.get("ledger_init");
+    const exec = { agent: { session: { header: { id: "s139-rec", cwd: root }, id: "s139-rec" } } };
+    await initTool.execute({ root, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", maxActiveLines: 300 }, exec);
+    const info = p2Mod.inspect(root);
+    const memBase = p2Mod.memoryBaseOf(info, root);
+
+    // 写入 4 类状态卡 + 3 张教训卡（测上限 ≤2）
+    fs.writeFileSync(path.join(memBase, "decisions", "D10.md"), v5p.applyV5HeaderToText("## D10\n", { status: "superseded", replacedBy: "D11", triggers: ["老压缩线"], summary: "旧 50% 线" }), "utf8");
+    fs.writeFileSync(path.join(memBase, "decisions", "D11.md"), v5p.applyV5HeaderToText("## D11\n", { status: "active", scope: ["压缩策略"], triggers: ["70% 压缩线"], summary: "现行 70% 高保真压缩线" }), "utf8");
+    fs.writeFileSync(path.join(memBase, "decisions", "D12.md"), v5p.applyV5HeaderToText("## D12\n", { status: "deprecated", triggers: ["已废弃测试词"], summary: "废弃垃圾" }), "utf8");
+    fs.writeFileSync(path.join(memBase, "decisions", "D13.md"), v5p.applyV5HeaderToText("## D13\n", { status: "failed", scope: ["冷却机制"], triggers: ["回合数冷却"], summary: "按回合数冷却在短插话下误下沉", rationale: "改用 outputTokens" }), "utf8");
+    for (const n of [1, 2, 3]) {
+      fs.writeFileSync(path.join(memBase, "lessons", `L${n}.md`), v5p.applyV5HeaderToText(`## 教训 L${n}\n`, { status: "active", files: ["lib/part4.js"], triggers: ["选块归档"], summary: `避坑要点 ${n}` }), "utf8");
+    }
+
+    const map2 = v5r.renderV5MemoryMap2(memBase, info);
+    ok("139⑥ a 记忆地图 2.0 过滤 superseded/deprecated 且展示专题分布与干货胶囊",
+      map2.includes("记忆地图 2.0") && map2.includes("D11") && !map2.includes("[D10") && !map2.includes("[D12"),
+      map2
+    );
+
+    const pushedSet = new Set();
+    const rec1 = v5r.runV5DynamicRecall(memBase, info, {
+      userText: "老压缩线 和 回合数冷却 以及 选块归档",
+      recentFiles: ["lib/part4.js"],
+      alreadyPushed: pushedSet,
+    });
+    ok("139⑥ b 动态唤醒自动重定向 D10→D11、弹出 D13 防重踩警示、严守教训 ≤2 条预算",
+      rec1 !== undefined &&
+      rec1.text.includes("D11") &&
+      rec1.text.includes("D13") &&
+      rec1.text.includes("⚠️试错失败") &&
+      rec1.lessons.length === 2 &&
+      !rec1.text.includes("D12"),
+      JSON.stringify(rec1)
+    );
+    for (const k of rec1.pushedKeys) pushedSet.add(k);
+    const rec2 = v5r.runV5DynamicRecall(memBase, info, {
+      userText: "老压缩线 和 回合数冷却",
+      alreadyPushed: pushedSet,
+    });
+    ok("139⑥ c 同会话已推过卡片自动去重不重推（省 token）", rec2 === undefined, JSON.stringify(rec2));
+    const recNone = v5r.runV5DynamicRecall(memBase, info, { userText: "完全毫不相干的量子物理诗词" });
+    ok("139⑥ d 无高置信命中返回 undefined（0 注入）", recNone === undefined, JSON.stringify(recNone));
+    rmrf(root);
+  }
+
+  // ── 139⑦ 提问卡片悬空旧卡代际作废 + V5 温和升级询问一次 ──────────────────
+  {
+    const root = tmpProject("v5-card-ui");
+    const run = makeCtx({ withUserQuestions: true });
+    mod.apply(run.ctx, {});
+    const initTool = run.registeredTools.get("ledger_init");
+    const sid = "s139-ui";
+    const steered = [];
+    const agent = {
+      session: { header: { id: sid, cwd: root }, id: sid },
+      steer: (msg) => steered.push(msg),
+    };
+    await initTool.execute({ root, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", maxActiveLines: 300 }, { agent });
+    const memBase = p2Mod.memoryBaseOf(p2Mod.inspect(root), root);
+    // 塞一张无抬头老卡以触发 V5 温和升级卡片
+    fs.writeFileSync(path.join(memBase, "decisions", "D1.md"), "## D1 · 旧卡\n\n正文\n", "utf8");
+
+    // ⑦a 模拟卡片悬空期间用户发了新消息（触发 bumpV5CardEpoch）⇒ 事后误点“升级到 V5”绝不 steer 回魂！
+    let resolveDelayed;
+    run.setAnswer(() => new Promise((res) => { resolveDelayed = res; }));
+    const info = p2Mod.inspect(root);
+    const { latestStateForTest } = await import("../lib/defs.js");
+    const st = latestStateForTest;
+    const asked1 = v5u.offerV5UpgradeChoice(run.ctx, st, agent, info, { isLiveRootAgent: () => true, readManifest: p2Mod.readManifest });
+    ok("139⑦ a V3 老项目带存量老卡温和弹出 V5 升级卡且带静默项",
+      asked1 === true && run.asked.length === 1 && run.asked[0].request.questions[0].options.some((o) => o.label.includes("静默关闭")),
+      JSON.stringify(run.asked[0]?.request?.questions?.[0]?.options)
+    );
+    // 模拟用户发新消息：epoch 递增且 autoOfferPending 立即释放（不卡死 30 分钟）
+    v5u.bumpV5CardEpoch(st, sid);
+    ok("139⑦ b 发新消息后 autoOfferPending 立即释放", st.autoOfferPending.has(sid) === false);
+    resolveDelayed({ answers: [{ id: "ledger-v5-upgrade", selected: [v5u.V5_UPGRADE_OPTIONS[0].label] }] });
+    await new Promise((r) => setTimeout(r, 20));
+    eq("139⑦ c 事后误点悬空旧卡 ⇒ 0 次 steer（绝不回魂污染新话题）", steered.length, 0);
+
+    // ⑦b 选「以后不再提示」⇒ 0 steer 且落盘 v5UpgradeDeclined
+    st.v5UpgradeAsked.delete(sid);
+    run.setAnswer(() => ({ answers: [{ id: "ledger-v5-upgrade", selected: [v5u.V5_UPGRADE_OPTIONS[2].label] }] }));
+    v5u.offerV5UpgradeChoice(run.ctx, st, agent, p2Mod.inspect(root), { isLiveRootAgent: () => true, readManifest: p2Mod.readManifest });
+    await new Promise((r) => setTimeout(r, 20));
+    const mfDec = p2Mod.readManifest(root);
+    ok("139⑦ d 选「以后不再提示」⇒ 0 steer 且落盘 v5UpgradeDeclined", steered.length === 0 && typeof mfDec?.v5UpgradeDeclined === "string", JSON.stringify(mfDec));
+
+    // ⑦e 复现真实线上场景：老对话续跑（turn=5）+ 带有旧版 protocolDeclined ⇒ 依然精准弹一次 V5 升级卡且不重复弹
+    const mfOld = p2Mod.readManifest(root);
+    delete mfOld.v5UpgradeDeclined;
+    mfOld.protocolDeclined = "2026-10-27 13:47";
+    fs.writeFileSync(path.join(root, ".dsh-ledger.json"), `${JSON.stringify(mfOld, null, 2)}\n`, "utf8");
+    const sidOld = "s139-old-turn5";
+    const beforeAsked = run.asked.length;
+    const beforeSteer = steered.length;
+    run.setAnswer(() => ({ answers: [{ id: "ledger-v5-upgrade", selected: [v5u.V5_UPGRADE_OPTIONS[1].label] }] }));
+    await fire(run, "agent/turn-stopping", {
+      agent: { session: { header: { id: sidOld, cwd: root }, id: sidOld }, steer: (m) => steered.push(m) },
+      turn: 5,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const steerAfterV5Ignore = steered.length - beforeSteer;
+    await fire(run, "agent/turn-stopping", {
+      agent: { session: { header: { id: sidOld, cwd: root }, id: sidOld }, steer: (m) => steered.push(m) },
+      turn: 6,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    ok(
+      "139⑦ e 老对话续跑(turn=5) + 旧 protocolDeclined 仍精准弹一次 V5 升级卡且选忽略 0 steer，turn=6 不重复弹",
+      run.asked.length === beforeAsked + 1 &&
+        run.asked[run.asked.length - 1].request.questions[0].id === "ledger-v5-upgrade" &&
+        steerAfterV5Ignore === 0,
+      `askedDelta=${run.asked.length - beforeAsked} steerAfterV5Ignore=${steerAfterV5Ignore}`
+    );
+    rmrf(root);
   }
 }
 

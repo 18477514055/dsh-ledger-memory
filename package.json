@@ -1,6 +1,6 @@
 {
   "name": "dsh-ledger-memory",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "台账记忆（Ledger Memory）—— DSH 的项目级共享记忆：同一项目一份进度与决策，换对话、换模型近乎零交接成本；长对话仍守住准确性、可回溯、延续性、主动回查。活跃台账自动注入，决策、目标与教训卡片化，流水和 L0–L4 日志只追加；压缩前存逐字胶囊，压后恢复记忆与回查指针，支持扩展记忆（6 种模式）。V5 提供 11 态标准抬头、纠偏留痕、选块归档、双段 STATE.md 与零 AI 动态唤醒；看板支持搜索、编辑、格式预览与冲突保护。原则只读，V3 目录隔离，V4 中立指纹兼容。",
   "keywords": [
     "dsh",
@@ -39,7 +39,8 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node tools/selftest.mjs",
+    "test": "node tools/selftest.mjs && npm run test:continuity",
+    "test:continuity": "node -e \"const files=require('node:fs').readdirSync('tools').filter(f=>/^(continuity|v5)-[a-z-]+[.]test[.]mjs$/.test(f));if(files.length)require('node:child_process').execFileSync(process.execPath,['--test',...files.map(f=>'tools/'+f)],{stdio:'inherit'});else console.log('SKIP: optional development suites absent from snapshot')\"",
     "test:board": "node tools/board-backend.test.mjs && node tools/board-tool-parity.test.mjs && node tools/board-client-contract.test.mjs && node tools/board-core-boundaries.test.mjs && node tools/board-shutdown.test.mjs && node tools/board-mutation.test.mjs",
     "probes": "node tools/_probe-dirty-source.mjs && node tools/_probe-capsule-persistence.mjs",
     "probes:all": "node tools/_probe-assertion-can-fail.mjs && node tools/_probe-dirty-source.mjs && node tools/_probe-capsule-persistence.mjs",

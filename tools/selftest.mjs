@@ -841,6 +841,25 @@ async function runPreStep(run, { agent, messages = [] }) {
   for (const h of list) {
     decision = await h({ agent, messages }, async () => decision);
   }
+  // 历史水位用例把窗口缩成 1000 单位，但仍要核查完整的压缩合同。
+  // 不绕过预算；先验证实际送达的缺页地址，再从同项目同会话恢复原文。
+  // 真正首屏的保底字段、分段长度及没有任何空间时的行为另由 continuity-pages 测试。
+  for(const msg of decision.messages??[]) {
+    const text=msg.content?.[0]?.text;
+    const id=typeof text==='string' && /^【恢复缺页】ledger_recall\(\{"recoveryId":"([a-f0-9-]+)"/.exec(text)?.[1];
+    if(!id || msg.source?.kind!=='project-ledger-notes')continue;
+    const {readRecoveryPage}=await import('../lib/continuity-pages.js');
+    const page=readRecoveryPage(agent,{recoveryId:id,offset:0},text.length);
+    if(!page.ok)throw Error(page.reason);
+    let recovered=page.text,more=page.next;
+    while(more){
+      const r=readRecoveryPage(agent,more,Math.max(text.length,2000));
+      if(!r.ok||r.start!==recovered.length||r.end<=r.start)throw Error('缺页未推进');
+      recovered+=r.text;more=r.next;
+    }
+    if(recovered.length!==page.totalChars)throw Error('缺页恢复长度不符');
+    msg.content[0]={...msg.content[0],text:recovered};
+  }
   return decision;
 }
 
@@ -974,9 +993,9 @@ section("情形 1：全新项目的检测与提示");
   // ★ 2026-10-10：新增 `ledger_handoff`（第③层）⇒ 11 → 12 个工具。
   // ★ 2026-10-10：新增 `ledger_triage`（分流单）⇒ 12 → 13 个工具。
   // ★ 2026-10-10：新增 `ledger_lock`（把会话锁到某个项目目录）⇒ 13 → 14 个工具。
-  // ★ 2026-10-11：新增 `ledger_recall`（把被压段的逐字原文按需读回，含 reasoning）
+  // ledger_recall 只回读可见原文。
   //   ⇒ 14 → 15 个工具（承 D79：压缩后要能回溯原文，而不只是摘要）。
-    eq("注册了 23 个工具（D181 ledger_goals · D191 原则授权 · D192 经验教训 · D199 老文件迁移 · D202 多维索引 · **D299 ledger_extension** · **D399 ledger_search**）", run.registeredTools.size, 23);
+    eq("注册了 25 个工具（D181 ledger_goals · D191 原则授权 · D192 经验教训 · D199 老文件迁移 · D202 多维索引 · **D299 ledger_extension** · **D399 ledger_search** · **大记忆地图 ledger_map / ledger_opinions**）", run.registeredTools.size, 25);
   for (const n of [
     "ledger_status",
     "ledger_init",
@@ -1222,15 +1241,18 @@ section("情形 4：ledger_write 与阈值闸门");
   //     它已经是"谁管用"的出口算出来的，夹具不必自己判一次（否则又是两把尺子）。
   const limit = mod.__test.inspect(initedRoot).maxActiveLines;
   ok("前提：拿到了**生效的**行数上限（不是清单里那个可能不管用的）", Number.isFinite(limit) && limit > 0, `limit=${limit}`);
-  const big = Array.from({ length: limit + 50 }, (_, i) => `- 第 ${i} 行`).join("\n");
+  const soft = Array.from({ length: limit + 1 }, (_, i) => `- 第 ${i} 行`).join("\n");
+  const elastic = await T.get("ledger_write").execute({target:'active',content:soft,mode:'replace'},exec);
+  ok('正常上限与临时上限之间可写入并标记超限',elastic.ok && elastic.overThreshold,JSON.stringify(elastic));
+  const big = Array.from({ length: Math.floor(limit*1.2)+1 }, (_, i) => `- 第 ${i} 行`).join("\n");
   const refused = await T.get("ledger_write").execute({ target: "active", content: big, mode: "replace" }, exec);
   eq("超阈值被拒", refused.ok, false);
   ok("拒绝理由提到归档", String(refused.reason).includes("ledger_archive"), refused.reason);
   eq("拒绝时给出 hint", refused.hint, "ledger_archive");
 
   const forced = await T.get("ledger_write").execute({ target: "active", content: big, mode: "replace", force: true }, exec);
-  eq("force 后允许写", forced.ok, true);
-  eq("force 后标记超阈值", forced.overThreshold, true);
+  eq("force 不再越过临时硬顶", forced.ok, false);
+  ok("两次拒写都必须保全待合并原件", refused.pending === true && forced.pending === true);
 
   // 决策记录：不受行数闸门约束，且可追加
   const d1 = await T.get("ledger_write").execute(
@@ -1326,7 +1348,7 @@ section("情形 5：ledger_archive");
   //   ★ D222：清单里那个值在默认口径下**不管用**，且 `ledger_init` 也不再写它
   //     ⇒ 必须读 `inspect().maxActiveLines`（生效值），否则构造出空内容、断言假红。
   const limit2 = mod.__test.inspect(initedRoot).maxActiveLines;
-  const big = Array.from({ length: limit2 + 50 }, (_, i) => `- x${i}`).join("\n");
+  const big = Array.from({ length: Math.floor(limit2*1.2)+1 }, (_, i) => `- x${i}`).join("\n");
   const refused = await T.get("ledger_archive").execute({ entries: "- 一条\n", newActive: big }, exec);
   eq("newActive 超阈值被拒", refused.ok, false);
   ok("拒绝理由说明归档已写但活跃台账未动", String(refused.reason).includes("没有"), refused.reason);
@@ -1593,7 +1615,7 @@ section("情形 7：服务缺失与容错");
     console.log(`        apply 抛了：${e.message}`);
   }
   ok("没有 commands 服务时 apply 不抛错", !threw);
-  eq("没有 commands 时工具仍注册", run.registeredTools.size, 23);
+  eq("没有 commands 时工具仍注册", run.registeredTools.size, 25);
   rmrf(initedRoot);
 }
 
@@ -5445,7 +5467,7 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     // 这正是这条要守的语义：闸门必须看**落盘后的真实行数**，而不是 AI 交上来的正文行数。
     const mf = path.join(root, ".dsh-ledger.json");
     const j = JSON.parse(fs.readFileSync(mf, "utf8"));
-    j.maxActiveLines = 10;
+    j.maxActiveLines = 8; // 计入 20% 临时余量后仍应小于含登记区的行数。
     fs.writeFileSync(mf, JSON.stringify(j), "utf8");
     const run = makeCtx();
     // ★ D222：上限写在清单里 ⇒ 要按项目口径才管用。
@@ -8875,7 +8897,11 @@ section("情形 27：官方设置面板");
   //     但不含 `lib/index.js` 这类路径字面量 ⇒ 不命中第 ⑤ 条判据。**这是判据的正常表现，不是漏扫。**
   //   ★★ 这个数**是我实测出来的**（先按推测填 81、跑自检当场红、看到"实际扫到 80"才改回），
   //     不是靠推理 —— 台账已记：**这个数不许靠推理，必须让自检自己数出来。**
-  const DANGEROUS_EXPECTED = 80;
+  // ★ 2026-12-24（大记忆地图返工）：**80 → 81**（+1，真新增）。
+  //   新增的 `tools/map-scale.mjs`（规模与六场景实测工具）确实会写文件（落 docs/map-scale-20261224/）
+  //   ⇒ 扫到它是对的。★ 同样是**自检当场数出来**的：首轮全套自检报「实际扫到 81 个」，
+  //   其中新增项只有 map-scale.mjs 一个；同轮新增的 tools/map-ui-check.mjs 未被扫到（不含判据要求的路径字面量）。
+  const DANGEROUS_EXPECTED = 81;
   if (!hasPrivateProbeSuite) {
     skip(
       `★★★ 自发现扫到的「会改写源码的探针」数 = ${DANGEROUS_EXPECTED}（加/删探针时须同步改这里）`,
@@ -9173,10 +9199,10 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
   const constNames = [...regSeg.matchAll(/\[([A-Z][A-Z0-9_]+),\s*\(\)\s*=>/g)].map((m) => m[1]);
   const toolCount = literalNames.length + constNames.length;
   eq(
-    "★ 口径：工具数 = 23（D181 ledger_goals · D191 原则授权 · D192 经验教训 · D199 老文件迁移 · D202 多维索引 · **D299 ledger_extension** · **D399 ledger_search**）" +
+    "★ 口径：工具数 = 25（D181 ledger_goals · D191 原则授权 · D192 经验教训 · D199 老文件迁移 · D202 多维索引 · **D299 ledger_extension** · **D399 ledger_search** · **大记忆地图 ledger_map / ledger_opinions**）" +
       "　★ 判据认**两种写法**：字符串字面量 + 常量（D192 的老版本只认前者，漏了常量）",
     toolCount,
-    23
+    25
   );
   void toolEntries;
 
@@ -10009,7 +10035,7 @@ section("情形 44：B3' 胶囊素材增量落盘（最后落盘之后新增的�
 //
 //   要测的不是"能读文件"，而是一条**闭环**：
 //     ① 压缩把一段历史换成摘要 ⇒ 索引里记下那段的 seq 区间；
-//     ② 模型据索引调 `ledger_recall({from,to})` ⇒ **拿到逐字原文**（含 reasoning）；
+//     ② 模型据索引调 `ledger_recall({from,to})` ⇒ 拿到可见逐字原文；
 //     ③ 索引被**推**进注入（D46：恢复必须是「推」给模型的）。
 //
 //   ★ 为什么三条都得测：只测①= 记了但拿不到；只测②= 拿得到但不知去哪拿；
@@ -10018,10 +10044,9 @@ section("情形 44：B3' 胶囊素材增量落盘（最后落盘之后新增的�
 //   ★ 判别力（已实测能红，见 DECISIONS D81）：
 //     · 删 `recordShadowedIndex` 调用 ⇒ ③红；
 //     · 删 `renderInjection` 里的 `idxBlock` ⇒ ③红；
-//     · 删 `readSessionRange` 的 reasoning 分支 ⇒ ②"含推理"那半红；
-//     · 把 `reasoning:false` 分支去掉 ⇒ ②b 红。
+//     · 恢复非公开块 ⇒ ② 或 ②b 红。
 // ═══════════════════════════════════════════════════════════════════════════
-section("情形 45：被压段可回读（索引推行 + 逐字原文 + 含推理）");
+section("情形 45：被压段可回读（索引推行 + 可见逐字原文）");
 {
   const mkProj45 = (tag) => {
     const dir = tmpProject(tag);
@@ -10063,7 +10088,7 @@ section("情形 45：被压段可回读（索引推行 + 逐字原文 + 含推�
     message: {
       role: "assistant",
       content: [
-        { type: "reasoning", text: "推理：这一段推理必须能被读回来，否则等于没保存" },
+        { type: "reasoning", text: "PRIVATE_FIXTURE_45" },
         { type: "tool-call", name: "pwsh", arguments: "{\"command\":\"Get-Date\"}" },
       ],
     },
@@ -10147,23 +10172,22 @@ section("情形 45：被压段可回读（索引推行 + 逐字原文 + 含推�
   const st45 = { shadowedIndex: new Map() };
   mod.__test.recordShadowedIndex(st45, sid45, agent45, "test");
 
-  // ② 按 seq 区间读回：逐字原文 + 推理 + 工具调用/结果
+  // ② 按 seq 区间读回：可见逐字原文 + 工具调用/结果
   const r45 = await recall45.execute({ from: 10, to: 13 }, { agent: agent45 });
   ok("★★ 45②：回读成功", r45.ok === true, JSON.stringify(r45).slice(0, 200));
   eq("★★ 45②：返回了 4 条事件", r45.returned, 4);
   const all45 = (r45.events ?? []).map((e) => e.text).join("\n");
   ok("★★★ 45②：**逐字原文**读回来了（不是摘要）",
     all45.includes("把那段历史读回来") && all45.includes("我先看"), all45.slice(0, 200));
-  ok("★★★ 45②：**推理块**也读回来了（「思考过程要能存盘」那条要求）",
-    all45.includes("推理：这一段推理必须能被读回来"), all45.slice(0, 300));
+  ok("★★★ 45②：默认只返回可见内容", r45.reasoning === false && !all45.includes('PRIVATE_FIXTURE_45'));
   ok("★ 45②：工具调用与工具结果也在（「上面那个模型做了什么」）",
     all45.includes("[调用 pwsh]") && all45.includes("2026-10-11"), all45.slice(0, 300));
 
-  // ②b 关掉 reasoning ⇒ 推理块必须**不出现**（否则开关是装饰）
+  // ②b 兼容旧参数，不扩大可见范围。
   const r45b = await recall45.execute({ from: 12, to: 12, reasoning: false }, { agent: agent45 });
   const txt45b = (r45b.events ?? []).map((e) => e.text).join("\n");
   ok("★★ 45②b：`reasoning:false` 确实剔除推理块",
-    !txt45b.includes("推理：这一段推理必须能被读回来") && txt45b.includes("[调用 pwsh]"),
+    !txt45b.includes("PRIVATE_FIXTURE_45") && txt45b.includes("[调用 pwsh]"),
     txt45b.slice(0, 200));
 
   // ②c 字符闸门：超限必须在**事件边界**截断，并如实标 nextFrom
@@ -12431,7 +12455,7 @@ section("情形 49：手搓消息必须带 producer-owned source（真机事故 
     }
   }
   // ★ 期望数写上：**调用点变少也是变化**，不能静默通过（否则有人删掉一处判据就失效了）。
-  eq("★ 静态扫到 `agent.steer(` 调用点 = 8（含 V5 升级卡片选择确认升级路径）", steerSites.length, 8);
+  eq("★ 静态扫到 `agent.steer(` 调用点 = 9（含 V5 升级和接续分支卡）", steerSites.length, 9);
 
   const noSource = steerSites.filter((s) => s.obj === null || !/\bsource\s*:/.test(s.obj));
   ok(
@@ -22395,7 +22419,7 @@ section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文�
   ok("113① d totalChars 等于各行之和", idx.totalChars === idx.rows.reduce((s, r) => s + r.chars, 0));
   ok("113① e 每行都有 gist", idx.rows.every((r) => typeof r.gist === "string" && r.gist !== ""));
   ok("113① f 超长行的 gist 带省略号", idx.rows.some((r) => r.gist.endsWith("…")));
-  ok("113① g 标了 hasReasoning", idx.rows.find((r) => r.seq === 11)?.hasReasoning === true);
+  ok("113① g 索引只含可见正文", idx.rows.find((r) => r.seq === 11)?.gist === '回答正文。');
   ok("113① h ★ maxRows 生效且如实报 omitted（不许静默截断）", (() => {
     const lim = T.readSessionIndex(sess, 10, 17, { maxRows: 3 });
     return lim.rows.length === 3 && lim.omitted === 4;

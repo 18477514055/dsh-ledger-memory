@@ -119,6 +119,9 @@ function readLibSource() {
   return names.map((n) => fs.readFileSync(path.join(dir, n), "utf8")).join("\n");
 }
 
+const testTempRoot = fs.realpathSync.native(os.tmpdir());
+if (process.platform === 'win32') process.env.TEMP = process.env.TMP = testTempRoot;
+else process.env.TMPDIR = testTempRoot;
 const SANDBOX_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "ledger-selftest-home-"));
 process.env.DSH_HOME = SANDBOX_HOME;
 

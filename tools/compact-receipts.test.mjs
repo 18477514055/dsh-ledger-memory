@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'compact-receipts-'));
+const sandbox = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'compact-receipts-'));
 process.env.DSH_HOME = path.join(sandbox, 'dsh');
 process.env.DSH_PROFILE = 'test';
 process.env.LEDGER_NO_DAEMON_BRIDGE = '1';

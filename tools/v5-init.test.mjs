@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'init-v5-'));
+const home = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'init-v5-'));
 process.once('exit', () => fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 }));
 process.env.DSH_HOME = path.join(home, 'dsh');
 process.env.LEDGER_MEMORY_HOME = path.join(home, 'core');

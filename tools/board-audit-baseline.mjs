@@ -1,4 +1,3 @@
-// Read-only against plugin source; all writes and HTTP requests use owned temp fixtures.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,7 +50,7 @@ try {
   installed.dispose();
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
-  // home is the exact unique directory created by this script, never a computed project path.
+
   assert.ok(path.basename(home).startsWith('ledger-board-baseline-'));
   fs.rmSync(home, {recursive:true, force:true});
 }

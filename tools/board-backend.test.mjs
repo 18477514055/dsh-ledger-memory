@@ -1,4 +1,3 @@
-// Real HTTP integration; every mutable artifact is under this owned temporary home.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -85,7 +84,7 @@ try {
   selected = (await call("/board-file.json", { root: a.root, kind: "lessons", entry: "L1" })).body;
   r = await call("/preview.json", {}, { root: a.root, kind: "lessons", entry: "L1", mode: "replace", ifMatch: selected.etag, fields: { ...selected.editor.fields, cause: "" } }); check("missing mandatory field explained", () => { assert.equal(r.status, 400); assert.match(r.body.reason, /根因/); });
   r = await call("/search.json", { root: a.root, q: "keep", limit: "1" }); check("case-insensitive full content search paginated", () => { assert.ok(r.body.total >= 2); assert.equal(r.body.items.length, 1); });
-  // Single-file paths use section splice, not aggregate replacement from a parsed object.
+
   selected = (await call("/board-file.json", { root: b.root, kind: "goals", entry: "g1" })).body;
   r = await call("/board.json", {}, { root: b.root, kind: "goals", entry: "g1", mode: "replace", ifMatch: selected.etag, fields: { ...selected.editor.fields, title: "单文件目标" } }); check("single-file structured goal edit", () => { assert.equal(r.body.ok, true); assert.match(fs.readFileSync(path.join(b.mem, "GOALS.md"), "utf8"), /MUST KEEP PROSE/); });
   const alias = fixture("alias"); alias.manifest.active = "PRINCIPLES.md"; fs.writeFileSync(path.join(alias.root, ".dsh-ledger.json"), JSON.stringify(alias.manifest)); board.rememberSessionRoot("alias", alias.root);
@@ -173,8 +172,7 @@ try {
   fs.appendFileSync(path.join(a.mem,'decisions','D1.md'),'\nFRESH EXTERNAL TEXT\n');
   const freshAfter=model.boardRead(a.root,'decisions','D1');
   check('request-local cache never hides subsequent external edits',()=>{assert.notEqual(freshBefore.etag,freshAfter.etag);assert.match(freshAfter.text,/FRESH EXTERNAL TEXT/);});
-  // ★ D396：`journal` / `principles` 是**可选**记忆面 —— 本项目没登记，是正常空状态，不是「读取失败」。
-  //   用户真机看到的就是这类项目在「流水」标签上被染成三处红字（顶部汇总 / 红框 / 底部说明）。
+
   const optional = fixture("optional-faces", false);
   delete optional.manifest.journal; delete optional.manifest.principles;
   fs.writeFileSync(path.join(optional.root, ".dsh-ledger.json"), JSON.stringify(optional.manifest));
@@ -199,7 +197,6 @@ try {
     assert.match(jr.reason, /非普通文件|拒绝读取/);
   });
 
-  // DSH 0.3.0-rc.1+ connection.admit() 双兼容契约验证
   let capturedFacts = null;
   const admitScope = (admitFn) => ({
     get: (k) => (k === "connection" ? { admit: admitFn } : k === "webServer" ? { protocol: "http:" } : undefined),

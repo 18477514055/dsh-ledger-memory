@@ -1,4 +1,3 @@
-// Mutation verification is confined to a new owned directory; production source is never modified.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +11,7 @@ const originalBytes = fs.readFileSync(originalFile);
 try {
   fs.mkdirSync(path.join(clone,'lib'));
   fs.mkdirSync(path.join(clone,'tools'));
-  // Enumerate one bounded directory, do not recursively follow junctions or copy user memory.
+
   for (const entry of fs.readdirSync(path.join(project,'lib'),{withFileTypes:true})) {
     if (entry.isSymbolicLink()) throw new Error('Refuse linked source entry: '+entry.name);
     if (entry.isFile() && entry.name.endsWith('.js')) fs.copyFileSync(path.join(project,'lib',entry.name),path.join(clone,'lib',entry.name));

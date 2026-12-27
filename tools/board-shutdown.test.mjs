@@ -1,4 +1,3 @@
-// Verify final flush does not schedule writes after plugin disposal; owned fixture only.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,7 +12,7 @@ try {
   const store = board.boardRootsStorePath();
   assert.ok(store.startsWith(home+path.sep));
   assert.equal(fs.lstatSync(store).isFile(),true);
-  fs.unlinkSync(store); fs.mkdirSync(store); // exact owned store path becomes an unwritable file target
+  fs.unlinkSync(store); fs.mkdirSync(store);
   board.rememberSessionRoot('shutdown-fixture-2',root);
   let scheduled = 0;
   globalThis.setTimeout = (...args) => { scheduled++; return timer(...args); };

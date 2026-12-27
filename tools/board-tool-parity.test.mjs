@@ -1,4 +1,3 @@
-// Exercise the actual tool definitions and the board service on owned temporary files.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

@@ -1,19 +1,5 @@
 #!/usr/bin/env node
-/**
- * 安装本地 Git 钩子与默认推送目标（D315 · F-07①）。
- *
- * ★ 为什么需要它：`.git/hooks/*` **不会随仓库分发** —— 从远端 clone 出来的环境里没有它，
- *   而反向探针（以及"改动的第一道闸"）都依赖它存在。
- *   ⇒ 钩子模板入库（`tools/pre-push.hook.sh`），这里负责安装。
- *
- * 做的事（**幂等**，跑几次都一样）：
- *   ① `remote.pushDefault = private`（若 private 远端存在）
- *   ② 把 `tools/pre-push.hook.sh` 拷到 `.git/hooks/pre-push` 并置可执行位
- *   ③ 如实报告每一步的结果（不静默）
- *
- * 用法：node tools/install-hooks.mjs [--check]
- *   `--check` 只检查不安装（退出码 0 = 都装好了；1 = 有缺）
- */
+
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -41,7 +27,6 @@ const template = path.join(ROOT, "tools", "pre-push.hook.sh");
 const hookAbs = path.join(ROOT, ".git", "hooks", "pre-push");
 let problems = 0;
 
-// ① pushDefault
 const remotes = run(["remote"]);
 const hasPrivate = remotes.ok && remotes.out.split("\n").some((l) => l.trim() === "private");
 const pd = run(["config", "--get", "remote.pushDefault"]);
@@ -57,7 +42,6 @@ if (!hasPrivate) {
   console.log("+ 已设置 remote.pushDefault = private");
 }
 
-// ② 钩子
 if (!fs.existsSync(template)) {
   console.log(`✗ 钩子模板不存在：${template}`);
   problems++;
@@ -70,7 +54,7 @@ if (!fs.existsSync(template)) {
 } else {
   fs.mkdirSync(path.dirname(hookAbs), { recursive: true });
   fs.copyFileSync(template, hookAbs);
-  try { fs.chmodSync(hookAbs, 0o755); } catch { /* Windows 上无意义 */ }
+  try { fs.chmodSync(hookAbs, 0o755); } catch {   }
   console.log("+ 已安装 .git/hooks/pre-push");
 }
 

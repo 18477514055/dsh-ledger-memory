@@ -1,7 +1,7 @@
 {
   "name": "dsh-ledger-memory",
-  "version": "1.10.0",
-  "description": "DeepSeek Harness 项目台账插件。用本地 Markdown 记录进度，用卡片保存决策，支持跨会话接续、看板编辑和记忆地图。压缩后可通过逐字胶囊和事件索引回查原文。扩展记忆支持 6 种模式。",
+  "version": "2.0.0",
+  "description": "DeepSeek Harness 项目台账插件（支持官方 0.4.0-rc.2）。用本地 Markdown 记录进度，用卡片保存决策，支持跨会话接续、看板编辑和记忆地图。只支持全量压缩；压缩后可通过逐字胶囊和事件索引回查原文。扩展记忆支持 6 种模式。",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -41,11 +41,14 @@
   "scripts": {
     "test": "node tools/selftest.mjs && npm run test:continuity",
     "test:continuity": "node -e \"const files=require('node:fs').readdirSync('tools').filter(f=>/^((continuity|v5)-[a-z-]+|compact-receipts|project-access|settings-alignment)[.]test[.]mjs$/.test(f));if(files.length)require('node:child_process').execFileSync(process.execPath,['--test',...files.map(f=>'tools/'+f)],{stdio:'inherit'});else console.log('SKIP: optional development suites absent from snapshot')\"",
-    "test:board": "node tools/board-backend.test.mjs && node tools/board-tool-parity.test.mjs && node tools/board-client-contract.test.mjs && node tools/board-core-boundaries.test.mjs && node tools/board-shutdown.test.mjs && node tools/board-mutation.test.mjs"
+    "test:board": "node tools/board-backend.test.mjs && node tools/board-tool-parity.test.mjs && node tools/board-client-contract.test.mjs && node tools/board-core-boundaries.test.mjs && node tools/board-shutdown.test.mjs && node tools/board-mutation.test.mjs",
+    "probes": "node tools/_probe-dirty-source.mjs && node tools/_probe-capsule-persistence.mjs",
+    "probes:all": "node tools/_probe-assertion-can-fail.mjs && node tools/_probe-dirty-source.mjs && node tools/_probe-capsule-persistence.mjs",
+    "probes:mutation": "node tools/_probe-assertion-can-fail.mjs"
   },
   "engines": {
     "node": ">=22.19.0",
-    "dsh": ">=0.1.2-alpha.2 <0.4.0-0"
+    "dsh": ">=0.1.2-alpha.2 <0.5.0-0"
   },
   "dsh": {
     "bundle": {
@@ -58,7 +61,7 @@
       ]
     },
     "compatibility": {
-      "dsh": ">=0.1.2-alpha.2 <0.4.0-0",
+      "dsh": ">=0.1.2-alpha.2 <0.5.0-0",
       "dshReleases": {
         "rc.7": "unknown",
         "rc.8": "unknown",
@@ -92,7 +95,8 @@
         "0.2.1-rc.1": "unknown",
         "0.2.1-rc.2": "compatible",
         "0.3.0-rc.1": "compatible",
-        "0.3.0-rc.2": "compatible"
+        "0.3.0-rc.2": "compatible",
+        "0.4.0-rc.2": "compatible"
       },
       "dshOperations": {
         "0.2.0-rc.2": {
@@ -113,7 +117,7 @@
   },
   "ledgerMemory": {
     "platform": "dsh",
-    "coreAligned": "3.0.0",
+    "coreAligned": "3.3.0",
     "protocolV4": true,
     "daemonBridge": true,
     "tailFocusDefault": false

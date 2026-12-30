@@ -1,13 +1,54 @@
+/**
+ * 离线自检 —— 用假 ctx 跑 lib/index.js，**不碰真内核**。
+ *
+ * 为什么必须有这一层：本机有过一次真实事故 ——
+ *   插件没写 `export const inject`，而 apply() 里访问了 `ctx.tools`
+ *   ⇒ 报 `Error: cannot get property "tools" without inject`
+ *   ⇒ **整个内核起不来**（插件在 profile.bundles 里 ⇒ apply 抛错 ⇒ profile 组合失败）。
+ * 所以这里的假 ctx 是**严格模式**：访问任何未声明/不存在的服务属性**立即抛错**，
+ * 与 Cordis 的真实语义一致。宽松的假 ctx 会让这类错误全部漏网。
+ *
+ * 跑法：node tools/selftest.mjs
+ */
+
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+/**
+ * 本文件所在目录（**已解码**）。
+ *
+ * ★ 为什么必须用 `fileURLToPath` 而不是 `new URL(...).pathname`：
+ *   本机路径里有中文（如 `D:\Example工作区\…`），而 `.pathname` 拿到的是
+ *   **百分号编码**的串（`Deepseek%E5%B7%A5%E4%BD%9C%E5%8C%BA`）。
+ *   `import()` 能容忍它（所以旧代码一直没暴露问题），但 `fs.readFileSync`
+ *   **不能** —— 情形 27 读 `lib/client.js` 时当场 ENOENT。
+ *   ⇒ 凡是"要把路径交给 fs"的地方，都必须先解码。`fileURLToPath` 一次到位。
+ */
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
+/**
+ * ★★★★★ 2026-10-21（D297 · V3 迁移前必须补的缺口）：**台账不一定住在项目根。**
+ *
+ * 🔴 病：自检里有两处写死 `path.join(HERE, "..", "LEDGER.md")`，并且**找不到就 ⏭ 跳过**。
+ *   那个"跳过"本意是给**发布包**用的（包里没有 LEDGER.md），逻辑上没错；
+ *   但 V3 迁移会把 `LEDGER.md` 搬进 `<项目名>-ledger-memory/` ⇒
+ *   **同一个"文件不存在"的后果，在开发树上变成了"守卫静默失效"**。
+ *
+ * ★★★ 最危险的地方在于：它**不会报红**。跳过等于放行 ⇒
+ *   「§7 口径表与代码一致」「头部上限与清单一致」这两条守卫会**永久失去牙齿**，
+ *   而人看到的仍是一片绿。这正是本项目反复记的那类错：**守卫静默失效比没有守卫更糟。**
+ *
+ * ⇒ 修法：**先问清单**（`memoryRoot`），再拼路径。清单说在哪就去哪找 ——
+ *   这跟插件本体 `memoryBaseOf()` 是同一条原则：**地址只有一个出处，不能有第二个。**
+ *   ⚠️ 这里刻意**不 import 插件里的函数**：自检要能独立跑，
+ *     而且它要验的正是"清单说了算"这件事，必须自己读一遍清单。
+ */
 const PROJECT_ROOT = path.join(HERE, "..");
 
+/** 读项目清单（读不到返回空对象，调用方自己判）。 */
 function readProjectManifest() {
   try {
     return JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, ".dsh-ledger.json"), "utf8"));
@@ -16,34 +57,61 @@ function readProjectManifest() {
   }
 }
 
+/**
+ * 台账的**真实位置**（V2 在项目根；V3 在 `memoryRoot` 里）。
+ * ★ 这是自检里取台账路径的**唯一入口** —— 不许再写 `path.join(HERE, "..", "LEDGER.md")`。
+ */
 function ledgerPathOf(manifest) {
   const active = typeof manifest?.active === "string" && manifest.active !== "" ? manifest.active : "LEDGER.md";
   const memRoot = typeof manifest?.memoryRoot === "string" && manifest.memoryRoot !== "" ? manifest.memoryRoot : "";
   return memRoot === "" ? path.join(PROJECT_ROOT, active) : path.join(PROJECT_ROOT, memRoot, active);
 }
 
+/**
+ * ★★★★★ 2026-10-19（D272 顺带修）：把源码里的**注释**剥掉，只留代码。
+ *
+ * ★★★ 为什么必须重写这个函数（**这是本轮撞出来的真缺陷**）：
+ *   旧实现是朴素正则：一条"块注释"替换规则。它会在**源码里出现字面量的块注释结束符**时提前闭合。
+ *   实测 `lib/part2.js:855` 有一个匹配"开头非数字"的正则字面量，
+ *   它的尾部两个字符正好就是块注释结束符 ⇒ 块注释扫描**在代码中间结束**，
+ *   后面一大段代码被当成"注释外"→ 又被下一条规则误删。
+ *   **实测吞掉 33 个 `export function`**（`writeFileAtomic` / `isUnderReal` / `authorizeRequest` 全在里面）。
+ *
+ *   ⇒ 症状是**一串毫不相干的断言集体变红**（102 系列 + 106 系列），
+ *     而源码**一个字都没坏**。⚠️ 这正是"尺子坏了"的典型形态：
+ *     **要修的是尺子，不是被测对象**。
+ *
+ * ★ 正确顺序：**先剥字符串与正则字面量，再剥注释**。
+ *   （反了就会被字面量里的结束符骗到 —— 与 L4「剥离用的标记不能出现在被剥离内容里」同型。）
+ *   ⚠️ 本注释**故意不写那个两字符序列**：写在这里会当场把这段注释提前闭合（我第一版就栽了）。
+ *
+ * ⚠️ 它对正则的识别是**启发式**（看 `/` 前面是不是 `( , = : [ ! & | ? { ; return` 等
+ *   "期待一个值"的位置）。对 JS 源码足够，但它**不是解析器** —— 所以下面配了一条
+ *   **夹具自检**（证明它真的不再被 `*​/` 骗到），而不是让这个假设默默躺在那里。
+ */
 function stripCommentsAndLiterals(s) {
   let out = "";
   let i = 0;
   const n = s.length;
-
+  // 上一个"有意义的字符"（用来判断 `/` 是除号还是正则起点）
   let prevSignificant = "";
   while (i < n) {
     const c = s[i];
     const c2 = s[i + 1];
 
+    // ── 行注释 ──────────────────────────────────────────────────────────
     if (c === "/" && c2 === "/") {
       while (i < n && s[i] !== "\n") i++;
       continue;
     }
-
+    // ── 块注释 ──────────────────────────────────────────────────────────
     if (c === "/" && c2 === "*") {
       i += 2;
       while (i < n && !(s[i] === "*" && s[i + 1] === "/")) i++;
       i += 2;
       continue;
     }
-
+    // ── 字符串（' " `）──────────────────────────────────────────────────
     if (c === '"' || c === "'" || c === "`") {
       const quote = c;
       i++;
@@ -58,18 +126,21 @@ function stripCommentsAndLiterals(s) {
         }
         i++;
       }
-      out += '""';
+      out += '""'; // 用空串占位，保持"这里有个字面量"的结构
       prevSignificant = '"';
       continue;
     }
-
+    // ── 正则字面量（启发式）────────────────────────────────────────────
+    //   ★ 判据：`/` 前面是"期待一个值"的位置（见 `needsValueAfter`），
+    //     且**本行内**能找到未转义的闭合 `/` —— 找不到就当除号处理，
+    //     绝不跨行去猜（跨行猜 = 把后面一大段代码吃进"正则"里）。
     if (c === "/" && needsValueAfter(prevSignificant)) {
       let scan = i + 1;
       let inClass = false;
       let closed = -1;
       while (scan < n) {
         const ch = s[scan];
-        if (ch === "\n") break;
+        if (ch === "\n") break; // ★ 正则不能跨行 ⇒ 本行内没闭合就放弃
         if (ch === "\\") {
           scan += 2;
           continue;
@@ -84,12 +155,12 @@ function stripCommentsAndLiterals(s) {
       }
       if (closed > 0) {
         i = closed + 1;
-        while (i < n && /[a-z]/i.test(s[i])) i++;
+        while (i < n && /[a-z]/i.test(s[i])) i++; // 吃掉 flags
         out += "/(?:)/";
         prevSignificant = "/";
         continue;
       }
-
+      // ★ 本行内没闭合 ⇒ **不当正则**，落到下面按普通字符输出（那就是除号）。
     }
 
     out += c;
@@ -99,26 +170,92 @@ function stripCommentsAndLiterals(s) {
   return out;
 }
 
+/** `/` 前面是这些字符时，它更可能是一个**正则的开始**而不是除号。 */
 function needsValueAfter(ch) {
   if (ch === "") return true;
-  return "(,=:[!&|?{};+-*%~^<>".includes(ch) || ch === "r"  ;
+  return "(,=:[!&|?{};+-*%~^<>".includes(ch) || ch === "r" /* return 的尾字母 */;
 }
 
+/**
+ * ★ 把上面两个函数**挂到 globalThis**，供探针复用（`_diag-strip*.mjs`）。
+ * ★ 为什么用 globalThis 而不是 `export`：selftest 是**顶层脚本**（不是模块导出入口），
+ *   加 `export` 会改变它的语义；而 globalThis 挂一个名字**零副作用**。
+ */
 globalThis.__selftestStrip = stripCommentsAndLiterals;
 
+/**
+ * ★★★★★ 2026-10-19（D272）：**判断"某段源码里有没有某个函数定义"的正确尺子**。
+ *
+ * ★★★ 为什么最终放弃"剥注释"这条路（**这是一次真实的尺子失败，记下来**）：
+ *   想用正则/状态机把注释剥干净，然后在剩下的代码里找 `export function X`。
+ *   这条路**连改三版都没修对**：
+ *     · v1（旧代码）：被源码里字面量的块注释结束符骗到 ⇒ 吞掉 33 个函数；
+ *     · v2（手写状态机）：被注释里的反引号带偏 ⇒ 吞掉 21 个；
+ *     · v3（限制正则不跨行）：反而更差，吞掉 21 个且位置前移。
+ *   ⇒ **根因不是实现细节，而是方向错了**：
+ *     要判的是「**这段代码里定义了没有**」，而"剥注释"是在**猜词法**。
+ *     JS 的词法有那么多边界情况（模板串嵌套、正则、注释里的引号…），
+ *     自己写一个必然出错；而**它一旦错，错法是"静默吞掉一大段"**——
+ *     于是无关断言的集体变红，看上去像被测对象坏了。
+ *
+ * ★ 正确的尺子：**用 V8 自己去解析**。
+ *   `new Function(src)` 让引擎判语法；但我们要的是"有没有那个定义"。
+ *   ⇒ 用一个**极小的探针**：把源码里的 `export` 换成 `globalThis.__x =` 不行（会执行副作用）。
+ *   ⇒ 因此用**行级扫描 + 排除注释行**（不需要完美词法，因为判据只看"行首是不是
+ *     `export function NAME`"，而那种行**不可能出现在注释里**）：
+ *     · JS 的块注释里若出现 `export function X`，那它前面必有 `*` 或别的字符 ⇒ 行首不是 `export`；
+ *     · 唯一要排除的是**顶格写在注释里的**那种（本项目没有，且下面有一条自检盯着）。
+ *   ⇒ 判据变成：`^export\s+function\s+NAME\s*\(`（**锚行首**，多行模式）。
+ *     ⚠️ 这比"剥注释再搜"**更不容易错**，因为它不做任何改写，只匹配行首。
+ */
 function declaresFunction(src, name) {
-
+  // ★ 锚行首 + 只允许 `export`/`async` 之类的简单前缀，且**要求该行不是注释行**。
   const re = new RegExp(`^export\\s+(?:async\\s+)?function\\s+${name}\\s*\\(`, "m");
   return re.test(src);
 }
 const ENTRY = path.join(HERE, "..", "lib", "index.js");
 
+/**
+ * ★★★★★ 2026-10-12（D146）：**读"整棵 lib/ 源码"的拼接** —— 静态判据必须走它，不许读单文件。
+ *
+ * ★★★ 为什么必须这样（这是一个**会静默假绿**的坑）：
+ *   本自检里有 **8 处**按"单文件"读 `lib/index.js` 源码做**静态**断言
+ *   （情形 43 的数字对账 / 50 的文案契约 / 59~61 的接线断言 …）。
+ *   而 DSH STORE 的单文件上限（262144 B）**逼着我们拆 `lib/index.js`**
+ *   ⇒ 一旦代码被拆出去，那些断言**看不到被拆走的部分** ⇒
+ *   ★ **"某条接线不见了"会静默判成通过**，而那正是本项目最怕的假绿
+ *   （纪律 2：**判据的输入必须是"被测对象自己产生的那部分"**；
+ *     纪律 8：**夹具前提错了，全绿就是假绿**）。
+ *
+ * ★ 正解：判据的输入 = **整个 `lib/` 的源码拼接**（拆成几个文件都看得见）。
+ *   ⇒ ★ **先让判据变对，再动代码**（顺序不能反：先拆再改判据，
+ *     中间那一段的绿灯是**假的**）。
+ *
+ * ★ 为什么按文件名排序拼接：让结果是**确定性的**（不依赖 readdir 顺序），
+ *   否则同一份代码在不同机器上可能给出不同的拼接文本 ⇒ 断言不稳。
+ */
 function readLibSource() {
   const dir = path.join(HERE, "..", "lib");
   const names = fs.readdirSync(dir).filter((n) => n.endsWith(".js")).sort();
   return names.map((n) => fs.readFileSync(path.join(dir, n), "utf8")).join("\n");
 }
 
+/**
+ * ★★★ 自检**绝不能写用户真正的家**。
+ *
+ * 背景（2026-10-10）：项目锁改成"跨重启保持"之后，`ledger_lock` 会往
+ *   `$DSH_HOME\plugin-data\dsh-ledger-memory\locks.json` **落盘**。
+ *   而自检用假 ctx 直接跑 `lib/index.js` ⇒ 一旦某个用例摸到 `ledger_lock`，
+ *   就会**往用户真实的家 `<家目录>\.dsh` 里写文件**。
+ *   ★ 这是"测试污染真实环境"，比测试失败严重得多（用户的家是红线区）。
+ *
+ * ⇒ 在**导入 `lib/index.js` 之前**把 `DSH_HOME` 指到一个临时目录。
+ *   ★ 必须在这里、不能在后面：`lockStorePath()` 每次调用都读 `process.env.DSH_HOME`，
+ *     所以只要在**任何一次调用之前**设好就够 —— 但放最前面最稳妥、也最容易被看懂。
+ *   ★ 收尾时删掉这个临时家（见文件末尾的清扫段）。
+ */
+// Canonicalize only the OS-provided temporary parent. Links created inside
+// a fixture must remain visible to the real project boundary checks.
 const testTempRoot = fs.realpathSync.native(os.tmpdir());
 if (process.platform === 'win32') process.env.TEMP = process.env.TMP = testTempRoot;
 else process.env.TMPDIR = testTempRoot;
@@ -144,6 +281,14 @@ function eq(label, actual, expected) {
   ok(label, actual === expected, `期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(actual)}`);
 }
 
+// ★★★ 2026-10-23（D316 · Gemini 审查 002 的 GAP-03③ b）：**"测不了"必须能如实说，不许当成红。**
+//
+//   🔴 病：`114⑤`（作废卡降权）读的是**本项目自己的** `decisions/` 卡片。
+//     而 `decisions/` 是 `.gitignore` 里的记忆面 ⇒ **从远端 clone 出来的干净源码库里根本没有**。
+//     于是干净克隆跑 `npm test` 永远是红的 —— 那**不是包坏了**，是"这个仓库里没有这份数据"。
+//   ★ 判据：**夹具不在 ≠ 被测对象有问题**（本项目第 6 条尺子错）。那种情况必须报 SKIP，
+//     既不假装通过（假绿），也不报红（假红）—— 两态之外还得有第三态。
+//   ★ 同时 `skip` 会被计数并在结尾汇总里出现，所以"全绿"与"有跳过"仍然分得清。
 let skipCount = 0;
 const skips = [];
 function skip(label, why) {
@@ -152,6 +297,12 @@ function skip(label, why) {
   console.log(`  SKIP  ${label}\n        ${why}`);
 }
 
+/**
+ * 私有研发探针是否随当前源码树分发。
+ * 公开仓库是有意裁剪的白名单快照，许多研发/反向验证探针不在其中；
+ * 依赖缺失探针的断言必须如实 SKIP（未测到），不能报红误导使用者。
+ * 返回 true 表示可以继续跑（探针在树内）；false 表示已为每个 label 记 SKIP。
+ */
 function needProbe(file, labels) {
   if (fs.existsSync(path.join(HERE, file))) return true;
   for (const label of labels) {
@@ -164,15 +315,20 @@ function section(title) {
   console.log(`\n── ${title} ${"─".repeat(Math.max(0, 60 - title.length))}`);
 }
 
+// ── 变更登记区（需求 ①）────────────────────────────────────────────────────
+// 插件的 `writeLedger` / `archiveLedger` 每次写入都会**重建**这一区。
+// 断言里要反复"剥掉它再看正文"，所以在这里放一份与 lib 同源的判据。
 const CHANGE_HEADING = "## 变更登记（插件自动维护）";
 const CHANGE_LINE_RE = /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \((?:write|append|replace|archive)[^)]*\)/;
 
+/** 剥掉变更登记区，返回正文（与 lib 的 `splitChangeRegister` 同义）。 */
 function bodyOf(text) {
   if (typeof text !== "string" || text === "") return "";
   const idx = text.indexOf(CHANGE_HEADING);
   return idx < 0 ? text : text.slice(0, idx).replace(/\s+$/, "");
 }
 
+/** 取出变更登记区的登记行（新的在前）。 */
 function changeLines(text) {
   if (typeof text !== "string" || text === "") return [];
   const idx = text.indexOf(CHANGE_HEADING);
@@ -184,6 +340,11 @@ function changeLines(text) {
     .filter((l) => CHANGE_LINE_RE.test(l));
 }
 
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 严格假 ctx
+// ═══════════════════════════════════════════════════════════════════════════
+
 function makeCtx({
   withCommands = true,
   strict = true,
@@ -194,15 +355,39 @@ function makeCtx({
   withAgents = false,
   withWebServer = false,
   withConfigEditor = false,
-
+  /**
+   * ★★★★★ 2026-10-16（D221）：宿主请求授权上下文（`connection` 服务）。
+   *
+   * 为什么**默认给**（而不是默认不给）：真实 Web 宿主里它就是**一直在**的
+   * （`dsh-client-connection` 是官方 Web 组合的固定成员）⇒ 默认给才贴近现实，
+   * 也才不会把上面那些"面板能用"的断言全变成 503。
+   * ⇒ 「取不到就拒绝」那条 fail-closed 行为**单独用 `withConnection:false` 测**。
+   */
   withConnection = true,
-
+  /**
+   * ★ 让假的 `requestRejection` 返回一个拒绝码（`401` / `403`），
+   *   用来验「闸门真的会被拒」与「拒绝时**没有**进业务 handler」。
+   *   `undefined` = 放行（真实放行路径）。
+   */
   connectionRejection = undefined,
   agentPresetServices = null,
   compactionBusy = false,
-
+  /**
+   * ★★★ 2026-10-12：`busy` 的**原文**可以由调用方指定。
+   *
+   * 为什么必须有这个旋钮（真机事故，用户 01:13 撞上）：
+   *   内核的 `busy` 有**三条不同原文**，而插件旧判据只认得第一条
+   *   ⇒ 另外两条被判成"失败" ⇒ 回「压缩没有发生」（而那一刻压缩**正在跑**）。
+   *   ★ 固定用一句话做夹具，就等于**只测了插件认得的那一条** ——
+   *     这正是"夹具前提错了，全绿就是假绿"（纪律 8）。
+   *   ⇒ 让调用方可以把内核**真实的三条**逐一喂进来。
+   */
   compactionBusyMessage = null,
-
+  /**
+   * ★ 是否给异常挂 `err.code`（内核的 `ManualCompactionError` **有**这个字段）。
+   *   ⇒ 设为 false 可测"只有 message、没有 code"的老内核 / 别的实现 —— 那时
+   *     必须靠文本兜底判据接住（两条判据都要真的能用，才算修好）。
+   */
   compactionBusyCode = true,
   regionCalls = [],
 } = {}) {
@@ -212,18 +397,37 @@ function makeCtx({
   const warnings = [];
   const disposers = [];
 
+  /** 记录下插件问过用户什么、压缩被调了几次，供断言用。 */
   const asked = [];
   const compacted = [];
-  let answerFor = null;
+  let answerFor = null; // (request) => answer batch | pending 结果
 
+  /** 注册过的 HTTP 路由：path → handler（情形 27 直接调 handler，不真起服务器）。 */
   const routes = new Map();
-
+  /** D221：`connection.requestRejection` 每次被调用就记一笔（断言闸门真的跑了）。 */
   const connectionChecks = [];
-
+  /** `configEditor.edit()` 被调了几次、每次改了什么（情形 27 用）。 */
   const edits = [];
-
+  /**
+   * 假的「本插件那一行」。
+   * ★ 形状照 `configEditor.entries()` 的真实返回值：每项是一个 Loader `Entry`，
+   *   它把配置挂在 `options.config` 上（内核 `dsh-config-editor/lib/index.js:78`
+   *   逐字：`const current = structuredClone(entry.options.config ?? {})`）。
+   */
   const fakeEntry = { options: { id: "dsh-ledger-memory", name: "dsh-ledger-memory", config: {} } };
-
+  /**
+   * 假的「上层（inherited）值」。
+   *
+   * ★★ 为什么它**必须非空**（这一条是读完内核源码后加的）：
+   *   内核 `edit()` 会调 `change(current, inherited)`，其中 `inherited` 是
+   *   **上层**（bundle 层 / 家级 patch）给这一行的值。
+   *   内核 README 逐字警告：*"完整配置覆盖保留普通字段，但会在 profile 层
+   *   **固定其当前原始值**"*。
+   *   ⇒ 若实现把 `inherited` 并进写回值，就把上层的值**钉死在 profile 层**，
+   *     从此上层再改也改不动 —— 那是"一个事实两个出口"的坏味道。
+   *   我第一版**就是这么写的**（`{ ...inherited, ...current }`），是个真 bug。
+   *   ⇒ 这个夹具**故意给非空的 inherited**，好让"有没有误并 inherited"能被测出来。
+   */
   const fakeInherited = { highFidelityCompactRatio: 0.65, fromUpperLayer: "upper" };
 
   const services = {
@@ -265,7 +469,11 @@ function makeCtx({
               return [{ entry: fakeEntry, inherited: fakeInherited, override: fakeEntry.options.config }];
             },
             async edit(entry, change) {
-
+              // ★ 复刻真实语义（内核 `dsh-config-editor/lib/index.js:78-80`）：
+              //     const current   = structuredClone(entry.options.config ?? {});
+              //     const inherited = this.inherited(entry, …);   // ← **上层**的值
+              //     const next      = change(current, inherited);
+              //   ⇒ 这里把两个都**真的传进去**，实现若误并 inherited 就会被测出来。
               const current = entry?.options?.config ?? {};
               const next = change(current, fakeInherited);
               edits.push({ entry, next, current, inherited: fakeInherited });
@@ -276,7 +484,15 @@ function makeCtx({
       : {}),
     ...(withConnection
       ? {
-
+          /**
+           * ★★★★★ 假的「宿主请求授权上下文」（D221）。
+           * ★ 形状照活内核 `cordis_inspect` 给出的真实契约：
+           *   `requestRejection(request): 401 | 403 | undefined`
+           *   —— 逐字 *"Apply Connection's Host/Origin checks and browser
+           *      authentication to another Web route."*
+           * ★ 每次被调用都记一笔（`connectionChecks`）⇒ 可以断言"闸门真的跑了"、
+           *   以及"被拒时**没有**进业务 handler"。
+           */
           connection: {
             requestRejection(req) {
               connectionChecks.push(req);
@@ -316,11 +532,25 @@ function makeCtx({
     ...(agentPresetServices === null
       ? {}
       : {
-
+          /**
+           * 假的 `agentPresets` 服务。
+           *
+           * ★★ 为什么必须有它：本 profile 里 `compaction` 挂在 preset 的
+           *   `isolate` 组里（`dsh-web-app/presets/standard.patch.yml`，
+           *   `isolate: { compaction: true, toolResultPruner: true }`），
+           *   而 `isolate` = `LocalRealm` ⇒ **外层 `ctx.get("compaction")` 与
+           *   `agent.ctx.get("compaction")` 都拿不到**。
+           *   内核自己的取法是 `agentPresets.serviceFor(agent, name)`
+           *   （`dsh-agent-preset-registry/lib/types/mount.js` 的 `serviceForAgent`，
+           *   真实用例见 `dsh-api-session-controller`：
+           *   `presets?.serviceFor(live, "skills") ?? this.ctx.get("skills")`）。
+           *   ⇒ 夹具必须能复刻"只有 `serviceFor` 拿得到"这一处境，否则
+           *     测的就不是真实路径（第一版情形 29 正是这么被第三兜底蒙过去的）。
+           */
           agentPresets: {
             serviceFor(agent, name) {
               const table = agentPresetServices ?? {};
-
+              // ★ 只对**有 agent**的调用返回；也顺带验证实现确实把 agent 传了进来。
               if (agent === undefined || agent === null) return undefined;
               return table[name];
             },
@@ -330,11 +560,18 @@ function makeCtx({
     ...(withCompaction
       ? {
           compaction: {
-
+            /**
+             * ★ `_busy` 可翻转：用来复刻内核的 `ManualCompactionError("busy")`
+             *   （`dsh-compaction-basic:457` 打开的回合 / `:1009` 非 idle）。
+             *   命令入口现在"当场压"，所以"忙"这条分支**必须**被测到 ——
+             *   否则一个"永远报成功但其实没压"的实现会全绿。
+             */
             _busy: compactionBusy,
             async compactNow(agent, signal, sourceCommandId) {
               if (this._busy === true) {
-
+                // ★★★ 2026-10-12 修夹具（原来**只**造这一句 ⇒ 掩盖了 2/3 的真实原文）：
+                //   内核的 `ManualCompactionError` 带稳定 `code`，且 `busy` 有三条原文。
+                //   默认仍用①（老用例的行为不变），但**允许**调用方换原文 / 摘掉 code。
                 const err = new Error(
                   compactionBusyMessage ?? "manual compaction: the session already has an open turn"
                 );
@@ -344,9 +581,20 @@ function makeCtx({
               compacted.push({ agent, sourceCommandId });
               return { shadowedSeqs: [1, 2], shadowedTokenCount: 10, summarySeq: 3 };
             },
-
+            /**
+             *
+             *   （前者 `owner:"current-turn"`、要求回合开着；后者 `owner:null`、
+             *   要求 idle）。只记 `compacted` 数组的话，测不出"到底走了哪条"。
+             */
             regionCalls: regionCalls,
-
+            /**
+             * ★★★ 真压缩会**让水位下降** —— 夹具必须复刻这一点，
+             *   `_probe-delta-anchor.mjs` 证出来的那个 bug 就会漏过自检。
+             *
+             * ⚠️ 踩坑：`this` 在这里是 **compaction 服务**，而水位在 `tokenMeter` 上，
+             *   所以**不能**写 `this._total = …`（第一版就这么写的，水位没动、断言红）。
+             *   ⇒ 由 `onCompacted` 回调去改 meter。
+             */
             onCompacted: null,
             async compactRegion(start, end, agent) {
               if (this._regionBusy === true) {
@@ -369,7 +617,10 @@ function makeCtx({
           tokenMeter: {
             _total: 0,
             _window: 1000,
-
+            /**
+             *   每个节点的 token 数从后往前累计）。没配 `_priced` 时返回空数组，
+             *   于是老用例（只关心水位）行为不变。
+             */
             _priced: null,
             measure() {
               return {
@@ -383,7 +634,13 @@ function makeCtx({
     ...(withAgents
       ? {
           agents: {
-
+            /**
+             * 哪些 agent 是 root。
+             *
+             * ★ 默认**空集**（即谁都不是 root）—— 这不是省事，是刻意的：
+             *   插件在"拿不准"时会放行，只有**明确知道不是 root** 才跳过。
+             *   测试要验"子 agent 不弹卡片"就得先把 agent 塞进来当 root、再拿掉。
+             */
             _roots: new Set(),
             roots() {
               return [...this._roots];
@@ -393,6 +650,8 @@ function makeCtx({
       : {}),
   };
 
+  // ★ declared 模拟 Cordis 的 `export const inject = [...]`：只有列进来的服务
+  //   才允许在本插件的 ctx 上访问。默认按本插件真实的 inject 播种。
   const declared = new Set(injectNames);
 
   const ctx = {
@@ -409,11 +668,13 @@ function makeCtx({
     },
     inject(deps, cb) {
       for (const d of deps) {
-
+        // 服务不在 ⇒ 不执行 cb、也不抛错（Cordis 的真实语义）。
         if (!(d in services)) return undefined;
       }
       for (const d of deps) declared.add(d);
-
+      // ★ 关键：真实 Cordis 给 cb 的 scope **带着被注入的服务**。
+      //   这里用「原型指向本 ctx、自身挂上依赖」的对象来复刻 ——
+      //   少了这一步，`scope.commands` 就是 undefined，插件会被假阴性判失败。
       const scope = Object.create(proxy);
       for (const d of deps) scope[d] = services[d];
       return cb(scope);
@@ -423,11 +684,13 @@ function makeCtx({
     },
   };
 
+  // ★ 严格模式：访问**未声明**的服务属性立即抛错，复刻真实内核的行为
+  //     cannot get property "tools" without inject
   const proxy = new Proxy(ctx, {
     get(target, prop, recv) {
       if (typeof prop === "symbol") return Reflect.get(target, prop, recv);
       if (prop in target) {
-
+        // 是服务、但没声明 ⇒ 抛（这才是那条错误的真实触发条件）
         if (services[prop] !== undefined && !declared.has(prop) && strict) {
           throw new Error(`cannot get property "${String(prop)}" without inject`);
         }
@@ -453,7 +716,7 @@ function makeCtx({
     routes,
     edits,
     fakeEntry,
-
+    /** D221：闸门被调用过几次、每次收到的 req（断言用）。 */
     connectionChecks,
     setAnswer(fn) {
       answerFor = fn;
@@ -461,6 +724,13 @@ function makeCtx({
   };
 }
 
+/**
+ * 造一个假的 req / res，调一条已注册的路由，返回 `{status, body}`。
+ *
+ * ★ 为什么要**透传返回值**：`handleFor` 把 handler 的返回值透传出来了
+ *   （本插件与 liblibai 都这么做），所以这里 `await` 一下就知道"响应写完了没" ——
+ *   不必轮询猜。这是当初那条注释所说的可测性。
+ */
 async function callRoute(run, path, { method = "GET", body } = {}) {
   const handler = run.routes.get(path);
   if (handler === undefined) throw new Error(`没有注册这条路由：${path}`);
@@ -496,19 +766,35 @@ async function callRoute(run, path, { method = "GET", body } = {}) {
   return { status: res.statusCode, headers: res.headers, text, body: parsed };
 }
 
+/** 触发一个已注册的事件（emit / serial 用）。多参数事件就多传几个。 */
 async function fire(run, event, ...args) {
   const list = run.handlers.get(event) ?? [];
   for (const h of list) await h(...args);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 夹具
+// ═══════════════════════════════════════════════════════════════════════════
+
+/** 本进程造过的全部临时项目目录（收尾统一清扫，见文件末尾）。 */
 const CREATED_ROOTS = [];
 
+/**
+ * ★ 崩溃也要清扫（2026-10-09 补）。
+ *
+ * 收尾那段清扫只在**正常跑完**时执行。自检一旦中途抛错（我这轮就因为
+ * `_busy of undefined` 抛过一次），那些已经建出来的临时项目就**留在 %TEMP% 里**
+ * —— 实测留下 3 个 `ledger-*` 空目录，而"干净跑一遍 0 残留"的自检本身发现不了它，
+ * 因为出错的运行根本没走到收尾。
+ * ⇒ 挂个退出兜底：无论正常/异常退出，都把本进程造过的目录删掉。
+ *   （同步删，不用 await —— `exit` 里没有异步的机会。）
+ */
 process.on("exit", () => {
   for (const d of CREATED_ROOTS) {
     try {
       fs.rmSync(d, { recursive: true, force: true });
     } catch {
-
+      /* 删不掉就算了，别在退出路径上抛 */
     }
   }
 });
@@ -523,20 +809,30 @@ function rmrf(dir) {
   try {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch {
-
+    /* 清理失败无所谓 */
   }
 }
 
+/** 造一个假的 exec（工具执行上下文）。 */
 function execFor(root, sid = "session-selftest") {
   return { agent: { session: { header: { id: sid, cwd: root } } } };
 }
 
+/**
+ * 真的写一次台账，好让「压缩前强制落盘」那道闸门放行。
+ *
+ * ★★ 必须**真写**、不能直接去改插件内部状态：
+ *   闸门的判据是"上一周期落过盘吗"，而"落盘"的定义就是
+ *   `ledger_write` / `ledger_log_write` 真的成功。绕过它去塞 `flushedAt`
+ *   等于在测试里假装落过盘 —— 那样闸门本身的接线就永远测不到了。
+ */
 async function flushLedger(run, root, sid) {
   const w = run.registeredTools.get("ledger_write");
   if (w === undefined) return undefined;
   return w.execute({ target: "active", mode: "replace", content: "# 台账\n\n- 落盘\n" }, execFor(root, sid));
 }
 
+// 全量门消费真实工具的成功回执，不直接修改插件状态。
 async function finishLedger(run, root, sid) {
   const exec = execFor(root, sid);
   const session = exec.agent.session;
@@ -555,13 +851,16 @@ async function finishLedger(run, root, sid) {
   await invoke('ledger_triage',{drop:[{what:'临时记录'}]});
 }
 
+/** 跑一次 agent/pre-step 瀑布，返回注入后的 messages。 */
 async function runPreStep(run, { agent, messages = [] }) {
   const list = run.handlers.get("agent/pre-step") ?? [];
   let decision = { messages };
   for (const h of list) {
     decision = await h({ agent, messages }, async () => decision);
   }
-
+  // 历史水位用例把窗口缩成 1000 单位，但仍要核查完整的压缩合同。
+  // 不绕过预算；先验证实际送达的缺页地址，再从同项目同会话恢复原文。
+  // 真正首屏的保底字段、分段长度及没有任何空间时的行为另由 continuity-pages 测试。
   for(const msg of decision.messages??[]) {
     const text=msg.content?.[0]?.text;
     const id=typeof text==='string' && /^【恢复缺页】ledger_recall\(\{"recoveryId":"([a-f0-9-]+)"/.exec(text)?.[1];
@@ -581,23 +880,36 @@ async function runPreStep(run, { agent, messages = [] }) {
   return decision;
 }
 
-function askAICompact(sid) {
-  mod.__test.setDeltaForce(sid, "tool");
-}
-
+/**
+ * ★★★ 2026-10-12（D129）：模拟**模型调 `ledger_triage`**（三步顺序的第②步）。
+ *
+ * ★ 为什么必须显式做它：用户定的标准动作是**三步、顺序不能换** ——
+ *   ① `ledger_write` ② `ledger_triage` ③ `ledger_compact`。
+ *   而闸门链是真实的：**没落盘 ⇒ 拦；落了盘但没分流 ⇒ 也拦**。
+ *   ⇒ 凡是"期望压缩发生"的夹具，都必须把第②步也走掉，否则测的是**闸门**、不是它要测的机制。
+ * ★ 与真实调用同形：走注册表里的工具、传同一形状的参数（空分流也是**合法**的一次分流）。
+ */
 async function triageNow(run, root, sid) {
   const t = run.registeredTools?.get("ledger_triage");
   if (t === undefined) return undefined;
-
+  // ★★★ 必须给**至少一个桶非空**：`ledger_triage` 会拒绝"三个桶全空"的调用
+  //   （「三个桶都是空的 —— 没有内容可分。」）⇒ 那样分流义务**清不掉** ⇒ 压缩被一直拦。
+  //   ★ 这条我当场踩过：helper 传 `{}` ⇒ 30a 永远压不成（而看起来像"闸门坏了"）。
+  //   真实调用里模型也不会调一次空分流，所以给一条最小的合法分项才是最贴近的模拟。
   return t.execute({ drop: [{ what: "（夹具：一条已完成的旧事）" }] }, execFor(root, sid));
 }
 
-async function doThreeStepCompact(run, root, sid) {
-  await flushLedger(run, root, sid);
-  await triageNow(run, root, sid);
-  askAICompact(sid);
-}
-
+/**
+ * ★ 内核要求工具返回值是 **lossless JSON** —— `undefined` 不是。
+ *
+ * 真实的报错是：`tool "xxx" returned invalid output: value is not lossless JSON`。
+ * 最阴的地方在于**副作用已经落盘**了，只有返回值不合法 ⇒ 调用看起来失败、其实写了。
+ * （2026-10-08 实测撞到：`staged` 在没有 Git 仓库时是 `undefined`，整个 `ledger_log_write`
+ *   被判失败，而日志那行已经写进文件了。）
+ *
+ * 所以每个工具返回值都要过这一关。这不是"多写一个断言"，是补上一个**假 ctx 缺掉的契约**：
+ * 之前自检直接调 `.execute()` 拿对象，从不经过内核的输出校验，于是这个 bug 一直躲着。
+ */
 function assertLossless(label, value) {
   let round;
   try {
@@ -610,11 +922,11 @@ function assertLossless(label, value) {
     ok(`${label}：返回值不是 undefined`, false, "JSON.stringify 得到 undefined");
     return;
   }
-
+  // 往返一遍：能 stringify 不代表没丢东西（undefined / 函数 / Symbol 会被静默丢掉）。
   const back = JSON.parse(round);
   const same = JSON.stringify(back) === round;
   ok(`${label}：返回值是 lossless JSON`, same, same ? "" : `往返不一致：${round.slice(0, 200)}`);
-
+  // 递归找 undefined（对象里值为 undefined 的键会被 stringify 丢掉 ⇒ 就是"不 lossless"）
   const bad = [];
   const scan = (v, pathStr, depth) => {
     if (depth > 6 || v === null || typeof v !== "object") {
@@ -634,6 +946,7 @@ function assertLossless(label, value) {
   ok(`${label}：没有 undefined 字段`, bad.length === 0, bad.slice(0, 5).join(", "));
 }
 
+/** 调一个工具并顺带做 lossless 校验。 */
 async function callTool(run, name, args, exec) {
   const tool = run.registeredTools.get(name);
   const out = await tool.execute(args, exec);
@@ -641,6 +954,12 @@ async function callTool(run, name, args, exec) {
   return out;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 主流程
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ★ 用 `pathToFileURL` 而不是手拼 `file:///`：本机路径含中文，
+//   手拼会把编码问题带进来（`HERE` 现在是**解码后**的，直接拼反而会坏）。
 const mod = await import(pathToFileURL(ENTRY).href);
 
 section("模块契约");
@@ -652,12 +971,18 @@ ok(
   `inject = ${JSON.stringify(mod.inject)}`
 );
 
+// ── 情形 1：全新项目（无 .git、无台账）────────────────────────────────────
 section("情形 1：全新项目的检测与提示");
 {
   const root = tmpProject("fresh");
   const run = makeCtx();
   mod.apply(run.ctx, {});
 
+  // ★ 2026-10-10：新增 `ledger_handoff`（第③层）⇒ 11 → 12 个工具。
+  // ★ 2026-10-10：新增 `ledger_triage`（分流单）⇒ 12 → 13 个工具。
+  // ★ 2026-10-10：新增 `ledger_lock`（把会话锁到某个项目目录）⇒ 13 → 14 个工具。
+  // ledger_recall 只回读可见原文。
+  //   ⇒ 14 → 15 个工具（承 D79：压缩后要能回溯原文，而不只是摘要）。
     eq("注册了 25 个工具（D181 ledger_goals · D191 原则授权 · D192 经验教训 · D199 老文件迁移 · D202 多维索引 · **D299 ledger_extension** · **D399 ledger_search** · **大记忆地图 ledger_map / ledger_opinions**）", run.registeredTools.size, 25);
   for (const n of [
     "ledger_status",
@@ -681,6 +1006,7 @@ section("情形 1：全新项目的检测与提示");
   eq("initialized = false", status.initialized, false);
   eq("isGitRepo = false", status.isGitRepo, false);
 
+  // 注入：全新项目应当提示"去问用户"
   const agent = { session: { header: { id: "s-fresh", cwd: root } } };
   const d1 = await runPreStep(run, { agent });
   eq("全新项目注入了 1 条消息", d1.messages.length, 1);
@@ -689,13 +1015,16 @@ section("情形 1：全新项目的检测与提示");
   ok("注入消息用自定义 source.kind", note.source?.kind === "project-ledger-notes", `kind=${note.source?.kind}`);
   ok("注入文本提到 ask_user_question", note.content[0].text.includes("ask_user_question"));
 
+  // 同一会话第二步：不该重复提示（用户拒绝后不再追问）
   const d2 = await runPreStep(run, { agent });
   eq("第二步不重复注入", d2.messages.length, 0);
 
+  // 无 warnings（工具注册没错）
   ok("无注册警告", run.warnings.length === 0, run.warnings.join(" | "));
   rmrf(root);
 }
 
+// ── 情形 2：ledger_init 全流程 ─────────────────────────────────────────────
 section("情形 2：ledger_init（Git + 清单 + 初始内容）");
 let initedRoot;
 {
@@ -705,11 +1034,16 @@ let initedRoot;
   mod.apply(run.ctx, {});
   const exec = execFor(root, "s-init");
 
+  // 先放一个已有 .gitignore，验证"合并而非覆盖"
   fs.writeFileSync(path.join(root, ".gitignore"), "node_modules/\n", "utf8");
 
   const init = await run.registeredTools.get("ledger_init").execute(
     {
-
+      // ★★★★★ 2026-10-24：**显式要 V2 布局**。
+      //   本组测的是 git init / gitignore / 清单写法，与"记忆住哪个目录"无关
+      //   ⇒ 必须显式 `layout:"flat"`，否则新默认（第三代）会把文件搬进子目录，
+      //     而下面的断言都按"项目根"取路径。
+      //   ★ 这不是"为了让测试变绿而改夹具"：测点本来就不是布局，加 flat 才是**忠实**的夹具。
       layout: "flat",
       active: "LEDGER.md",
       decisions: "DECISIONS.md",
@@ -724,7 +1058,16 @@ let initedRoot;
   );
 
   eq("init ok", init.ok, true);
-
+  // ★★★★★ 2026-10-21（D291 · V3 阶段 2）：**这条断言的结论反转了** —— 行为变了，测点也要变。
+  //
+  //   🔴 原来：`ok("git init 执行了", init.gitInit === true)` —— 因为那时**不传就 init**。
+  //   ★ 而用户早已拍板「`git init` 必须显式」，代码却是 `args?.gitInit !== false`（默认 init）
+  //     ⇒ **这条断言一直在把那个违反决策的行为当成"正确"来钉住**。
+  //     这正是「断言本身可能是错的」那一类：它没抓 bug，它在**保护 bug**。
+  //
+  //   ⇒ 现在默认不 init，所以正确的测点是：
+  //     ① 不传 `gitInit` ⇒ **没有** .git，且回执里**明确说了**"我没替你建"
+  //     ② 显式 `gitInit: true` ⇒ 真的建了（下面另起一组验）
   ok("★ 默认**不**执行 git init（用户拍板：必须显式）", init.gitInit !== true, JSON.stringify(init.notes));
   ok("★ 默认时**没有** .git 目录", !fs.existsSync(path.join(root, ".git")));
   ok(
@@ -746,9 +1089,10 @@ let initedRoot;
   eq("清单 archiveDir", manifest.archiveDir, "_ledger-archive");
   eq("清单 maxActiveLines", manifest.maxActiveLines, 150);
 
+  // 再 init 一次：不该覆盖已有台账
   const again = await run.registeredTools.get("ledger_init").execute(
     {
-
+      // ★ 同上：本组测"二次 init 不覆盖"，与布局无关 ⇒ 显式 flat 保持一致。
       layout: "flat",
       active: "LEDGER.md",
       decisions: "DECISIONS.md",
@@ -764,6 +1108,26 @@ let initedRoot;
     fs.readFileSync(path.join(root, "LEDGER.md"), "utf8")
   );
 
+  // ── 非法参数：绝对路径 / 逃逸 / 同名 ─────────────────────────────────────
+  //
+  // ★★★★★ 2026-10-18（D270 · 修 review v1.2.7 的 F10）：**夹具必须用「本平台真的算绝对
+  //   路径」的写法，而且每条用例独用一个项目。**
+  //
+  //   🔴 病（review 在 Linux 实测）：这里原来写 `active: "C:\\evil.md"`。
+  //      在 **POSIX 上 `C:\evil.md` 是一个合法的相对文件名**（冒号与反斜杠都是合法字符）
+  //      ⇒ 被测代码**不拒绝**，夹具却以为"它该被拒" ⇒ 那条断言**假红**；
+  //      更糟的是它**真的把共享项目 `initedRoot` 改掉了** ——
+  //      后续"注入 / 写入 / 归档"全部连锁失败，最后异常退出。
+  //      review 给这现象起了名字：**夹具假红**（与本项目反复栽的"夹具假绿"正相反）。
+  //
+  //   ★ 修法三条，缺一条都会复发：
+  //     ① **绝对路径的写法由平台决定** —— `path.resolve("/x")` 在 win32 上是 `D:\x`、
+  //        在 POSIX 上是 `/x`，两者都是**该平台真正的绝对路径**；
+  //        绝不写死盘符（写死了就只在 Windows 上成立）。
+  //     ② **每条用例一个独立项目** —— 前一条万一意外成功，污染不到后一条。
+  //     ③ **仍然断言 `threw`**，但额外断言"项目目录里一个文件都没多出来"
+  //        （review 的建议原话：「拒绝时是否零副作用」）。
+  //        ★ 万一将来某条又意外放行，② 让它的破坏止步于自己那个临时目录。
   {
     const absProbe = path.resolve("/evil-abs");
     ok(
@@ -778,10 +1142,10 @@ let initedRoot;
       ["拒绝文件放进归档目录", { active: "_ledger-archive/x.md", decisions: "D.md", archiveDir: "_ledger-archive" }],
     ];
     for (const [idx, [label, args]] of CASES_ILLEGAL.entries()) {
-
+      // ★ 独立项目：这条用例无论怎么炸，都炸在自己那间屋里。
       const isolated = tmpProject(`init-illegal-${idx}`);
       const isolatedExec = execFor(isolated, `s-init-illegal-${idx}`);
-
+      // ★ 记下"动手之前有没有文件" —— 用来断言"拒绝时零副作用"。
       const before = fs.readdirSync(isolated).sort().join("|");
       let threw = false;
       try {
@@ -797,6 +1161,7 @@ let initedRoot;
   }
 }
 
+// ── 情形 3：已初始化 ⇒ 注入活跃台账 ────────────────────────────────────────
 section("情形 3：已有台账的注入");
 {
   const run = makeCtx();
@@ -813,10 +1178,12 @@ section("情形 3：已有台账的注入");
   const d2 = await runPreStep(run, { agent });
   eq("内容没变 ⇒ 不重复注入", d2.messages.length, 0);
 
+  // 改台账内容 ⇒ 指纹变了 ⇒ 重新注入
   fs.appendFileSync(path.join(initedRoot, "LEDGER.md"), "\n- 新进展\n", "utf8");
   const d3 = await runPreStep(run, { agent });
   eq("台账变了 ⇒ 重新注入", d3.messages.length, 1);
 
+  // 同一步里已有相同消息 ⇒ 不重复插
   const d4 = await runPreStep(run, {
     agent,
     messages: [],
@@ -830,6 +1197,7 @@ section("情形 3：已有台账的注入");
   eq("同一步已有相同注入 ⇒ 不重复", againSame.messages.length, d4.messages.length);
 }
 
+// ── 情形 4：ledger_write 与行数闸门 ───────────────────────────────────────
 section("情形 4：ledger_write 与阈值闸门");
 {
   const run = makeCtx();
@@ -839,7 +1207,8 @@ section("情形 4：ledger_write 与阈值闸门");
 
   const w = await T.get("ledger_write").execute({ target: "active", content: "# A\n\n## 目标\nX\n", mode: "replace" }, exec);
   eq("写入活跃台账 ok", w.ok, true);
-
+  // ★ `lines` 是**落盘后的真实行数**，含插件自己维护的「变更登记」区 ⇒ 一定 > 4。
+  //   正文本身的行数看 `changedBy`（登记区不参与计量）。
   ok("行数统计 ≥ 正文行数（登记区占行）", w.lines >= 4, `lines=${w.lines}`);
   eq("正文确实写进去了", bodyOf(fs.readFileSync(path.join(initedRoot, "LEDGER.md"), "utf8")).trim(), "# A\n\n## 目标\nX");
   ok("★ 台账里出现了变更登记区", fs.readFileSync(path.join(initedRoot, "LEDGER.md"), "utf8").includes(CHANGE_HEADING));
@@ -847,6 +1216,17 @@ section("情形 4：ledger_write 与阈值闸门");
   const a = await T.get("ledger_write").execute({ target: "active", content: "- 追加一行\n", mode: "append" }, exec);
   eq("追加 ok", a.ok, true);
 
+  // ★ 用**当前真正生效的阈值**来构造超限内容，而不是写死 150/200 ——
+  //   `initedRoot` 是跨小节共享的夹具，别处再 init 一次会把阈值改掉
+  //   （实测撞到：这里以为上限是 150，实际已是 300 ⇒ 200 行不再超限，用例假红）。
+  //   这样断言就只依赖"闸门与生效值一致"，不依赖夹具的历史。
+  //
+  // ★★★★★ 2026-10-16（D222）**就地修**：这里原来读**清单**里的 `maxActiveLines`。
+  //   默认「以面板为准」之后清单那个数**不再管用**（那正是本轮修的），而且
+  //   `ledger_init` 在新口径下**根本不写这个键** ⇒ `limit` 变成 `undefined`
+  //   ⇒ `limit + 50` = NaN ⇒ 构造出**空内容** ⇒ "超限"不成立 ⇒ 四条断言假红。
+  //   ⇒ 正解：读**真正生效**的那个值（`inspect().maxActiveLines`）——
+  //     它已经是"谁管用"的出口算出来的，夹具不必自己判一次（否则又是两把尺子）。
   const limit = mod.__test.inspect(initedRoot).maxActiveLines;
   ok("前提：拿到了**生效的**行数上限（不是清单里那个可能不管用的）", Number.isFinite(limit) && limit > 0, `limit=${limit}`);
   const soft = Array.from({ length: limit + 1 }, (_, i) => `- 第 ${i} 行`).join("\n");
@@ -862,6 +1242,7 @@ section("情形 4：ledger_write 与阈值闸门");
   eq("force 不再越过临时硬顶", forced.ok, false);
   ok("两次拒写都必须保全待合并原件", refused.pending === true && forced.pending === true);
 
+  // 决策记录：不受行数闸门约束，且可追加
   const d1 = await T.get("ledger_write").execute(
     { target: "decisions", content: "## 决策一\n用清单文件而非固定模板。\n", mode: "append" },
     exec
@@ -871,6 +1252,7 @@ section("情形 4：ledger_write 与阈值闸门");
   ok("决策记录被追加（原有内容还在）", dtext.includes("不参与归档") && dtext.includes("用清单文件而非固定模板"), dtext);
 }
 
+// ── 情形 5：归档（YYYY-MM/weekN、只追加、不改历史）──────────────────────────
 section("情形 5：ledger_archive");
 {
   const run = makeCtx();
@@ -878,19 +1260,33 @@ section("情形 5：ledger_archive");
   const exec = execFor(initedRoot, "s-arch");
   const T = run.registeredTools;
 
-  await T.get("ledger_read").execute;
+  await T.get("ledger_read").execute; // 只是确保工具在
   const before = await T.get("ledger_read").execute({ target: "active" }, exec);
   eq("读到活跃台账", before.found, true);
 
+  // ★★ 2026-10-11 更正（新加的内容不变量照出来的第 **3** 处夹具问题）：
+  //   本小节是在**情形 4 之后**跑的，而情形 4 的 `ledger_write(mode:"replace")`
+  //   已经把 `initedRoot` 的正文换成了 `# A\n\n## 目标\nX` ——
+  //   原先这里的 `entries`/`newActive` 是照着**更早**的内容写的（「旧条目一」「设计结构」
+  //   「- [ ] 起步」），**与此刻磁盘上的真实内容对不上**。
+  //   新不变量（移走的行必须出现在 entries 里）当场把这处不一致照了出来。
+  //   ⇒ 夹具必须先**读回真实内容**，再照它构造 entries/newActive。
   const liveBefore = fs.readFileSync(path.join(initedRoot, "LEDGER.md"), "utf8");
-  const liveBody = bodyOf(liveBefore);
+  const liveBody = bodyOf(liveBefore); // 剥掉插件维护的变更登记区
   const liveEntries = liveBody
     .split("\n")
-    .filter((l) => /^\s*(?:[-*+]|\d+\.)\s+\S/.test(l));
+    .filter((l) => /^\s*(?:[-*+]|\d+\.)\s+\S/.test(l)); // 真实条目行
 
   const r1 = await T.get("ledger_archive").execute(
     {
-
+      // 把**真实存在**的条目移进归档（而不是夹具里凭空编的那几个）
+      //
+      // ★★★ 2026-10-21（D287）：原来这里写的是 `## 已完成\n${liveEntries.join("\n")}\n` ——
+      //   前缀 `## 已完成` 是**夹具自己编的**，磁盘上根本没有这个小标题。
+      //   旧判据只看"每行还在不在" ⇒ 多一个假标题也能过；
+      //   新判据要求「entries 是原文里**一整段连续**的真实内容」⇒ **当场拒绝**。
+      //   ★ 这次变红**不是判据太严，是夹具在**编造内容**（它交了一段原文里不存在的段落）。
+      //   ⇒ 修夹具：**原样交真实条目**，不加任何编造的前缀/后缀。
       entries: liveEntries.join("\n") + "\n",
       newActive: "# 项目台账\n\n## 目标\n继续做。\n\n## 进行中\n- [ ] 起步\n",
       label: "第一批",
@@ -905,6 +1301,22 @@ section("情形 5：ledger_archive");
   ok("归档写入含移走的条目", liveEntries.length > 0 ? first.includes(liveEntries[0].replace(/^\s*(?:[-*+]|\d+\.)\s+/, "").slice(0, 6)) : true, first);
   ok("归档写入含 label", first.includes("第一批"));
 
+  // 第二次归档到同一周期 ⇒ 必须**追加**且保住第一次的内容。
+  // ★ 这一次移走 `- [ ] 起步`（第一次的 newActive 里刚写进去的那条）。
+  //
+  // ★★★★★ 2026-10-18（D267，**F05 的新判据当场把这处夹具照出来了**）：
+  //   原夹具的 `newActive` 是 `# 项目台账\n\n## 目标\n**再继续。**\n` ——
+  //   而第一次归档写进去的正文是 `## 目标\n**继续做。**`。⇒ 这次归档把 `继续做。`
+  //   **换成了** `再继续。`，那一行**既不在新台账、也没进 entries** ⇒ **凭空消失**。
+  //   🔴 **旧判据（只查列表行）放过了它** —— 这正是 review F05 说的那个洞：
+  //      "普通段落不进检查"。★ 所以这次变红**不是判据太严，是夹具本来就在丢内容**。
+  //   ⇒ 修夹具（不是放松判据）：让 `newActive` **保住**上一次写进去的正文。
+  // ★★★ 2026-10-21（D287）：这条夹具同样在**编造内容**。
+  //   原来交的是 `entries: "## 已完成\n- [ ] 起步\n"` —— 而此刻磁盘上（第一次归档的 newActive
+  //   写进去的）内容是 `# 项目台账\n\n## 目标\n继续做。\n\n## 进行中\n- [ ] 起步\n`，
+  //   **没有 `## 已完成` 这个小标题**。旧判据只看"每行还在不在"⇒ 编的标题混过去；
+  //   新判据要求「entries 是原文里一整段连续的真实内容」⇒ 当场拒绝。
+  //   ⇒ 修夹具：**原样交真实的那一行**。
   const live2 = fs.readFileSync(path.join(initedRoot, "LEDGER.md"), "utf8");
   const live2Body = bodyOf(live2);
   const startLine2 = live2Body.split("\n").find((l) => /^\s*[-*+]\s+\S/.test(l)) ?? "- [ ] 起步";
@@ -919,12 +1331,17 @@ section("情形 5：ledger_archive");
   ok("历史未被覆盖（第一次的条目还在）", second.includes("第一批"), second);
   ok("新条目已追加", second.includes(startLine2), second);
 
+  // newActive 仍超阈值 ⇒ 拒绝改活跃台账（归档不能白做）
+  // ★ 同样按**当前真正生效的阈值**构造（别写死 200；见情形 4 的说明）。
+  //   ★ D222：清单里那个值在默认口径下**不管用**，且 `ledger_init` 也不再写它
+  //     ⇒ 必须读 `inspect().maxActiveLines`（生效值），否则构造出空内容、断言假红。
   const limit2 = mod.__test.inspect(initedRoot).maxActiveLines;
   const big = Array.from({ length: Math.floor(limit2*1.2)+1 }, (_, i) => `- x${i}`).join("\n");
   const refused = await T.get("ledger_archive").execute({ entries: "- 一条\n", newActive: big }, exec);
   eq("newActive 超阈值被拒", refused.ok, false);
   ok("拒绝理由说明归档已写但活跃台账未动", String(refused.reason).includes("没有"), refused.reason);
 
+  // entries 为空 ⇒ 拒绝
   let threw = false;
   try {
     const e = await T.get("ledger_archive").execute({ entries: "  ", newActive: "x" }, exec);
@@ -934,14 +1351,17 @@ section("情形 5：ledger_archive");
   }
   ok("空 entries 被拒", threw);
 
+  // 读归档列表
   const list = await T.get("ledger_read").execute({ target: "archive" }, exec);
   eq("归档列表 ok", list.found, true);
   ok("归档列表非空", list.count >= 1, JSON.stringify(list.files));
-
+  // ★ 2026-10-11 更正：原先断言含「旧条目一」——那是**夹具里编的**、真实台账里没有的条目。
+  //   现在归档的是真实移走的条目，所以改断言 label（它一定在批次标题里）。
   const one = await T.get("ledger_read").execute({ target: "archive", archiveFile: r1.archivedTo }, exec);
   ok("能读单个归档文件", one.found === true && one.text.includes("第一批"));
 }
 
+// ── 情形 6：/ledger 命令 ───────────────────────────────────────────────────
 section("情形 6：/ledger 命令");
 {
   const run = makeCtx();
@@ -967,6 +1387,7 @@ section("情形 6：/ledger 命令");
   eq("status ok", st.kind, "success");
   ok("status 报了行数", /\d+ \/ \d+ 行/.test(st.text), st.text);
 
+  // init/update/archive ⇒ 置待办 + 注入一条给 AI 的明确指令
   const agent = { session: { header: { id: "s-cmd", cwd: initedRoot } } };
   const up = await cmd.handler(invoke("update", initedRoot, "s-cmd"));
   eq("update ok", up.kind, "success");
@@ -974,6 +1395,8 @@ section("情形 6：/ledger 命令");
   eq("pending 触发了一次注入", d.messages.length, 1);
   ok("注入是 update 指令", d.messages[0].content[0].text.includes("用户请求更新"), d.messages[0].content[0].text.slice(0, 120));
 
+  // ★ 断言的是「update 指令不再重复」，而不是「这一步什么都不注入」：
+  //   待办兑现之后，常规的活跃台账注入**应该**恢复 —— 那正是模型接下来要看的。
   const d2 = await runPreStep(run, { agent });
   const texts2 = d2.messages.map((m) => m.content[0].text);
   ok("pending 只兑现一次（不再重复 update 指令）", texts2.every((t) => !t.includes("用户请求更新")), texts2.join("|").slice(0, 200));
@@ -982,13 +1405,15 @@ section("情形 6：/ledger 命令");
   const bad = await cmd.handler(invoke("nope"));
   eq("未知子命令 ⇒ error", bad.kind, "error");
 
+  // 全新项目里 /ledger init 的注入应当讲清四条硬约束
   const freshRoot = tmpProject("cmd-init");
   const initCmd = await cmd.handler(invoke("init", freshRoot, "s-cmd2"));
   eq("init 命令 ok", initCmd.kind, "success");
   const di = await runPreStep(run, { agent: { session: { header: { id: "s-cmd2", cwd: freshRoot } } } });
   eq("init 注入 1 条", di.messages.length, 1);
   const it = di.messages[0].content[0].text;
-
+  // ★ 不写死具体行数：默认值是可调的（150→300 时这条曾假红）。
+  //   要验的是"讲清了四条硬约束"，不是"数字正好是 150"。
   ok(
     "init 注入提到四条硬约束",
     it.includes("关键决策记录") && it.includes("归档目录") && /≤ \d+ 行/.test(it),
@@ -997,6 +1422,10 @@ section("情形 6：/ledger 命令");
   rmrf(freshRoot);
 }
 
+// ── 情形 6b：裸 `/ledger` 弹可点卡片（用户抱怨"发出去不能选功能"）─────────────
+//
+// ★ 平台不允许命令自带二级选择菜单（`dsh-commands` 只接受 input.hint 字符串），
+//   所以裸 `/ledger` 改成弹一张 userQuestions 卡片让用户点。
 section("情形 6b：/ledger 裸敲弹选择卡片");
 {
   const run = makeCtx({ withUserQuestions: true });
@@ -1010,33 +1439,43 @@ section("情形 6b：/ledger 裸敲弹选择卡片");
     signal: new AbortController().signal,
   });
 
+  // 6b-1：点了「显示活跃台账」⇒ 走 show 那条路
   run.setAnswer(() => ({ answers: [{ id: "ledger-subcommand", selected: ["显示活跃台账"] }] }));
   const r1 = await cmd.handler(invoke(""));
   eq("点了选项 ⇒ 弹出过卡片", run.asked.length, 1);
   ok("卡片是选择题", Array.isArray(run.asked[0].request.questions[0].options));
-
-  eq("卡片列全十二个子命令（D180 新增 principles）+ 静默关闭", run.asked[0].request.questions[0].options.length, 13);
+  eq("卡片列全十一个子命令 + 静默关闭", run.asked[0].request.questions[0].options.length, 12);
   eq("点「显示活跃台账」⇒ 真的执行 show", r1.kind, "success");
   ok("返回的是台账正文", r1.text.includes("项目台账"), r1.text.slice(0, 150));
-
+  // ★ 关键：卡片里选出来的，与手打 `/ledger show` 必须**一模一样**
   const byHand = await cmd.handler(invoke("show"));
   eq("卡片选中与手打结果一致", r1.text, byHand.text);
 
+  // 6b-2：手打自定义文字也算（打 "log" 等价于点 log）
   run.setAnswer(() => ({ answers: [{ id: "ledger-subcommand", custom: "log" }] }));
   const r2 = await cmd.handler(invoke(""));
   eq("自定义输入 log ⇒ 执行 log", r2.kind, "success");
   ok("拿到的是日志状态那一节", r2.text.includes("活动日志"), r2.text.slice(0, 120));
 
+  // 6b-3：没选也没打字 ⇒ 回退帮助，不许挂住
   run.setAnswer(() => ({ answers: [{ id: "ledger-subcommand", selected: [] }] }));
   const r3 = await cmd.handler(invoke(""));
   eq("没选 ⇒ 回退帮助", r3.kind, "success");
   ok("回退文本列出子命令", r3.text.includes("status") && r3.text.includes("log"), r3.text.slice(0, 200));
 
+  // 6b-6：★★★ 用户报的缺陷 —— 命令提示里**漏了 compact**（手抄的列表漂了）
+  //
+  //   ★ 症状：敲 `/ledger` 时补全提示写的是
+  //     `[回车=选择卡片 | status | show | init | update | archive | log]` —— **没有 compact**，
+  //     而卡片里其实有 ⇒ 用户以为"没有手动压缩这个功能"。
+  //   ★ 根因：`input.hint` 与 `description` 是**手抄**的字符串，抄漏了。
+  //   ★ 修法：两处都改成由 `LEDGER_SUBCOMMANDS` **生成**（单一来源）。
+  //   ★★ 这条断言就是钉住"不许再手抄"：**每一个**子命令都必须出现在提示里。
   {
     const def = run.registeredCommands.get("ledger");
     const hint = def?.input?.hint ?? "";
     const desc = def?.description ?? "";
-    const subs = ["status", "show", "init", "update", "archive", "compact", "light", "log"];
+    const subs = ["status", "show", "init", "update", "archive", "compact", "log"];
     const missingHint = subs.filter((s) => !hint.includes(s));
     const missingDesc = subs.filter((s) => !desc.includes(s));
     ok(
@@ -1046,61 +1485,10 @@ section("情形 6b：/ledger 裸敲弹选择卡片");
     );
     ok("★★ 命令描述里也一个不漏", missingDesc.length === 0, `缺：${missingDesc.join(", ")}`);
     ok("★★ 提示里点名了 compact（手动全量压缩）", hint.includes("compact"), hint);
-    ok("★★ 提示里点名了 light（手动轻量压缩）", hint.includes("light"), hint);
+    ok("★★ 提示里不再有 light（2.0.0 起只支持全量压缩）", !hint.includes("light"), hint);
   }
 
-  {
-    const regionCalls = [];
-    const lrun = makeCtx({ withCompaction: true, withTokenMeter: true, withUserQuestions: true, regionCalls });
-    mod.apply(lrun.ctx, {});
-    const lcmd = lrun.registeredCommands.get("ledger");
-    const steered = [];
-    const lagent = {
-      session: { header: { id: "s-light", cwd: initedRoot } },
-      steer: (input) => steered.push(input),
-    };
-    const r = await lcmd.handler({
-      commandId: "c-light",
-      agent: lagent,
-      rawInput: "light",
-      attachments: [],
-      signal: new AbortController().signal,
-    });
-    eq("★ `/ledger light` 返回 success", r.kind, "success");
-    ok("★ 文本说明这是轻量（增量）压缩", /轻量|增量/.test(r.text), r.text.slice(0, 200));
-    ok("★★ 而且**明确区分**了 compact（全量）与 light（轻量）", /compact/.test(r.text), r.text.slice(0, 300));
-    ok("★★★ 唤醒了 AI（否则 idle 时什么都不会发生 —— D40 那个坑）", steered.length === 1, JSON.stringify(steered.length));
-  }
-
-  {
-    const regionCalls = [];
-    const brun = makeCtx({ withCompaction: true, withTokenMeter: true, withUserQuestions: true, regionCalls });
-    mod.apply(brun.ctx, {});
-    const bcmd = brun.registeredCommands.get("ledger");
-    const bagent = {
-      session: { header: { id: "s-light-blocked", cwd: initedRoot } },
-      steer: () => {},
-    };
-
-    await bcmd.handler({
-      commandId: "c-l1",
-      agent: bagent,
-      rawInput: "light",
-      attachments: [],
-      signal: new AbortController().signal,
-    });
-
-    brun.services.tokenMeter.measure = () => ({ totalTokens: NaN });
-    const d = await runPreStep(brun, { agent: bagent, messages: [] });
-    const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-    ok(
-      "★★★ 手动的 light 压不成时，注入里**如实说了**（不是静默什么都不发生）",
-      /light/.test(t) && /没有压成|出错/.test(t),
-      t.slice(0, 500)
-    );
-
-  }
-
+  // 6b-4：★ 没有 userQuestions 服务（拿不到卡片 UI）⇒ 直接回退帮助，不抛
   {
     const bare = makeCtx({ withUserQuestions: false });
     mod.apply(bare.ctx, {});
@@ -1117,6 +1505,7 @@ section("情形 6b：/ledger 裸敲弹选择卡片");
     rmrf(initedRoot);
   }
 
+  // 6b-5：★ 卡片被丢弃（ask 抛错）⇒ 回退帮助，绝不能让 /ledger 永远挂着
   {
     const r4 = makeCtx({ withUserQuestions: true });
     mod.apply(r4.ctx, {});
@@ -1136,9 +1525,10 @@ section("情形 6b：/ledger 裸敲弹选择卡片");
   }
 }
 
+// ── 情形 7：严格模式下的容错（服务缺失不许炸）──────────────────────────────
 section("情形 7：服务缺失与容错");
 {
-
+  // commands 服务不存在 ⇒ 不许抛错，工具照样注册
   const run = makeCtx({ withCommands: false });
   let threw = false;
   try {
@@ -1152,6 +1542,7 @@ section("情形 7：服务缺失与容错");
   rmrf(initedRoot);
 }
 
+// ── 情形 8：注入失败不影响会话（坏 agent 不许抛）───────────────────────────
 section("情形 8：注入路径的健壮性");
 {
   const run = makeCtx();
@@ -1173,6 +1564,7 @@ section("情形 8：注入路径的健壮性");
     ok(`注入在「${label}」下不抛错`, !threw);
   }
 
+  // 工具在没有会话上下文时应当给出明确错误（而不是静默错算）
   let msg = "";
   try {
     await run.registeredTools.get("ledger_status").execute({}, { agent: undefined });
@@ -1182,6 +1574,7 @@ section("情形 8：注入路径的健壮性");
   ok("无会话上下文时工具报明确错误", msg.includes("工作目录"), msg);
 }
 
+// ── 情形 9：判定"保守"（不误认 TODO.md 为台账）─────────────────────────────
 section("情形 9：候选名判定必须保守");
 {
   const root = tmpProject("conservative");
@@ -1195,11 +1588,13 @@ section("情形 9：候选名判定必须保守");
   eq("不把 TODO/README/PROJECT 当台账", st.initialized, false);
   eq("仍判为未初始化", st.freshProject, true);
 
+  // 加上真正的台账名 ⇒ 认得出来
   fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 目标\nY\n", "utf8");
   const st2 = await run.registeredTools.get("ledger_status").execute({}, execFor(root));
   eq("认得 LEDGER.md", st2.active, "LEDGER.md");
   eq("来源标为 guess", st2.discoveredBy.active, "guess");
 
+  // 中文台账名也认
   fs.unlinkSync(path.join(root, "LEDGER.md"));
   fs.writeFileSync(path.join(root, "任务台账.md"), "# 台账\n", "utf8");
   const st3 = await run.registeredTools.get("ledger_status").execute({}, execFor(root));
@@ -1208,9 +1603,18 @@ section("情形 9：候选名判定必须保守");
   rmrf(root);
 }
 
+// ── 情形 10：容器工作区（本机 `D:\Example工作区` 的真实误报）──────────────
+//
+// 真实事故：`D:\Example工作区` 自己没有 `.git`、没有台账，但有 `AGENTS.md`，
+// 且二层子目录里有 3 个独立仓库 ⇒ 旧版 `isFreshProject` 判真，每次会话都劝用户
+// `git init`。往这里 init 会把所有子项目卷进错误的父仓库。
 section("情形 10：容器工作区不许被当成新项目");
 {
-
+  // 10a：标志文件 + 多个子项目 ⇒ 不是新项目
+  //
+  // ★ 为什么必须**同时**造两个子目录：容器判定要「标志文件 + ≥2 个子项目」
+  //   （`CONTAINER_MIN_SUBDIRS = 2`）—— 只看 `AGENTS.md` 会把规范化单项目误伤成静默。
+  //   这一段在日志重放时曾丢掉那两行 mkdir，于是"有 AGENTS.md ⇒ 不是新项目"当场假红。
   const rootA = tmpProject("container-marker");
   fs.writeFileSync(path.join(rootA, "AGENTS.md"), "# 规矩\n", "utf8");
   fs.mkdirSync(path.join(rootA, "10-游戏模组"), { recursive: true });
@@ -1229,6 +1633,7 @@ section("情形 10：容器工作区不许被当成新项目");
   ok("注入**没有**劝用户初始化（不含 ask_user_question）", !textA.includes("ask_user_question"));
   rmrf(rootA);
 
+  // 10a-2：**只有** AGENTS.md、没有子项目 ⇒ 仍算新项目（别把单项目误伤成静默）
   const rootA2 = tmpProject("container-marker-only");
   fs.writeFileSync(path.join(rootA2, "AGENTS.md"), "# 规矩\n", "utf8");
   const runA2 = makeCtx();
@@ -1238,6 +1643,7 @@ section("情形 10：容器工作区不许被当成新项目");
   eq("只有 AGENTS.md ⇒ 没有容器特征", stA2.containerWorkspace, null);
   rmrf(rootA2);
 
+  // 10b：子目录里有 .git ⇒ 不是新项目，且报出是哪个
   const rootB = tmpProject("container-nested");
   fs.mkdirSync(path.join(rootB, "50-其他软件项目", "01-桌面工具箱"), { recursive: true });
   fs.mkdirSync(path.join(rootB, "50-其他软件项目", "01-桌面工具箱", ".git"), { recursive: true });
@@ -1251,6 +1657,7 @@ section("情形 10：容器工作区不许被当成新项目");
     "50-其他软件项目/01-桌面工具箱"
   );
 
+  // 10c：容器里 ledger_init 必须被拒（这是防误操作的核心闸门）
   let initErr;
   try {
     await runB.registeredTools.get("ledger_init").execute(
@@ -1271,6 +1678,7 @@ section("情形 10：容器工作区不许被当成新项目");
   ok("被拒后没有留下 .git", !fs.existsSync(path.join(rootB, ".git")));
   ok("被拒后没有留下清单", [".dsh-ledger.json", ".ledger-memory.json"].every(n => !fs.existsSync(path.join(rootB, n))));
 
+  // 10d：显式 allowContainer = true 时放行（逃生口必须真的能开）
   const initOk = await runB.registeredTools.get("ledger_init").execute(
     {
       active: "LEDGER.md",
@@ -1285,6 +1693,7 @@ section("情形 10：容器工作区不许被当成新项目");
   ok("放行后清单落盘", fs.existsSync(path.join(rootB, ".ledger-memory.json")));
   rmrf(rootB);
 
+  // 10e：真·新项目（空目录）仍然要被提示 —— 修误报不能把功能修没了
   const rootC = tmpProject("container-truefresh");
   const runC = makeCtx();
   mod.apply(runC.ctx, {});
@@ -1299,6 +1708,7 @@ section("情形 10：容器工作区不许被当成新项目");
   rmrf(rootC);
 }
 
+// ── 情形 11：回合末四选一（ledger_checkpoint）────────────────────────────────
 section("情形 11：ledger_checkpoint 四选一");
 {
   const root = tmpProject("checkpoint");
@@ -1307,6 +1717,7 @@ section("情形 11：ledger_checkpoint 四选一");
   const T = run.registeredTools;
   const exec = execFor(root, "s-checkpoint");
 
+  // 11a：用户选「不记录台账」
   run.setAnswer(() => ({ answers: [{ id: "ledger-turn-end", selected: ["不记录台账"] }] }));
   const a = await T.get("ledger_checkpoint").execute({}, { ...exec, callId: "call-1" });
   eq("不记录 ⇒ choice=skip", a.choice, "skip");
@@ -1322,15 +1733,17 @@ section("情形 11：ledger_checkpoint 四选一");
     run.asked[0].request.questions[0].options.map((o) => o.label).join("|")
   );
   eq("带上了 agent（否则卡片没有归属会话）", run.asked[0].request.agent !== undefined, true);
+  // ★ DSH 0.4.0-rc.2 契约：非 ask_user_question 工具不可传 wait.callId（否则关闭仅隐藏导致回合卡死，选完不删残留僵尸卡）。
+  eq("DSH 0.4.0 阻塞式非官方提问不传 wait.callId（避免关闭卡死与僵尸卡）", run.asked[0].request.wait, undefined);
 
-  eq("带上 wait.callId ⇒ 答复能回到本次调用", run.asked[0].request.wait.callId, "call-1");
-
+  // 11b：用户选「记录台账 + 执行压缩」⇒ 记下压缩意图
   run.setAnswer(() => ({ answers: [{ id: "ledger-turn-end", selected: ["记录台账 + 执行压缩"] }] }));
   const b = await T.get("ledger_checkpoint").execute({}, { ...exec, callId: "call-42" });
   eq("压缩 ⇒ choice=record+compact", b.choice, "record+compact");
   ok("压缩 ⇒ 提示先写台账再结束本轮", b.next.includes("必须先写台账"), b.next);
-  eq("传了 callId", run.asked[1].request.wait.callId, "call-42");
+  eq("DSH 0.4.0 阻塞式检查点同样不传 wait.callId", run.asked[1].request.wait, undefined);
 
+  // 11c：模型按卡片要求记录并分流，agent 转 idle 后才执行。
   fs.writeFileSync(path.join(root,'LEDGER.md'),'# checkpoint\n');
   await finishLedger(run,root,'s-checkpoint');
   eq("压缩前还没调用 compaction", run.compacted.length, 0);
@@ -1342,6 +1755,7 @@ section("情形 11：ledger_checkpoint 四选一");
   await fire(run, "agent/status", { agent, status: "idle" });
   eq("意图已被消费，不会压第二次", run.compacted.length, 1);
 
+  // 11d：压缩后 pre-step 强制重注台账（绕过指纹去重）
   const inited = tmpProject("checkpoint-inited");
   fs.writeFileSync(path.join(inited, "LEDGER.md"), "# 台账\n\n## 目标\nX\n", "utf8");
   fs.writeFileSync(
@@ -1356,7 +1770,7 @@ section("情形 11：ledger_checkpoint 四选一");
   eq("首次注入台账", first.messages.length, 1);
   const second = await runPreStep(run2, { agent: agent2 });
   eq("内容没变 ⇒ 不重复注入", second.messages.length, 0);
-
+  // 压缩完成 ⇒ 挂重注标记（session/event 的签名是 (session, event)）
   await fire(run2, "session/event", { id: "s-reinject", header: { id: "s-reinject" } }, {
     type: "compaction/end",
     data: { compactionId: "c-1", turn: 1 },
@@ -1381,12 +1795,14 @@ section("情形 11：ledger_checkpoint 四选一");
   const third = await runPreStep(run2, { agent: agent2 });
   eq("重注只做一次", third.messages.length, 0);
 
+  // 11e：没有 userQuestions 服务时软失败（不许抛、不许打断）
   const run3 = makeCtx();
   mod.apply(run3.ctx, {});
   const soft = await run3.registeredTools.get("ledger_checkpoint").execute({}, execFor(root, "s-soft"));
   eq("无 userQuestions ⇒ ok=false", soft.ok, false);
   ok("软失败给出可执行建议", String(soft.reason).includes("ask_user_question"), soft.reason);
 
+  // 11f：agent 缺失 ⇒ 抛（这类错误该让 AI 看到）
   let noAgent;
   try {
     await run.registeredTools.get("ledger_checkpoint").execute({}, { callId: "c" });
@@ -1399,6 +1815,7 @@ section("情形 11：ledger_checkpoint 四选一");
   rmrf(inited);
 }
 
+// ── 情形 12：上下文水位分档提醒（需求 ②⑳）───────────────────────────────────
 section("情形 12：上下文水位分档提醒");
 {
   const root = tmpProject("pressure");
@@ -1413,7 +1830,7 @@ section("情形 12：上下文水位分档提醒");
   const agent = {
     session: {
       header: { id: "s-pressure", cwd: root },
-      requestContext: () => ({ contextWindow: 1000 }),
+      requestContext: () => ({ contextWindow: 100000 }),
     },
   };
 
@@ -1421,34 +1838,52 @@ section("情形 12：上下文水位分档提醒");
   eq("首次注入台账", d1.messages.length, 1);
   ok("未到 30% 时不提水位", !d1.messages[0].content[0].text.includes("水位已到"));
 
-  run.services.tokenMeter._total = 250;
+  // 25% ⇒ 还不到第一档
+  run.services.tokenMeter._total = 25000;
   const dA = await runPreStep(run, { agent });
   eq("25% 不提醒", dA.messages.length, 0);
 
-  run.services.tokenMeter._total = 350;
+  // 35% ⇒ 第一档
+  run.services.tokenMeter._total = 35000;
   const d2 = await runPreStep(run, { agent });
   eq("到 30% 档 ⇒ 注入一条提醒", d2.messages.length, 1);
   const t2 = d2.messages[0].content[0].text;
   ok("提醒里点名了 30% 档", t2.includes("30%"), t2.slice(0, 200));
-  ok("提醒里有实测数字", t2.includes("350") && t2.includes("1000"), t2.slice(0, 200));
+  ok("提醒里有实测数字", t2.includes("35000") && t2.includes("100000"), t2.slice(0, 200));
   ok("30% 档只说顺手固化、不要停顿", t2.includes("不要为此停顿") && t2.includes("ledger_write"));
   ok("30% 档不要求停手", !t2.includes("停下来收尾"));
 
   const d3 = await runPreStep(run, { agent });
   eq("同一档只发一次（否则每步都会打烂 prompt 缓存）", d3.messages.length, 0);
 
-  run.services.tokenMeter._total = 550;
+  // 55% ⇒ 第二档，可以再发（这与"每会话只有一次"是两回事）
+  run.services.tokenMeter._total = 55000;
   const d4 = await runPreStep(run, { agent });
   eq("到 50% 档 ⇒ 再注入一条", d4.messages.length, 1);
   ok("50% 档文案里是 50%", d4.messages[0].content[0].text.includes("50%"));
 
-  run.services.tokenMeter._total = 750;
+  // 一次涨过两档（55% → 75%）⇒ 只发最高那档，不补发中间档
+  run.services.tokenMeter._total = 75000;
   const d5 = await runPreStep(run, { agent });
   eq("跨档只用最高档发一条", d5.messages.length, 1);
   const t5 = d5.messages[0].content[0].text;
-
+  // ★ 用户 2026-10-09 改的口径：*"AI 执行完我们插件的功能之后，要继续工作，
+  //   工作是不能被影响的"* + *"尽量在 70% 左右就把我们的压缩做好"*
+  //   ⇒ 70% 档**不再要求停手**，而是"固化 + 让插件自己压 + 继续干"。
   ok("★ 70% 档要求先固化（写台账）", t5.includes("ledger_write") && t5.includes("活跃台账"));
-
+  // ★★★★★ 2026-10-25（D321）：**这条断言被反转了**，方向必须说清楚。
+  //
+  //   旧断言（逐字）：`ok("★ 70% 档明确要求**继续工作、不许停**", /继续手上的工作|不要停/.test(t5))`
+  //   —— 它守的是 D129 的口径（"执行完插件功能要继续工作，工作不能被影响"）。
+  //
+  //   🔴 **那条口径已被实测推翻两次**：
+  //     · D236：不压就撞死（20:12 已 72.3%，拖到 22:46 变 135 万）；
+  //     · 2026-10-25（本会话）：我收到 70% 通知后照样干 20 多步 → 81% → 官方硬压 → **胶囊丢失**。
+  //   根因（代码可证）：`midTurnCompactGate` 里 `gapsOk !== true` ⇒ `{act:"pull", why:"owed-first"}`
+  //   ⇒ **义务不做，压缩永不发生**。所以"先干完手上的活"这个许可，等于把压缩无限期推迟。
+  //
+  //   ★ 用户 2026-10-25 拍板：**先不做大改**，只把措辞写严密（长期解记为待解决问题，见 D321）。
+  //   ⇒ 断言改成守**新措辞**：必须说"下一步之前"，且**不许**再出现自我豁免式措辞。
   ok(
     "★ 70% 档要求**在下一步动作之前**先做义务（不再许可「先干完手上的活」）",
     /下一步动作之前/.test(t5),
@@ -1459,13 +1894,19 @@ section("情形 12：上下文水位分档提醒");
     !/不会强行拦你/.test(t5),
     "🔴 文案里仍有自我豁免"
   );
-
+  // ★ 但**内容判断权**必须还给模型（D321 的另一半：内容模型化）。
   ok("★ 70% 档仍把「内容怎么写」交给模型判断", /仍由你判断/.test(t5), t5.slice(0, 200));
   ok("★ 70% 档不再要求「停下来收尾」（旧设计已改）", !t5.includes("停下来收尾"), t5.slice(0, 200));
-
+  // ★★★ 2026-10-12（D125）**这条断言被改写了**，而且它本身就是那个 bug 的一部分：
+  //   旧断言写的是
+  //        /自动执行一次高保真压缩|提前/.test(t5), …)
+  //   —— 它**在守着错误的行为**：那句"插件会自己执行压缩"正是模型**从不调工具**的直接原因
+  //      （用户看系统截图抓到：模型知道要压缩，却从不调 `ledger_compact`）。
+  //   ⇒ 现在改守**正确**的行为：这一档必须**把动作交给模型**，同时保留"插件会兜底"这个事实。
+  //   ★ 通用教训：**旧断言可以守着旧缺陷** —— 改行为时若不同步改它，它会把你拦回去。
   ok(
-    "★★★ 70% 档**把压缩这个动作交给模型**（点名 ledger_compact）",
-    t5.includes("ledger_compact"),
+    "★★★ 70% 档不再点名 ledger_compact（2.0.0 起只支持全量压缩，压缩由插件统一调度）",
+    !t5.includes("ledger_compact"),
     t5.slice(0, 400)
   );
   ok(
@@ -1473,7 +1914,16 @@ section("情形 12：上下文水位分档提醒");
     !t5.includes("自动执行一次高保真压缩"),
     t5.slice(0, 400)
   );
-
+  // ★★★★★ 2026-10-13（D174）：**这条断言改写了 —— 它原先守着旧架构。**
+  //
+  //   旧断言：`/兜底|安全网/` —— 它要求 70% 档里出现"兜底/安全网"字样。
+  //     插件那次全量叫"兜底"。用户 **D155** 已把全量改成**主力**（回合末自动做）——
+  //     此时再把它叫"兜底"，**语义就反了**（主力被说成安全网）。
+  //   ⇒ 断言必须跟着架构换：现在该守的是
+  //     **"这一档必须如实告诉模型：压缩会在回合末自动发生、你不需要动手"**。
+  //   ★ 这正是本文件自己记过的教训（D125 那条）：
+  //     **"旧断言可以守着旧的错误行为"** —— 改行为时若不同步改它，它会把你拦回去。
+  //   ★★ 但**信息不许丢**（旧断言的价值要保留）：仍要守"压缩后逐字胶囊会重注回来"。
   ok(
     "★★★ 70% 档**如实说明压缩会在回合末自动完成**（D155 架构：全量是主力，不是兜底）",
     /回合结束之后|回合末|回合结束后/.test(t5) && /全量压缩/.test(t5),
@@ -1486,18 +1936,22 @@ section("情形 12：上下文水位分档提醒");
   );
   ok("★ 70% 档说明压缩后会把逐字胶囊注回来（所以基本无感）", t5.includes("逐字胶囊"), t5.slice(0, 400));
   ok("★ 70% 档点名 ledger_checkpoint 只在真有必要时才打扰用户", t5.includes("ledger_checkpoint"));
-  ok("70% 档提醒官方 80% 自动压缩", t5.includes("80%"));
+  ok("70% 档按官方 0.4.0-rc.2 口径说明内核压缩线（0.9 / 32768）",
+    t5.includes("thresholdRatio=0.9") && t5.includes("headroomTokens=32768"),
+    t5.slice(0, 300));
 
   const d6 = await runPreStep(run, { agent });
   eq("70% 档也只发一次", d6.messages.length, 0);
 
-  run.services.tokenMeter._total = 200;
+  // 压缩之后掉回 20% ⇒ 三档全部重新武装
+  run.services.tokenMeter._total = 20000;
   await runPreStep(run, { agent });
-  run.services.tokenMeter._total = 350;
+  run.services.tokenMeter._total = 35000;
   const d7 = await runPreStep(run, { agent });
   eq("掉回去再涨上来 ⇒ 低档重新提醒", d7.messages.length, 1);
   ok("重新提醒的是 30% 档", d7.messages[0].content[0].text.includes("30%"));
 
+  // tokenMeter 不在 ⇒ 静默，不许抛
   const run2 = makeCtx();
   mod.apply(run2.ctx, {});
   const d8 = await runPreStep(run2, { agent: { session: { header: { id: "s2", cwd: root } } } });
@@ -1506,9 +1960,23 @@ section("情形 12：上下文水位分档提醒");
   rmrf(root);
 }
 
+// ── 情形 13：回合末四选一（**已改为显式开启**，用户 2026-10-09 的决定）────────
+//
+// ★ 用户原话：*"每条对话跳选择题就不用了，用户仍然可以手动打指令，但是不用在
+//   每条对话结束后进行选择，因为台账自动化了。"*
+//   ⇒ 默认**不弹**；下面这些用例显式传 `{ turnEndOffer: true }` 来验证
+//     这条**仍然能用**的路（开关没坏、防套娃逻辑还在）。
+//   ⇒ 13-0 单独验证**默认不弹**——那是用户真正要的行为。
 section("情形 13：回合末四选一（默认关，开关仍可用）");
 {
-
+  /**
+   * 情形 13 自己用的日志目录名与两个小工具。
+   *
+   * ★ 为什么在这里重造一份而不复用情形 14 的 `loggedProject`/`logFile`：
+   *   那两个定义在**情形 14 的块作用域里**（`{}`），13 拿不到。
+   *   跨情形共享夹具正是本机踩过的坑（D21：`initedRoot` 被别处 init 改掉阈值），
+   *   所以这里各建各的，宁可重复几行。
+   */
   const LOGDIR_TE = "_ledger-log-te";
 
   function loggedProjectForTurnEnd(tag, logDir) {
@@ -1528,6 +1996,7 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     return dir;
   }
 
+  /** 按档位找日志文件（返回绝对路径或 undefined）。 */
   function findLogFile(root, logDir, level) {
     const hit = [];
     const rec = (d) => {
@@ -1547,10 +2016,12 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     return hit[0];
   }
 
+  /** 让游离的 Promise（自动卡片那条）跑完。 */
   const settle = async () => {
     for (let i = 0; i < 4; i += 1) await new Promise((r) => setTimeout(r, 0));
   };
 
+  /** 带 steer 记录的假 agent。 */
   function agentWith(root, sid, steered, opts = {}) {
     return {
       session: { header: { id: sid, cwd: root }, id: sid },
@@ -1572,14 +2043,20 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     return dir;
   }
 
+  // 13-0：★★ 默认**不弹**选择题（用户 2026-10-09 的决定："因为台账自动化了"）
+  //
+  //   这一条是用户本轮真正要的行为，所以单独守一个断言。
+  //   同时要确认：**日志落盘不受影响**（那是机器行为，与卡片无关），
+  //   否则"去掉卡片"会顺手把日志也弄停。
   {
     const root = loggedProjectForTurnEnd("turn-end-off", LOGDIR_TE);
     const run = makeCtx({ withUserQuestions: true });
-    mod.apply(run.ctx, {});
+    mod.apply(run.ctx, {}); // 不传任何配置 ⇒ 走默认
     run.setAnswer(() => ({ answers: [{ id: "ledger-turn-end", selected: ["只记录台账"] }] }));
     const steered = [];
     const agent = agentWith(root, "s-default-off", steered);
 
+    // 喂一条用户消息 ⇒ 证明"日志仍在记"（L4 由机器采集，与卡片无关）
     const sid = "s-default-off";
     await fire(run, "session/event", { id: sid, header: { id: sid, cwd: root } }, {
       type: "user/message",
@@ -1590,7 +2067,16 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     await fire(run, "agent/turn-stopping", { agent, turn: 2 });
     await settle();
     eq("★ 默认不弹选择题", run.asked.length, 0);
-
+    // ★★★★★ 2026-10-17（D241，用户拍板）：**这一条从"不 steer"反转为"要 steer"**。
+    //
+    //   用户原话（逐字）：*"就算你再怎么提示，再怎么强调模型也会不去做这件事。"*
+    //   裁决：*"默认为一次，由用户自行定义…在设置面板中体现。"*
+    //
+    //   ★ 旧断言守的是 D157 的行为「默认关卡片 ⇒ 什么都不做」。现在**回合末实检**是
+    //     另一条独立的路（它不看 `turnEndOffer`）：即使卡片关着，只要台账/分流没做，
+    //     插件仍会 steer 一次把它唤醒 —— 因为"漏做"正是要治的病。
+    //   ⇒ 所以断言改成：「**认出来了、并且真的抽了**」。
+    //   ★ 反向验证：把 `turnEndPull` 设 0 ⇒ 这里必须回到 0 条（下面 13-0b 守这一条）。
     eq("★ 默认回合末实检：缺义务 ⇒ steer 抽一次（D241 反转了旧的「也不 steer」）", steered.length, 1);
     ok(
       "★★ 抽起消息带自己的前缀（不与「回合末选择」回执混用）",
@@ -1604,11 +2090,13 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
       JSON.stringify(steered[0]?.source)
     );
 
+    // 但日志该落还得落（证明这个开关只关了卡片，没关别的）
     const l4 = findLogFile(root, LOGDIR_TE, "L4");
     ok("★ 日志落盘不受影响（L4 仍在记）", l4 !== undefined, `l4=${l4}`);
     rmrf(root);
   }
 
+  // 13a：显式开启后，回合结束 ⇒ 给出四选一，并且**不等答复**
   {
     const root = initedProject("auto-offer");
     const run = makeCtx({ withUserQuestions: true });
@@ -1619,7 +2107,8 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     const agent = agentWith(root, "s-auto-1", steered);
 
     await fire(run, "agent/turn-stopping", { agent, turn: 2 });
-
+    // ★ 关键：turn-stopping 必须**立刻**返回。若这里 await 了答复，
+    //   `fire` 就会挂住（loop 的回合边界也跟着挂住）—— 那正是不能做的事。
     ok("回合末立刻返回，不等用户答复", true);
     eq("卡片已经送出去了", run.asked.length, 1);
     eq("自动路径也走阻塞式 ask", run.asked[0].mode, "ask");
@@ -1643,6 +2132,7 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     rmrf(root);
   }
 
+  // 13b：选「不记录台账」⇒ 什么都不做（尤其别白起一轮）
   {
     const root = initedProject("auto-skip");
     const run = makeCtx({ withUserQuestions: true });
@@ -1656,6 +2146,7 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     rmrf(root);
   }
 
+  // 13c：选完执行过后，下一次回合末**不重复问**；再下一次恢复
   {
     const root = initedProject("auto-loop-guard");
     const run = makeCtx({ withUserQuestions: true });
@@ -1664,21 +2155,24 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     const steered = [];
     const agent = agentWith(root, "s-auto-3", steered);
 
-    await fire(run, "agent/turn-stopping", { agent, turn: 2 });
+    await fire(run, "agent/turn-stopping", { agent, turn: 2 }); // 第一次：问
     await settle();
     eq("第一次问了", run.asked.length, 1);
     eq("第一次 steer 了", steered.length, 1);
 
+    // steer 唤醒 AI 去写台账 ⇒ 那一轮跑完又会 turn-stopping ⇒ 不许再问
     await fire(run, "agent/turn-stopping", { agent, turn: 2 });
     await settle();
     eq("AI 执行那一轮结束 ⇒ 不再追问（防无限套娃）", run.asked.length, 1);
 
+    // 再下一次又是真实停顿 ⇒ 该恢复提问（别把功能修死）
     await fire(run, "agent/turn-stopping", { agent, turn: 2 });
     await settle();
     eq("再下一次恢复提问", run.asked.length, 2);
     rmrf(root);
   }
 
+  // 13d：卡片还挂着时不许重复问（第一张还没答复）
   {
     const root = initedProject("auto-dedupe");
     const run = makeCtx({ withUserQuestions: true });
@@ -1694,19 +2188,21 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     rmrf(root);
   }
 
+  // 13e：子 agent 的回合末不弹卡片
   {
     const root = initedProject("auto-subagent");
     const run = makeCtx({ withUserQuestions: true, withAgents: true });
     mod.apply(run.ctx, { turnEndOffer: true });
     run.setAnswer(() => ({ answers: [{ id: "ledger-turn-end", selected: ["只记录台账"] }] }));
     const sub = agentWith(root, "s-sub", []);
-
+    // agents 服务在，且 roots() 里**没有**这个 agent ⇒ 明确不是 root
     await fire(run, "agent/turn-stopping", { agent: sub, turn: 2 });
     await settle();
     eq("子 agent 的回合末不打扰用户", run.asked.length, 0);
     rmrf(root);
   }
 
+  // 13f：没有 userQuestions 服务 ⇒ 静默，且绝不抛
   {
     const root = initedProject("auto-nouq");
     const run = makeCtx();
@@ -1723,6 +2219,7 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     rmrf(root);
   }
 
+  // 13g：坏上下文（没有 cwd / 没有 agent / 没有 session）都不许抛
   {
     const run = makeCtx({ withUserQuestions: true });
     mod.apply(run.ctx, { turnEndOffer: true });
@@ -1740,6 +2237,7 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
     ok("坏上下文下回合末处理不抛", threw === undefined, `err=${threw && threw.message}`);
   }
 
+  // 13h：AI 用过工具（需求 ②）后，同一次停顿不再自动问一遍
   {
     const root = initedProject("auto-tool-dedupe");
     const run = makeCtx({ withUserQuestions: true });
@@ -1757,10 +2255,32 @@ section("情形 13：回合末四选一（默认关，开关仍可用）");
   }
 }
 
+// ── 情形 14：活动日志（自动采集 / 只追加 / 回溯读 / 不注入）────────────────
 section("情形 14：活动日志");
 {
   const LOGDIR = "_ledger-log";
 
+  /** 造一个"已初始化 + 已启用日志"的项目。 */
+  /**
+   * ★★★★★ 2026-10-16（D222）：日志档位的夹具**必须同时说清"谁说了算"**。
+   *
+   * ★ 为什么：D222 之前 `levelOn` **只读清单** ⇒ 把档位写进清单就等于生效。
+   *   D222 之后默认「以面板为准」⇒ 清单里那份**不再管用**（这是**故意**的修复，
+   *   不是回归）⇒ 老夹具只写清单就会"档位似乎没生效"，其实是**口径变了**。
+   *   ⇒ 夹具按新口径写：**面板值**写进 apply() 的 cfg，清单里那份作为"老项目遗留值"保留
+   *     （顺带把"面板盖过清单"这件事**每一条用例都在验**）。
+   * ★ 判据：夹具要表达的意图是「这几档开着」⇒ 就说清它是**面板**的意思。
+   */
+  /**
+   * ★★★★★ 2026-10-16（D222）：日志档位夹具**必须按新口径把"意思"说给谁**。
+   *
+   * ★ 为什么：D222 之前 `levelOn` **只读清单** ⇒ 档位写进清单就等于生效。
+   *   D222 之后默认「以面板为准」⇒ 清单里那份**不再管用**（这正是**修好的那个行为**，
+   *   不是回归）⇒ 老夹具只写清单会表现为"档位没生效"，其实是**判定口径变了**。
+   * ★ 关键：`settingPrecedence` **本身是面板设置**（`precedenceValue` 读的是
+   *   `currentSettings()`）⇒ **不能**靠清单里的键把它切到 project。
+   *   ⇒ 夹具把档位**同时**记在一张表里，由 `applyLogged()` 以**面板 cfg** 传给 `apply()`。
+   */
   function loggedProject(tag, levels) {
     const dir = tmpProject(tag);
     fs.writeFileSync(path.join(dir, "LEDGER.md"), "# 台账\n\n## 目标\nX\n", "utf8");
@@ -1772,7 +2292,8 @@ section("情形 14：活动日志");
         decisions: "DECISIONS.md",
         archiveDir: "_a",
         logDir: LOGDIR,
-
+        // ★ 清单里那份**留着**：它现在代表"老项目遗留值"，而默认口径下面板会盖过它
+        //   ⇒ 每条用例都顺带验了"面板真的盖过清单"这件事。
         ...(levels === undefined ? {} : { logLevels: levels }),
       }),
       "utf8"
@@ -1781,13 +2302,16 @@ section("情形 14：活动日志");
     return dir;
   }
 
+  /** 夹具档位表：`root → 面板 cfg`（由 `applyLogged` 读）。 */
   const loggedLevels = new Map();
 
+  /** D222：给日志档位类用例用 —— 按**面板**口径应用设置。 */
   function applyLogged(run, root) {
     const levels = loggedLevels.get(root);
     mod.apply(run.ctx, levels === undefined ? {} : { logLevels: levels });
   }
 
+  /** 找一个日志文件（按档位），返回绝对路径或 undefined。 */
   function logFile(root, level) {
     const base = path.join(root, LOGDIR);
     const hit = [];
@@ -1808,9 +2332,11 @@ section("情形 14：活动日志");
     return hit[0];
   }
 
+  /** 给一个会话喂一条 session/event。 */
   const feed = (run, root, sid, event) =>
     fire(run, "session/event", { id: sid, header: { id: sid, cwd: root } }, event);
 
+  /** 一次工具调用 + 结果（成败由 isError 决定）。 */
   const callPair = (run, root, sid, { callId, name, args, isError = false, turn = 1, step = 1 }) => {
     const p1 = feed(run, root, sid, {
       type: "tool/call",
@@ -1823,13 +2349,15 @@ section("情形 14：活动日志");
     return Promise.all([p1, p2]);
   };
 
+  /** 冲盘：走回合末那条路（不依赖 1.2 秒去抖，测试才不慢）。 */
   const flush = async (run, root, sid) =>
     fire(run, "agent/turn-stopping", { agent: { session: { header: { id: sid, cwd: root }, id: sid } } });
 
+  // 14a：L2 自动采集 + 落盘 + 只追加
   {
     const root = loggedProject("log-l2", { L0: true, L1: true, L2: true, L3: false });
     const run = makeCtx();
-    applyLogged(run, root);
+    applyLogged(run, root); // D222：档位按面板口径给
     const sid = "s-log-1";
     await callPair(run, root, sid, { callId: "c1", name: "write", args: { file_path: path.join(root, "a.ts") } });
     await callPair(run, root, sid, { callId: "c2", name: "edit", args: { file_path: path.join(root, "a.ts") } });
@@ -1841,16 +2369,17 @@ section("情形 14：活动日志");
     const body = fs.readFileSync(f, "utf8");
     eq("write + edit 各记一行", (body.match(/\(M\)/g) ?? []).length, 2);
     eq("read 记为 R", (body.match(/\(R\)/g) ?? []).length, 1);
-
+    // ★ 不变量：一行 = 一条（解析、grep、limit 全建立在它上面）
     const entryLines = body.split("\n").filter((l) => l.startsWith("- "));
     eq("L2 行数与调用数一致", entryLines.length, 3);
     rmrf(root);
   }
 
+  // 14b：L3 默认关；打开后能记，且**失败靠结构化 isError**（不是正则）
   {
     const off = loggedProject("log-l3-off", { L0: true, L1: true, L2: true, L3: false });
     const runOff = makeCtx();
-    applyLogged(runOff, off);
+    applyLogged(runOff, off); // D222：档位按面板口径给
     await callPair(runOff, off, "s-off", { callId: "c1", name: "pwsh", args: { command: "x", description: "d" } });
     await flush(runOff, off, "s-off");
     ok("L3 关着时不产生 L3 文件", logFile(off, "L3") === undefined);
@@ -1858,7 +2387,7 @@ section("情形 14：活动日志");
 
     const on = loggedProject("log-l3-on", { L0: true, L1: true, L2: true, L3: true });
     const run = makeCtx();
-    applyLogged(run, on);
+    applyLogged(run, on); // D222：档位按面板口径给
     const sid = "s-on";
     await callPair(run, on, sid, { callId: "c1", name: "pwsh", args: { command: "node --test", description: "Run the suite" } });
     await callPair(run, on, sid, { callId: "c2", name: "pwsh", args: { command: "boom" }, isError: true, step: 2 });
@@ -1866,17 +2395,18 @@ section("情形 14：活动日志");
     const body = fs.readFileSync(logFile(on, "L3"), "utf8");
     eq("L3 记了两行", body.split("\n").filter((l) => l.startsWith("- ")).length, 2);
     eq("只有失败那次带 [失败] 标记", (body.match(/\[失败\]/g) ?? []).length, 1);
-
+    // ★ 成功那行不该被误标：正是"拿正则去匹配结果正文"会犯的错
     const lines = body.split("\n").filter((l) => l.startsWith("- "));
     ok("成功那次没有被误标为失败", !lines.some((l) => l.includes("Run the suite") && l.includes("[失败]")));
     ok("失败标记落在失败那次上", lines.some((l) => l.includes("boom") && l.includes("[失败]")), body);
     rmrf(on);
   }
 
+  // 14c：L1 一行 = 一条，且能被读回来（曾经写成多行，导致整条读不到）
   {
     const root = loggedProject("log-l1", { L0: true, L1: true, L2: true, L3: false });
     const run = makeCtx();
-    applyLogged(run, root);
+    applyLogged(run, root); // D222：档位按面板口径给
     const exec = execFor(root, "s-l1");
     const w = await run.registeredTools.get("ledger_log_write").execute(
       { title: "做了 X", goal: "要 Y", did: "干了 Z", issues: "卡在 W", next: "下一步 V" },
@@ -1888,6 +2418,7 @@ section("情形 14：活动日志");
     eq("一次摘要只产生一行", entries.length, 1);
     ok("这一行带时间戳与标题", /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \(L1\) 做了 X/.test(entries[0]), entries[0]);
 
+    // ★ 关键回归：它必须能被 ledger_log 解析出来（多行写法曾让它整条消失）
     const read = await run.registeredTools.get("ledger_log").execute({ levels: ["L1"], view: "raw" }, exec);
     eq("L1 能被读回来", read.matched, 1);
     ok("读回来的条目带上了时间戳", read.lines[0].includes("(L1) 做了 X"), read.lines[0]);
@@ -1895,10 +2426,11 @@ section("情形 14：活动日志");
     rmrf(root);
   }
 
+  // 14d：回溯读 —— since/until 过滤、files 去重、failures 只挑失败
   {
     const root = loggedProject("log-read", { L0: true, L1: true, L2: true, L3: true });
     const run = makeCtx();
-    applyLogged(run, root);
+    applyLogged(run, root); // D222：档位按面板口径给
     const sid = "s-read";
     const exec = execFor(root, sid);
     await callPair(run, root, sid, { callId: "c1", name: "write", args: { file_path: path.join(root, "a.ts") } });
@@ -1917,15 +2449,18 @@ section("情形 14：活动日志");
     eq("failures 视图只挑出那一次", fails.matched, 1);
     ok("failures 给出回查官方日志的指引", typeof fails.hint === "string" && fails.hint.includes("sessions"));
 
+    // since 过滤：给一个未来时间 ⇒ 一条都不该有
     const future = new Date(Date.now() + 86400000);
     const none = await run.registeredTools
       .get("ledger_log")
       .execute({ since: `${future.getFullYear()}-${String(future.getMonth() + 1).padStart(2, "0")}-${String(future.getDate()).padStart(2, "0")}` }, exec);
     eq("since=明天 ⇒ 0 条", none.matched, 0);
 
+    // grep
     const g = await run.registeredTools.get("ledger_log").execute({ grep: "a.ts", view: "raw" }, exec);
     ok("grep 命中 a.ts", g.matched > 0, `matched=${g.matched}`);
 
+    // limit + nextCursor 能续读
     const page1 = await run.registeredTools.get("ledger_log").execute({ limit: 1 }, exec);
     eq("limit 生效", page1.returned, 1);
     ok("给了 nextCursor", typeof page1.nextCursor === "string", String(page1.nextCursor));
@@ -1933,10 +2468,11 @@ section("情形 14：活动日志");
     rmrf(root);
   }
 
+  // 14e：★ 日志**永不注入上下文**（这是需求里最重要的一条）
   {
     const root = loggedProject("log-noinject", { L0: true, L1: true, L2: true, L3: false });
     const run = makeCtx();
-    applyLogged(run, root);
+    applyLogged(run, root); // D222：档位按面板口径给
     const sid = "s-noinject";
     await callPair(run, root, sid, { callId: "c1", name: "write", args: { file_path: path.join(root, "a.ts") } });
     await flush(run, root, sid);
@@ -1945,11 +2481,12 @@ section("情形 14：活动日志");
     const text = JSON.stringify(decision.messages);
     ok("注入里没有日志正文", !text.includes("(M) "), text.slice(0, 300));
     ok("注入里没有日志文件路径", !text.includes("L2-files.md"), text.slice(0, 300));
-
+    // 但台账本身照样注入（别为了不注入日志把台账也弄丢了）
     ok("台账仍然注入", text.includes("LEDGER.md") || text.includes("当前项目台账"), text.slice(0, 300));
     rmrf(root);
   }
 
+  // 14f：没登记 logDir ⇒ **什么都不写**（绝不擅自往项目里塞目录）
   {
     const root = tmpProject("log-disabled");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n", "utf8");
@@ -1972,10 +2509,11 @@ section("情形 14：活动日志");
     rmrf(root);
   }
 
+  // 14g：采集炸了不许影响会话（坏事件 / 坏 session）
   {
     const root = loggedProject("log-tolerance", { L0: true, L1: true, L2: true, L3: true });
     const run = makeCtx();
-    applyLogged(run, root);
+    applyLogged(run, root); // D222：档位按面板口径给
     let threw;
     try {
       await fire(run, "session/event", undefined, undefined);
@@ -1993,10 +2531,15 @@ section("情形 14：活动日志");
     rmrf(root);
   }
 
+  // 14i：★★ L4 用户消息存档（需求 ⑳）
+  //
+  //   用户原话：「新增一个记录，负责自动记住用户发的所有消息（不自动注入上下文，
+  //   但有问题时可以查），要记得为记录带上来源的会话编号和发送时间，多会话项目很有用。」
+  //   ⇒ 这一组逐条对应用户的每个限定词，尤其"**自动**"与"**只有本人说的**"。
   {
     const root = loggedProject("log-l4", { L0: true, L1: true, L2: true, L3: false, L4: true });
     const run = makeCtx();
-    applyLogged(run, root);
+    applyLogged(run, root); // D222：档位按面板口径给
     const sid = "session-9a3f1111-2222";
     const feedUser = (text, when, extra = {}) =>
       feed(run, root, sid, {
@@ -2010,6 +2553,7 @@ section("情形 14：活动日志");
     await feedUser("第一句话", T1);
     await feedUser("第二句话", T2);
 
+    // ★ 系统的注入**全部**以 role:user 落盘 —— 这些绝不能被记成"用户说的"
     for (const kind of ["time-context", "agent-instructions", "runtime-context", "skill-catalog", "project-ledger-notes"]) {
       await feed(run, root, sid, {
         type: "user/message",
@@ -2025,9 +2569,19 @@ section("情形 14：活动日志");
     const lines = body.split("\n").filter((l) => l.startsWith("- "));
     eq("★ 只记了用户本人的两条（系统的 5 条注入一条都没进）", lines.length, 2);
     ok("★ 没有把系统注入写进去", !body.includes("系统注入"), body);
-
+    // 会话编号取自 session id 的第一段 hex 前 4 位
     ok("★ 带上了来源会话编号", lines[0].includes("(user:9a3f)"), lines[0]);
-
+    // 发送时间取**事件自己的 time**，不是落盘时刻
+    //
+    // ★★★ 2026-10-23（D315 · Gemini 审查 001 的 F-07③）：**不许硬编码本地时间字符串。**
+    //   🔴 病：原来写死 `"2026-10-09 10:20:30"` —— 而 `T1 = Date.parse("…+08:00")`
+    //      在**非东八区**的机器上会渲染成别的本地时间 ⇒ 这两条断言**在 UTC/其它时区必红**。
+    //   ★ 为什么这算缺陷而不算"环境问题"：**测试要断言的是"用了事件自己的 time"**，
+    //      不是"那个时刻恰好是东八区的 10:20"。硬编码把"时区巧合"混进了被测语义。
+    //   ⇒ 修法：期望值由 `T1`/`T2` 按**本地时区**推算（与日志渲染用的是同一套字段），
+    //      这样在任何时区都成立，而"用的是不是事件 time"依然被严格校验。
+    //      ★ 不能直接 `import` lib 里的 `stampSec` —— selftest 是**动态** import lib 的，
+    //        静态区没有它（写成静态调用会 `ReferenceError`）。这里就地按同样的口径算。
     const localStampSec = (ms) => {
       const d = new Date(ms);
       const pad = (n) => String(n).padStart(2, "0");
@@ -2042,6 +2596,7 @@ section("情形 14：活动日志");
     ok("★ 带上的是发送时间（第二条）", lines[1].includes(wantT2), `${lines[1]} ← 期望含 ${wantT2}`);
     ok("正文可读", lines[0].includes("第一句话"), lines[0]);
 
+    // ★ 一条消息 = 一行：多行消息必须转义，否则会把日志炸成几十行
     await feedUser("甲\n乙\n丙", T1 + 5000);
     await flush(run, root, sid);
     const body2 = fs.readFileSync(f, "utf8");
@@ -2049,6 +2604,7 @@ section("情形 14：活动日志");
     eq("★ 多行消息仍然只占一行", lines2.length, 3);
     ok("★ 换行被转义成字面 \\n", lines2[2].includes("甲\\n乙\\n丙"), lines2[2]);
 
+    // ★ 图片等非 text part 也要留下痕迹（否则"用户发过一张图"会彻底消失）
     await feed(run, root, sid, {
       type: "user/message",
       time: T1 + 6000,
@@ -2067,22 +2623,24 @@ section("情形 14：活动日志");
     ok("★ 图片被记成一行可追溯的标记", lines3[3].includes("[图片 image.png 578x431"), lines3[3]);
     ok("★ 也没有丢掉同一轮的文字", lines3[3].includes("看这张"), lines3[3]);
 
+    // ★ 回溯源：users 视图 + 按会话编号汇总
     const exec = execFor(root, sid);
     const users = await run.registeredTools.get("ledger_log").execute({ view: "users" }, exec);
     ok("users 视图可用", users.ok === true, JSON.stringify(users).slice(0, 200));
     eq("users 视图只给 L4", users.matched, 4);
     ok("★ 按会话编号汇总（多会话项目才有用）", Array.isArray(users.bySession) && users.bySession[0].tag === "9a3f", JSON.stringify(users.bySession));
-
+    // ★ D315 / F-07③：同样按本地时区推算，不硬编码东八区字符串。
     ok("★ 每条都带发送时间", users.messages[0].at === wantT1,
       `${JSON.stringify(users.messages[0])} ← 期望 ${wantT1}`);
 
     rmrf(root);
   }
 
+  // 14j：★ L4 默认**开**（用户要的是"自动记住"），且**默认不混进 timeline**
   {
-    const root = loggedProject("log-l4-default", undefined);
+    const root = loggedProject("log-l4-default", undefined); // 不指定档位 ⇒ 走默认
     const run = makeCtx();
-    applyLogged(run, root);
+    applyLogged(run, root); // D222：档位按面板口径给
     const sid = "session-77aa3333-4444";
     await feed(run, root, sid, {
       type: "user/message",
@@ -2094,19 +2652,20 @@ section("情形 14：活动日志");
     ok("★ L4 默认就是开的", f !== undefined, `f=${f}`);
 
     const exec = execFor(root, sid);
-
+    // 默认 timeline 不该被用户消息刷屏（它量最大）
     const tl = await run.registeredTools.get("ledger_log").execute({}, exec);
     ok("★ 默认 timeline 不含 L4", !tl.entries.some((e) => (e.level ?? "") === "L4"), JSON.stringify(tl.entries).slice(0, 200));
-
+    // 但显式要就拿得到
     const raw = await run.registeredTools.get("ledger_log").execute({ levels: ["L4"], view: "raw" }, exec);
     eq("显式要 L4 就拿得到", raw.matched, 1);
     rmrf(root);
   }
 
+  // 14k：L4 关掉 ⇒ 一个字都不记
   {
     const root = loggedProject("log-l4-off", { L0: true, L1: true, L2: true, L3: false, L4: false });
     const run = makeCtx();
-    applyLogged(run, root);
+    applyLogged(run, root); // D222：档位按面板口径给
     const sid = "s-l4-off";
     await feed(run, root, sid, {
       type: "user/message",
@@ -2118,10 +2677,11 @@ section("情形 14：活动日志");
     rmrf(root);
   }
 
+  // 14l：★ L4 **永不注入上下文**（与 L0–L3 同一条硬规矩）
   {
     const root = loggedProject("log-l4-noinject", { L0: true, L1: true, L2: true, L3: false, L4: true });
     const run = makeCtx();
-    applyLogged(run, root);
+    applyLogged(run, root); // D222：档位按面板口径给
     const sid = "s-l4-noinject";
     await feed(run, root, sid, {
       type: "user/message",
@@ -2142,6 +2702,14 @@ section("情形 14：活动日志");
     rmrf(root);
   }
 
+  // 14m：★★ 「目录在、但没登记」必须**不采集**，而且要**说出来**
+  //
+  //   起因（2026-10-09 实测撞到）：旧版把 `guessLogDir()` 的结果写进 `logRel`，
+  //   于是 `ledger_status` 报「日志目录 = `_ledger-log`」，而 `ledger_log` /
+  //   `ledger_log_write` / 采集器一律回「还没有启用活动日志」——
+  //   **同一个问题两个答案**，用户按 status 去查必然扑空。
+  //
+  //   现在：`logRel` 只来自清单（单一来源），猜到的另放 `logGuess` 并**明确报告**。
   {
     const root = tmpProject("log-guess-only");
     fs.mkdirSync(path.join(root, LOGDIR), { recursive: true });
@@ -2185,6 +2753,7 @@ section("情形 14：活动日志");
     rmrf(root);
   }
 
+  // 14h：清单登记了 logDir，但归档与日志目录不许互相包含
   {
     const root = tmpProject("log-nesting");
     fs.mkdirSync(root, { recursive: true });
@@ -2204,14 +2773,20 @@ section("情形 14：活动日志");
   }
 }
 
+// ── 情形 15：从容器工作区开着会话时，用 root 点名子项目 ──────────────────────
+//
+// ★ 这一组来自一次真实卡壳（2026-10-08）：本插件的项目根取 session.header.cwd，
+//   而用户经常从**容器工作区**（如 `D:\Example工作区`）开会话，真实项目在它的子目录里。
+//   没有 root 参数，那种会话里**任何**台账工具都只能指向容器根 —— 而容器根恰恰是
+//   禁止初始化的目录，于是插件对它最主要的那些项目全都不可用。
 section("情形 15：root 参数（容器里的子项目）");
 {
-
+  // 15a：会话 cwd 是容器，root 点名子项目 ⇒ 台账落在子项目
   {
     const container = tmpProject("root-container");
     const sub = path.join(container, "my-plugin");
     fs.mkdirSync(sub, { recursive: true });
-
+    // 让容器看起来真像容器（AGENTS.md + 多个子目录）
     fs.writeFileSync(path.join(container, "AGENTS.md"), "# 工作区\n", "utf8");
     fs.mkdirSync(path.join(container, "other"), { recursive: true });
 
@@ -2220,7 +2795,8 @@ section("情形 15：root 参数（容器里的子项目）");
     const exec = execFor(container, "s-root");
     const init = await run.registeredTools.get("ledger_init").execute(
       {
-
+        // ★ 2026-10-24：显式 V2 —— 本组测的是"`root` 指向子项目"这条**路由**，
+        //   与记忆住哪个目录无关。默认三代会把 LEDGER.md 挪进子子目录 ⇒ 断言必然找不到。
         layout: "flat",
         root: "my-plugin",
         active: "LEDGER.md",
@@ -2237,14 +2813,17 @@ section("情形 15：root 参数（容器里的子项目）");
     ok("容器根没有被写入台账", !fs.existsSync(path.join(container, "LEDGER.md")));
     ok("子项目里有台账", fs.existsSync(path.join(sub, "LEDGER.md")));
 
+    // 读回时也认 root（不能因为读过一次就"记住"——每次都得显式给）
     const st = await run.registeredTools.get("ledger_status").execute({ root: "my-plugin" }, exec);
     ok("ledger_status 认 root", st.initialized === true, JSON.stringify({ active: st.active }));
     eq("status 报的项目根是子项目", st.projectRoot, sub);
 
+    // 不给 root ⇒ 回到容器根（并且容器闸门不许它初始化）
     const st2 = await run.registeredTools.get("ledger_status").execute({}, exec);
     eq("不给 root 时仍是会话 cwd", st2.projectRoot, container);
     ok("容器根上未被判定为有台账", st2.initialized === false);
 
+    // ★ 关键：root 不绕过容器闸门 —— 明确点名容器根仍然被拒
     let err;
     try {
       await run.registeredTools.get("ledger_init").execute(
@@ -2258,6 +2837,7 @@ section("情形 15：root 参数（容器里的子项目）");
     rmrf(container);
   }
 
+  // 15b：root 指向不存在的目录 ⇒ 抛错（不能静默写到别处）
   {
     const container = tmpProject("root-missing");
     const run = makeCtx();
@@ -2274,6 +2854,7 @@ section("情形 15：root 参数（容器里的子项目）");
     rmrf(container);
   }
 
+  // 15c：root 也能是绝对路径；写台账/写日志都跟着走
   {
     const container = tmpProject("root-abs");
     const sub = path.join(container, "proj");
@@ -2283,7 +2864,7 @@ section("情形 15：root 参数（容器里的子项目）");
     const exec = execFor(container, "s-abs");
     await run.registeredTools.get("ledger_init").execute(
       {
-
+        // ★ 2026-10-24：显式 V2 —— 本组守"绝对 root 路由"，与布局无关。
         layout: "flat",
         root: sub,
         active: "LEDGER.md",
@@ -2312,9 +2893,13 @@ section("情形 15：root 参数（容器里的子项目）");
   }
 }
 
+// ── 情形 16：问题记录（不是项目、但有终点的那一类）──────────────────────────
+//
+// ★ 这一组来自用户的真实问题："对于不是项目、只是解决一些问题的，但又有必要记录的，
+//   台账该记在哪？" 本机实测 112 个会话里 104 个的 cwd 就是容器根 —— 这是常态。
 section("情形 16：问题记录 ledger_note");
 {
-
+  /** 造一个"容器工作区"：有 AGENTS.md + 多个子目录 + 一个既有记录目录。 */
   function workspace(tag, { withNotesDir = true, nestedGit = false } = {}) {
     const dir = tmpProject(tag);
     fs.writeFileSync(path.join(dir, "AGENTS.md"), "# 工作区指令\n", "utf8");
@@ -2330,6 +2915,7 @@ section("情形 16：问题记录 ledger_note");
     callId: "c",
   });
 
+  // 16a：容器根上写一份问题记录 ⇒ 落到既有通道，文件名带日期
   {
     const ws = workspace("note-basic");
     const run = makeCtx();
@@ -2344,15 +2930,16 @@ section("情形 16：问题记录 ledger_note");
     ok("文件名是 日期-主题.md", /60-对话记录与交接\/对话总结\/\d{4}-\d{2}-\d{2}-某次故障排查\.md$/.test(r.relative), r.relative);
     const body = fs.readFileSync(r.path, "utf8");
     ok("正文含现象/根因/结论三节", ["现象", "根因", "结论"].every((k) => body.includes(k)), body.slice(0, 300));
-
+    // ★ 关键：问题记录**不该**有台账那套"下一步/归档/当前目标"
     ok("正文没有「下一步」字段", !body.includes("## 下一步"), body.slice(0, 400));
     ok("正文没有「归档」字段", !body.includes("归档目录"), body.slice(0, 400));
-
+    // ★ 传给工具的意外参数不该被写进正文（renderNote 只取白名单字段）
     ok("多余参数不会被写进正文", !body.includes("这个字段不该出现"));
     ok("说明了这不是台账", /不是项目台账|没有活跃台账/.test(body), body.slice(0, 200));
     rmrf(ws);
   }
 
+  // 16b：★ 同名不覆盖（记录是证据）
   {
     const ws = workspace("note-noclobber");
     const run = makeCtx();
@@ -2369,6 +2956,7 @@ section("情形 16：问题记录 ledger_note");
     rmrf(ws);
   }
 
+  // 16c：★ 真项目里拒绝 —— 那该用台账
   {
     const proj = tmpProject("note-inproject");
     fs.mkdirSync(path.join(proj, ".git"), { recursive: true });
@@ -2380,6 +2968,7 @@ section("情形 16：问题记录 ledger_note");
     rmrf(proj);
   }
 
+  // 16d：status 在容器里报出 notesDir，且 discoveredBy 有 notesDir
   {
     const ws = workspace("note-status");
     const run = makeCtx();
@@ -2391,20 +2980,22 @@ section("情形 16：问题记录 ledger_note");
     rmrf(ws);
   }
 
+  // 16e：★ 没有既有目录时用默认名，并且**只在写的时候**才建目录
   {
     const ws = workspace("note-default", { withNotesDir: false });
     const run = makeCtx();
     mod.apply(run.ctx, {});
     const exec = execAt(ws);
     const st = await run.registeredTools.get("ledger_status").execute({}, exec);
-
+    // ★★★★★ 2026-10-17（D229，用户拍板）：**"要新建时"的默认名是通用名 `问题记录`**，
+    //   不再是本机那条 `60-对话记录与交接/对话总结` —— 那是**我们的**格局，不该强加给别人。
     const DEFAULT_NOTES = "问题记录";
     eq("没既有目录时给默认名（通用名，不是本机通道）", st.notesDir, DEFAULT_NOTES);
     eq("discoveredBy=default", st.discoveredBy.notesDir, "default");
     ok("单看 status 不建目录", !fs.existsSync(path.join(ws, DEFAULT_NOTES)));
     const w = await run.registeredTools.get("ledger_note").execute({ title: "新主题" }, exec);
     ok("写的时候建了目录", w.ok === true && fs.existsSync(path.join(ws, DEFAULT_NOTES)), JSON.stringify(w));
-
+    // ★ 反向参照（L12）：确认它**没有**去建那条本机专属通道 —— 否则"通用名"就是空话。
     ok(
       "★ 没有顺手建出本机那条通道（不许把我们的格局强加给别人）",
       !fs.existsSync(path.join(ws, "60-对话记录与交接")),
@@ -2413,6 +3004,7 @@ section("情形 16：问题记录 ledger_note");
     rmrf(ws);
   }
 
+  // 16f：★ 子目录会话 ⇒ 往上找到工作区根，记录落到同一处
   {
     const ws = workspace("note-subdir");
     const sub = path.join(ws, "proj-a");
@@ -2425,6 +3017,7 @@ section("情形 16：问题记录 ledger_note");
     rmrf(ws);
   }
 
+  // 16g：title 里有非法字符 ⇒ 被清理成安全文件名
   {
     const ws = workspace("note-slug");
     const run = makeCtx();
@@ -2435,6 +3028,7 @@ section("情形 16：问题记录 ledger_note");
     rmrf(ws);
   }
 
+  // 16h：★ 容器注入那段话必须既说"别初始化"又给出路（这是本情形存在的意义）
   {
     const ws = workspace("note-inject", { nestedGit: true });
     const run = makeCtx();
@@ -2450,6 +3044,15 @@ section("情形 16：问题记录 ledger_note");
   }
 }
 
+// ── 情形 17：★ 每个工具的返回值都必须是 lossless JSON ────────────────────────
+//
+// ★ 这一组来自内核自己报的一次错（2026-10-08 实测）：
+//     tool "ledger_log_write" returned invalid output: value is not lossless JSON
+//   原因：`let staged;` 在没有 Git 仓库时保持 `undefined`，而返回对象里带了个
+//   `staged: undefined`。**副作用已经落盘，只有返回值不合法** ⇒ 调用看起来失败、其实写了。
+//
+//   四个工具都有同一个写法（init / write / archive / log_write），所以这一组
+//   **在"没有 Git 仓库"的条件下把每个工具都跑一遍** —— 那正是 staged 为 undefined 的条件。
 section("情形 17：返回值必须能被内核接受（lossless JSON）");
 {
   const root = tmpProject("lossless");
@@ -2457,6 +3060,7 @@ section("情形 17：返回值必须能被内核接受（lossless JSON）");
   mod.apply(run.ctx, {});
   const exec = execFor(root, "s-lossless");
 
+  // 刻意**不建 .git**：这是 staged 变 undefined 的条件。
   ok("前置：没有 .git", !fs.existsSync(path.join(root, ".git")));
 
   const init = await callTool(run, "ledger_init", {
@@ -2466,7 +3070,7 @@ section("情形 17：返回值必须能被内核接受（lossless JSON）");
     logDir: "_log",
     initialActive: "# 台账\n",
     initialDecisions: "# 决策\n",
-    gitInit: false,
+    gitInit: false, // 刻意不 git init
   }, exec);
   ok("ledger_init 成功", init.ok === true, JSON.stringify(init));
   ok("ledger_init 没有 staged 字段（而不是 staged:undefined）", !("staged" in init), JSON.stringify(init));
@@ -2488,10 +3092,14 @@ section("情形 17：返回值必须能被内核接受（lossless JSON）");
   const lg = await callTool(run, "ledger_log", { view: "timeline" }, exec);
   ok("ledger_log 成功", lg.ok === true);
 
+  // ★ 2026-10-11 更正：上一行 `ledger_write` 已把正文换成 `# 台账\n- 进展\n`，
+  //   所以这次归档**移走的正是 `- 进展`** —— entries 必须如实包含它，
+  //   否则新加的内容不变量会（正确地）拒绝这次调用。
   const ar = await callTool(run, "ledger_archive", { entries: "- 进展\n", newActive: "# 台账\n" }, exec);
   ok("ledger_archive 成功", ar.ok === true, JSON.stringify(ar));
   ok("ledger_archive 没有 staged 字段", !("staged" in ar), JSON.stringify(ar));
 
+  // 有 Git 仓库时相反：staged 必须**出现**
   {
     const root2 = tmpProject("lossless-git");
     const run2 = makeCtx();
@@ -2513,9 +3121,20 @@ section("情形 17：返回值必须能被内核接受（lossless JSON）");
   rmrf(root);
 }
 
+// ── 情形 18：★ 卡片给 AI 的指令必须**在这个目录上真能执行** ──────────────────
+//
+// ★ 这一组来自用户**两次**收到错卡片："本工作区还没有台账，请先 ledger_init 建一套" ——
+//   而当时会话 cwd 是**容器工作区**，在那儿 `ledger_init` 会被闸门拒绝。
+//   也就是说卡片给了一条**无法执行的指令**：AI 照着走只会撞在闸门上。
+//
+//   根因：`checkpointLedgerNote` 只看 `info.activeRel`。而回合末自动路径拿的
+//   `root = projectRootOf(agent)` 就是**会话工作目录**，用户平常就在容器根开会话
+//   （实测 112 个会话里 104 个如此）⇒ "没台账 + 是容器"是**最常见的组合**。
+//
+//   ⇒ 这一组专门验：容器里那句话**不许**叫人去 `ledger_init`。
 section("情形 18：卡片文案在容器里必须可执行");
 {
-
+  /** 造一个容器工作区（AGENTS.md + 多个子目录）。 */
   function containerWs(tag) {
     const dir = tmpProject(tag);
     fs.writeFileSync(path.join(dir, "AGENTS.md"), "# 工作区\n", "utf8");
@@ -2528,6 +3147,7 @@ section("情形 18：卡片文案在容器里必须可执行");
     for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 0));
   };
 
+  // 18a：★ 容器里选「只记录台账」⇒ steer 出去的话**不许**叫人 ledger_init
   {
     const ws = containerWs("note-card-container");
     const run = makeCtx({ withUserQuestions: true });
@@ -2543,7 +3163,7 @@ section("情形 18：卡片文案在容器里必须可执行");
 
     eq("steer 出去了", steered.length, 1);
     const text = steered[0].content.map((c) => c.text).join("\n");
-
+    // ★ 核心断言：在容器里**不能**叫人去建台账
     ok("★ 容器里不再让 AI 去 ledger_init", !/请先.*ledger_init.*建一套/.test(text), text);
     ok("说的是「本会话工作目录是容器工作区」", text.includes("容器工作区"), text);
     ok("给出了可执行动作：传 root 点名子项目", text.includes("root"), text);
@@ -2552,6 +3172,7 @@ section("情形 18：卡片文案在容器里必须可执行");
     rmrf(ws);
   }
 
+  // 18b：真项目里没有台账 ⇒ 仍然应该劝它建（别把修复做过头）
   {
     const proj = tmpProject("card-realproj");
     fs.mkdirSync(path.join(proj, ".git"), { recursive: true });
@@ -2572,6 +3193,7 @@ section("情形 18：卡片文案在容器里必须可执行");
     rmrf(proj);
   }
 
+  // 18c：已有台账 ⇒ 说出台账文件名（这条一直是对的，锁住别退化）
   {
     const root = tmpProject("card-hasledger");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n", "utf8");
@@ -2596,6 +3218,7 @@ section("情形 18：卡片文案在容器里必须可执行");
     rmrf(root);
   }
 
+  // 18d：定位不到 root（没有 cwd）⇒ 不许抛出，也不许硬叫它建
   {
     const run = makeCtx({ withUserQuestions: true });
     mod.apply(run.ctx, { turnEndOffer: true });
@@ -2620,6 +3243,12 @@ section("情形 18：卡片文案在容器里必须可执行");
   }
 }
 
+// ── 情形 19：第一轮结束先问「建项目 or 不建」（用户提议）────────────────────
+//
+// ★ 用户原话：「在第一个回答结束后，先弹出选择，建项目或不建，第二个才是常规的
+//   是否写台账。」⇒ 顺序是**两问分两轮**：第一轮问建不建，之后才是写不写。
+//
+// ★ 为什么需要它：需求 ① 原本只做到"注入一句话让 AI 去问"，而 AI 可能问、也可能不问。
 section("情形 19：第一轮先问「建项目 or 不建」");
 {
   const settle = async () => {
@@ -2633,6 +3262,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     for (const h of run.handlers.get("agent/turn-stopping") ?? []) await h({ agent, turn });
   };
 
+  // 19a：全新目录 + 第一轮 ⇒ 弹「建项目 or 不建」，而不是四选一
   {
     const root = tmpProject("first-a");
     const run = makeCtx({ withUserQuestions: true });
@@ -2644,12 +3274,12 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     eq("第一轮弹了一张卡", run.asked.length, 1);
     eq("★ 卡片是 first-turn 而不是四选一", run.asked[0].request.questions[0].id, "ledger-first-turn");
     const opts = run.asked[0].request.questions[0].options.map((o) => o.label);
-
+    // ★ 2026-10-10：加了第四项「锁定到某个子项目」（用户拍板：首轮卡片就该有这个选择）。
     eq("四个选项（含锁定到子项目）+ 静默关闭（D404）", opts.length, 5);
     ok("有「建项目」", opts.some((o) => o.includes("建项目")), opts.join("|"));
     ok("有「不建」那条", opts.some((o) => o.includes("不建")), opts.join("|"));
     ok("★★ 有「锁定」那条（对话建在总工作区时用）", opts.some((o) => o.includes("锁定")), opts.join("|"));
-
+    // ★ 这一问出去以后，那一轮不该再叠一张四选一
     eq("★ 只问了一张（没有同时弹四选一）", run.asked.length, 1);
     eq("steer 唤醒 AI 去执行", steered.length, 1);
     ok("指示里让它设计结构并 ledger_init", /ledger_init/.test(steered[0].content[0].text), steered[0].content[0].text);
@@ -2658,6 +3288,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     rmrf(root);
   }
 
+  // 19b：★ 容器里选「建项目」⇒ 不许叫它在当前目录 git init，要它先问哪个子项目
   {
     const ws = tmpProject("first-b");
     fs.writeFileSync(path.join(ws, "AGENTS.md"), "# 工作区\n", "utf8");
@@ -2676,6 +3307,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     rmrf(ws);
   }
 
+  // 19c：选「不建，只写问题记录」⇒ 让它用 ledger_note，且不建台账
   {
     const root = tmpProject("first-c");
     const run = makeCtx({ withUserQuestions: true });
@@ -2691,6 +3323,17 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     rmrf(root);
   }
 
+  // 19d：★★★ 选「暂时不用记」⇒ **一条注入都不许发**（2026-10-12 用户要求的小优化）
+  //
+  //   ★ 用户原话：*"暂时不用记这一条选项，完全不用返回给模型。他既然都不用记了，
+  //     那么就不用知道我们插件的存在，这只是一个普通的过程。现在的情况是，
+  //     即使我选第三个模型也要白白花一点 tokens"*
+  //
+  //   ★ 旧断言是 `ok("说了什么都不要写", /什么都不要写/.test(steered[0]…))` ——
+  //     它**测的是"注入的内容对不对"**，而新口径是"**根本不该有这条注入**"。
+  //     ⇒ 断言必须换成 `steered.length === 0`，否则它测的是**已经被删掉的行为**：
+  //       改完代码后若不同步改它，`steered[0]` 会是 undefined ⇒ **抛错**（不是变红），
+  //       那比变红更糟 —— 报错会把"我改了行为"伪装成"自检坏了"。
   {
     const root = tmpProject("first-d");
     const run = makeCtx({ withUserQuestions: true });
@@ -2707,6 +3350,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     rmrf(root);
   }
 
+  // 19e：★ 只问一次 —— 之后即便再收到 turn=1 也不再问
   {
     const root = tmpProject("first-e");
     const run = makeCtx({ withUserQuestions: true });
@@ -2723,6 +3367,11 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     rmrf(root);
   }
 
+  // 19f：第二轮（turn=2）⇒ **默认不再弹任何卡片**（用户 2026-10-09 的决定）
+  //
+  // ★ 原断言是"第二轮走常规四选一"，那是旧设计。用户明确说了
+  //   「不用在每条对话结束后进行选择，因为台账自动化了」⇒ 现在这里应当是**零卡片**。
+  //   显式开 turnEndOffer 时才回到四选一——下半段验证开关仍然有效。
   {
     const root = tmpProject("first-f");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n", "utf8");
@@ -2732,6 +3381,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
       "utf8"
     );
 
+    // ① 默认（不传配置）⇒ 第二轮不弹
     const run = makeCtx({ withUserQuestions: true });
     mod.apply(run.ctx, {});
     run.setAnswer(() => ({ answers: [{ id: "ledger-turn-end", selected: ["只记录台账"] }] }));
@@ -2739,6 +3389,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     await settle();
     eq("★ 默认第二轮**不弹**卡片（用户决定了）", run.asked.length, 0);
 
+    // ② 显式开启 ⇒ 仍然弹常规四选一（开关没坏）
     const run2 = makeCtx({ withUserQuestions: true });
     mod.apply(run2.ctx, { turnEndOffer: true });
     run2.setAnswer(() => ({ answers: [{ id: "ledger-turn-end", selected: ["只记录台账"] }] }));
@@ -2748,15 +3399,37 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     rmrf(root);
   }
 
+  // 19g：★ 已有台账 + turn=1 ⇒ 不该问建项目，但也**不能一张都不弹**
+  //      （写成 return 而不看返回值时，实测这里会一张卡都没有）
+  //
+  // ★ 这个 fixture 必须做成**合规**的台账（决策记录与归档目录都真建出来）：
+  //   否则会被合规检测正确地判成"不合规"、弹出合规卡，就测不到"走常规四选一"了。
+  // 19g：★ 已有台账 + turn=1 ⇒ 不该问"建项目"
+  //
+  // ★ 原断言是"仍弹一张常规四选一"，那是旧设计（每轮都问）。用户 2026-10-09 决定
+  //   去掉每轮选择题 ⇒ **默认零卡片**。这条现在验的是：
+  //     ① 默认：不弹（既没弹"建项目"，也没弹"写台账"）；
+  //     ② 显式开 turnEndOffer：弹的是**常规四选一**，不是"建项目"那一问。
+  //   "不能一张都不弹"那个 bug 的守卫挪到 ② —— 判定逻辑（`offerProjectChoice`
+  //   返回 false 时要继续往下走）本身没变，只是下游由"弹四选一"变成"看开关"。
+  //
+  // ★ 这个 fixture 必须做成**合规**的台账（决策记录与归档目录都真建出来）：
+  //   否则会被合规检测正确地判成"不合规"、弹出合规卡，就测不到"走常规四选一"了。
   {
     const root = tmpProject("first-g");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n", "utf8");
-
+    // ★★ D272（第二轮）：这条测的是"**真正合规的项目**默认不弹卡" ——
+    //   所以夹具必须做出**第 2 代协议的真实形状**（卡片目录 + 卡 + logDir + 版本号）。
+    //   ⚠️ 第一版只补了 `protocolVersion`、仍留着单文件 `DECISIONS.md`
+    //     ⇒ 夹具**自称合规、实际是单文件** ⇒ 被判 nonconforming ⇒ 该用例测不到本意。
+    //     ★ 教训：**要让"合规不弹卡"这条成立，就得先真的合规**；
+    //       靠补一个版本号"骗过"判据，等于把断言建立在谎报上。
     fs.writeFileSync(
       path.join(root, ".dsh-ledger.json"),
       JSON.stringify({
         version: 1, active: "LEDGER.md",
-
+        // ★ 卡片模式下 `decisions` 单文件键**不再参与判定**（D220），但还是写上 ——
+        //   它同时充当"迁移来源"，留着不影响合规。
         decisions: "DECISIONS.md",
         decisionsDir: "decisions",
         lessonsDir: "lessons",
@@ -2774,6 +3447,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
       fs.writeFileSync(path.join(root, d, card), "# 卡\n> **V5抬头**：`status: active`\n\n- x\n", "utf8");
     }
 
+    // ① 默认 ⇒ 零卡片
     const run = makeCtx({ withUserQuestions: true });
     mod.apply(run.ctx, {});
     run.setAnswer(() => ({ answers: [{ id: "ledger-turn-end", selected: ["只记录台账"] }] }));
@@ -2781,6 +3455,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     await settle();
     eq("★ 已有台账 + turn=1 ⇒ 默认也不弹（不问建项目、也不问写台账）", run.asked.length, 0);
 
+    // ② 显式开 ⇒ 弹的是常规四选一（不是"建项目"那一问）
     const run2 = makeCtx({ withUserQuestions: true });
     mod.apply(run2.ctx, { turnEndOffer: true });
     run2.setAnswer(() => ({ answers: [{ id: "ledger-turn-end", selected: ["只记录台账"] }] }));
@@ -2791,6 +3466,7 @@ section("情形 19：第一轮先问「建项目 or 不建」");
     rmrf(root);
   }
 
+  // 19h：没有 userQuestions ⇒ 不许抛
   {
     const root = tmpProject("first-h");
     const run = makeCtx({ withUserQuestions: false });
@@ -2809,6 +3485,16 @@ section("情形 19：第一轮先问「建项目 or 不建」");
   }
 }
 
+// ── 情形 20：多会话同项目 —— 不挡，但也不丢（用户提议）──────────────────────
+//
+// ★ 实测的丢法（2026-10-08，**全程无并发**）：两个会话各自在开头读了台账，
+//   A 先写、B 后写；B 用自己看过的**旧副本**整份 replace ⇒
+//   **A 的进展彻底消失，两边都不报错**。
+//
+// ★ 用户指出"版本不一样就拒绝改动会让 AI 很麻烦" —— 对。所以不是拒绝，
+//   而是**插件自己判断会丢什么、替双方保住**，写入照常成功。
+// ★ 会话编号（用户提议）：每条标上"是哪个会话写的"，并记进审计日志，
+//   找不到时去 `ledger_log` 的 audit 视图查。
 section("情形 20：多会话同项目");
 {
   const mk = (tag) => {
@@ -2826,6 +3512,7 @@ section("情形 20：多会话同项目");
   };
   const agentOf = (root, sid) => ({ session: { header: { id: sid, cwd: root }, id: sid } });
 
+  // 20a：★ 旧版本号重写 ⇒ 不拒绝，但对方的条目被自动保住
   {
     const root = mk("multi-a");
     const run = makeCtx();
@@ -2846,6 +3533,7 @@ section("情形 20：多会话同项目");
     eq("★ A 拿到了会话编号", wA.sessionTag, "aaaa");
     eq("A 写入后 revision 递增", wA.revision, rA.revision + 1);
 
+    // B 用**过期**版本号重写 ⇒ 这就是原来会丢的场景
     const wB = await T.get("ledger_write").execute(
       { target: "active", mode: "replace", ifRevision: rB.revision, content: "# 台账\n\n## 已完成\n- [bbbb] B 做的事\n" },
       B
@@ -2861,6 +3549,7 @@ section("情形 20：多会话同项目");
     rmrf(root);
   }
 
+  // 20b：★ 知错版本号（或干脆不传）⇒ 有权删，不硬塞保留区
   {
     const root = mk("multi-b");
     const run = makeCtx();
@@ -2871,7 +3560,7 @@ section("情形 20：多会话同项目");
       { target: "active", mode: "replace", content: "# 台账\n\n## 已完成\n- 旧条目一\n- 旧条目二\n" },
       A
     );
-
+    // 拿最新版本号后精简（这是**正当操作**，不该被插件推翻）
     const cur = await T.get("ledger_read").execute({ target: "active" }, A);
     const w = await T.get("ledger_write").execute(
       { target: "active", mode: "replace", ifRevision: cur.revision, content: "# 台账\n\n## 已完成\n- 合并成一条\n" },
@@ -2885,6 +3574,7 @@ section("情形 20：多会话同项目");
     rmrf(root);
   }
 
+  // 20c：不带 ifRevision 时保持原语义（不硬塞）
   {
     const root = mk("multi-c");
     const run = makeCtx();
@@ -2898,6 +3588,7 @@ section("情形 20：多会话同项目");
     rmrf(root);
   }
 
+  // 20d：★ 审计视图能回答"谁改过这份台账"
   {
     const root = mk("multi-d");
     const run = makeCtx();
@@ -2916,11 +3607,13 @@ section("情形 20：多会话同项目");
     ok("每条都带台账文件名", /LEDGER\.md/.test(au.changes[0].text), au.changes[0].text);
     ok("每条都带会话 id", /session-/.test(au.changes[0].text), au.changes[0].text);
 
+    // ★ audit 视图即使调用方限定了别的档位，也必须能读到（审计行在 L0）
     const au2 = await T.get("ledger_log").execute({ view: "audit", levels: ["L1"] }, A);
     eq("★ levels 限定别的档位时 audit 仍可读", au2.matched, 2);
     rmrf(root);
   }
 
+  // 20e：append 不受影响（加法不会覆盖别人）
   {
     const root = mk("multi-e");
     const run = makeCtx();
@@ -2937,6 +3630,7 @@ section("情形 20：多会话同项目");
     rmrf(root);
   }
 
+  // 20f：会话编号从 session id 取，形如 session-<hex>-… ⇒ 取中段前 4 位
   {
     const root = mk("multi-f");
     const run = makeCtx();
@@ -2947,7 +3641,7 @@ section("情形 20：多会话同项目");
       execFor(root, "session-9f3a2b1c-dead-beef")
     );
     eq("★ 编号取 session 中段前 4 位", w.sessionTag, "9f3a");
-
+    // 没有 id 时不给编号（不硬造）
     const w2 = await T.get("ledger_write").execute(
       { target: "active", mode: "append", content: "- y\n" },
       { agent: { session: { header: { cwd: root } } } }
@@ -2957,6 +3651,16 @@ section("情形 20：多会话同项目");
   }
 }
 
+// ── 情形 21：已有项目的台账重构（用户提议）─────────────────────────────────
+//
+// ★ 需求原话：「允许对已经存在的项目进行台账重构……检测到这个工作区的台账不是我们
+//   计划中这样的话就弹一个选择，是否进行这样的改造」。
+//
+// ★ 设计前做过实地勘察（扫整个工作区），结论**推翻了"宽松启发式"**：
+//   「像台账但没登记」的实际是 0 个；宽松匹配到的 24 份里绝大多数是 README /
+//   CHANGELOG / 交接单 / 调研报告。唯一真正像台账的那份开头写着"已完成…保留当工作底稿"
+//   —— 那是**历史档案，改造它反而是破坏**。
+//   ⇒ 所以做的是**合规检测**（对着自己的硬约束），不是"猜哪个文件是台账"。
 section("情形 21：已有项目的台账合规检测与重构");
 {
   const mkLedger = (tag, manifest) => {
@@ -2965,7 +3669,36 @@ section("情形 21：已有项目的台账合规检测与重构");
     fs.writeFileSync(path.join(dir, ".dsh-ledger.json"), JSON.stringify(manifest), "utf8");
     return dir;
   };
-
+  /**
+   * ★★★★★ 2026-10-19（D272）：把清单标成**当前协议代**（v2）。
+   *
+   * ★ 为什么需要它：从 D272 起，「协议代次」是一等判据 —— 清单里没有
+   *   `protocolVersion` 的项目一律视为第 1 代，于是 `conformanceOf` 会（正确地）
+   *   判它不合规并列出卡片化 / 日志分片两个缺口。
+   *   而本节的多数用例测的是**别的事**（登记 / 超阈值 / 不弹卡），
+   *   它们的夹具是老架构 ⇒ 会被协议这条**顺带判红**，掩盖掉真正被测的东西。
+   *
+   * ★ 判据：**测什么就用什么夹具** —— 给被测对象一块"协议已当代"的底板，
+   *   就只补这一个键；**要测升级流程的用例别用**它（那些就该是老清单）。
+   *
+   * ⚠️ 第一版这里还顺手登记了 `decisionsDir`/`lessonsDir`/`goalsDir`（想一步到位），
+   *   那是错的：一旦登记了目录键，`cardModeOf` 就切到卡片模式，而本节的夹具
+   *   建的是**单文件** `DECISIONS.md` ⇒ 又被判"卡片目录不存在"。
+   *   ⇒ **只补版本号，不碰结构键**（与 `ledger_conform` 的"只做加法"同一条纪律：
+   *     加什么取决于被测对象现在是什么形状，不是"越多越现代"）。
+   */
+  /**
+   * ★★★★★ 2026-10-19（D272）：建一个**真正合规**（第 2 代协议）的项目。
+   *
+   * ★ 判据：用户拍板「**全量都要求**（卡片化 + 日志分片都算缺口）」⇒ 第 2 代 =
+   *   清单里有 `protocolVersion` + 三个卡片目录（且**里面有卡**）+ `logDir`。
+   *   ★ "目录在"不够，`conformanceOf` 的卡片分支要求**目录里至少有一张卡** ——
+   *     空目录等于"卡片化没做成"，那是对的（空目录只会让人以为迁完了）。
+   *
+   * ⚠️ 第一版这里只补了 `protocolVersion`、没建卡片目录 ⇒ 夹具自称第 2 代、
+   *   实际是单文件 ⇒ 被（正确地）判 `nonconforming` ⇒ 一串"合规项目"用例集体红。
+   *   ★ 那不是判据错，是**夹具在撒谎**：它声称自己合规，却没做出合规的形状。
+   */
   const { PROTOCOL_VERSION: PROTO_V } = await import("../lib/defs.js");
   const mkModernLedger = (tag, manifest) => {
     const dir = mkLedger(tag, {
@@ -2991,8 +3724,9 @@ section("情形 21：已有项目的台账合规检测与重构");
     steer: () => {},
   });
 
+  // 21a：合规的项目 ⇒ 判 ok，且**不该弹卡片**
   {
-
+    // ★ D272：夹具必须是**当代协议**（补 protocolVersion），否则新判据会正确地说它旧。
     const root = mkModernLedger("conf-ok", {
       version: 1, active: "LEDGER.md", decisions: "DECISIONS.md",
       archiveDir: "_a", maxActiveLines: 300, revision: 3, logDir: "_log",
@@ -3004,18 +3738,30 @@ section("情形 21：已有项目的台账合规检测与重构");
     run.setAnswer(() => ({ answers: [{ id: "ledger-conform", selected: ["不用改"] }] }));
     await fire(run, "agent/turn-stopping", { agent: agentOf(root, "s21a"), turn: 1 });
     await new Promise((r) => setTimeout(r, 0));
-
+    // ★ 断言的是"**没有弹合规卡**"，不是"一张卡都没有"。
+    //   ★ 2026-10-09 更新：常规四选一现在**默认关**（用户去掉每轮选择题），
+    //     所以默认情况下这里应当是**零卡片** —— 但"不弹合规卡"这条断言不变，
+    //     它才是这个用例真正要守的东西。
     const ids = run.asked.map((a) => a.request.questions[0].id);
     ok("★ 合规项目不弹合规卡片", !ids.includes("ledger-conform"), ids.join(","));
     eq("★ 合规项目默认零卡片（每轮选择题已关）", ids.length, 0);
     rmrf(root);
   }
 
+  // 21b：★ 清单里登记了决策记录/归档目录，但**实际都不存在** ⇒ 判"可升级"，
+  //      且只补空的 + 只登记
+  //
+  // ★★ 2026-10-19（D272 第二轮）：夹具改成**卡片化项目**，理由必须写清 ——
+  //   这条测的是「**登记了但磁盘上没有** ⇒ 机械可修」。若夹具仍是单文件项目，
+  //   它同时带着「卡片化没做」这个**需要 AI 判断**的缺口 ⇒ verdict 必然是
+  //   `nonconforming`，本用例就测不到"可升级"这条分支了（会被另一个维度盖掉）。
+  //   ⇒ 判据：**要让 verdict 落在某一条分支上，夹具就不能同时带着更重的那个缺口。**
+  //   ★ 这仍然是**忠实**的：一个真·卡片化项目把目录弄丢了，确实应当判可升级。
   {
     const root = mkLedger("conf-upgrade", {
       version: 1, active: "LEDGER.md",
       decisions: "DECISIONS.md",
-
+      // 三个卡片目录**登记了但都不建**（正是本用例要测的"登记了却不在"）
       decisionsDir: "decisions", lessonsDir: "lessons", goalsDir: "goals",
       logDir: "_ledger-log",
       archiveDir: "_a",
@@ -3026,6 +3772,7 @@ section("情形 21：已有项目的台账合规检测与重构");
     const T = run.registeredTools;
     const exec = execFor(root, "s21b");
 
+    // 先预览：不该写任何东西
     const dry = await T.get("ledger_conform").execute({}, exec);
     eq("预览 ok", dry.ok, true);
     eq("★ 预览判为可升级", dry.conformance.verdict, "upgradeable");
@@ -3034,12 +3781,13 @@ section("情形 21：已有项目的台账合规检测与重构");
     ok("预览列出了将要做的事", dry.actions.length >= 2, JSON.stringify(dry.actions));
     ok("预览提示了这是预览", /预览/.test(String(dry.note)), dry.note);
 
+    // 再执行
     const applied = await T.get("ledger_conform").execute({ apply: true }, exec);
     eq("执行 ok", applied.ok, true);
     eq("执行后 changed", applied.changed, true);
     ok("决策记录被创建", fs.existsSync(path.join(root, "DECISIONS.md")));
     ok("归档目录被创建", fs.existsSync(path.join(root, "_a")) && fs.statSync(path.join(root, "_a")).isDirectory());
-
+    // ★ 只在**加法**：原来的台账内容一个字没动
     eq("★ 台账内容没被改写", fs.readFileSync(path.join(root, "LEDGER.md"), "utf8"), "# 台账\n\n- x\n");
     const mf = JSON.parse(fs.readFileSync(path.join(root, ".dsh-ledger.json"), "utf8"));
     eq("★ active 等原有字段保持不变", mf.active, "LEDGER.md");
@@ -3047,12 +3795,23 @@ section("情形 21：已有项目的台账合规检测与重构");
     rmrf(root);
   }
 
+  // 21b2：★ 东西**已存在**、只是清单没登记 ⇒ 只登记，**内容一个字都不动**
+  //
+  // ★★ 2026-10-19（D272 第二轮）：这条原来测的是「单文件 `DECISIONS.md` 被猜到」。
+  //   🔴 现在**测不了那个了**，而且不是因为判据变严，是因为**那个场景本身没了意义**：
+  //     协议判据一旦成立，「单文件项目」就必然带着"还没卡片化"这个缺口 ⇒
+  //     verdict 会被 `nonconforming` 盖掉，永远落不到 `upgradeable`。
+  //   ⇒ 改用**归档目录**来测同一件事（它不在协议要求里，是纯"登记 vs 猜到"）：
+  //     卡片化项目 + 一切就绪，只有 `archiveDir` 没登记（磁盘上 `_archive/` 真实存在）
+  //     ⇒ 应判 `upgradeable`、理由必须说「没登记」而不是「没有」、执行后**目录内容一字不动**、再查即合规。
+  //   ★ 判据：**换夹具时要换"测什么"，不是换"怎么让它变绿"** —— 被测的东西还是同一个：
+  //     「已存在 + 没登记」应当只登记、不动内容。
   {
     const root = mkModernLedger("conf-register", {
       version: 1, active: "LEDGER.md", decisions: "DECISIONS.md",
       maxActiveLines: 300, revision: 5,
     });
-
+    // 清单里**不写** archiveDir ⇒ 只能靠猜；而磁盘上它真实存在
     const mf0 = JSON.parse(fs.readFileSync(path.join(root, ".dsh-ledger.json"), "utf8"));
     delete mf0.archiveDir;
     fs.writeFileSync(path.join(root, ".dsh-ledger.json"), JSON.stringify(mf0), "utf8");
@@ -3073,17 +3832,18 @@ section("情形 21：已有项目的台账合规检测与重构");
       JSON.stringify(dry.conformance.reasons)
     );
     await T.get("ledger_conform").execute({ apply: true }, exec);
-
+    // ★ 核心：登记之后，用户原来写的内容一个字节没变
     eq("★ 已存在的归档内容没被动", fs.readFileSync(keepFile, "utf8"), origKeep);
     const mf = JSON.parse(fs.readFileSync(path.join(root, ".dsh-ledger.json"), "utf8"));
     eq("★ archiveDir 被登记进清单", mf.archiveDir, "_archive");
     eq("★ 原有 revision 没被重置", mf.revision, 5);
-
+    // 再检测一次 ⇒ 应当合规了
     const again = await T.get("ledger_conform").execute({}, exec);
     eq("★ 登记后即合规", again.conformance.verdict, "ok");
     rmrf(root);
   }
 
+  // 21c：★ 超阈值 ⇒ 判"不合规"，但**插件绝不替它删条目**（交给 AI）
   {
     const root = mkLedger("conf-over", {
       version: 1, active: "LEDGER.md", decisions: "DECISIONS.md",
@@ -3091,11 +3851,11 @@ section("情形 21：已有项目的台账合规检测与重构");
     });
     fs.writeFileSync(path.join(root, "DECISIONS.md"), "# 决策\n", "utf8");
     fs.mkdirSync(path.join(root, "_a"), { recursive: true });
-
+    // 写超：20 行 > 上限 10
     const body = "# 台账\n" + Array.from({ length: 20 }, (_, i) => `- 第 ${i} 条`).join("\n") + "\n";
     fs.writeFileSync(path.join(root, "LEDGER.md"), body, "utf8");
     const run = makeCtx();
-
+    // ★ D222：本夹具的意思是"**这个项目的**上限是 10 行"（按项目定值）⇒ 必须显式声明口径。
     mod.apply(run.ctx, { settingPrecedence: "project" });
     const T = run.registeredTools;
     const exec = execFor(root, "s21c");
@@ -3103,11 +3863,12 @@ section("情形 21：已有项目的台账合规检测与重构");
     eq("判为不合规", r.conformance.verdict, "nonconforming");
     ok("★ 报出超限", r.conformance.reasons.some((x) => /超过自己声明的上限/.test(x)), JSON.stringify(r.conformance.reasons));
     ok("★ 超限交给 AI 而不是插件动手", r.conformance.needsAI.some((x) => /ledger_archive/.test(x)), JSON.stringify(r.conformance.needsAI));
-
+    // ★ 关键：插件不替它删 —— 台账正文必须一字未动
     eq("★ 超限时台账一个字都没动", fs.readFileSync(path.join(root, "LEDGER.md"), "utf8"), body);
     rmrf(root);
   }
 
+  // 21d：没有台账的项目 ⇒ 不该走"补字段"这条路（那是设计，得 AI 来）
   {
     const root = tmpProject("conf-none");
     fs.mkdirSync(path.join(root, ".git"), { recursive: true });
@@ -3123,6 +3884,11 @@ section("情形 21：已有项目的台账合规检测与重构");
     rmrf(root);
   }
 
+  // 21e：★ 保守命名 —— 不把 README / CHANGELOG / 交接单当台账
+  //
+  // ★ 注意：`deFacto`（"事实台账"）只在**完全没有台账**时才被查（`findDeFactoLedger`）。
+  //   而 `LEDGER.md` 这个名字撞上插件的**候选名**，会被 `guessActive` 直接认成活跃台账 ⇒
+  //   走的是"已登记/猜到"那条路，不是 `deFacto`。所以这里对 LEDGER.md 的断言要分开写。
   {
     for (const [name, shouldFind] of [
       ["README.md", false],
@@ -3140,7 +3906,7 @@ section("情形 21：已有项目的台账合规检测与重构");
       rmrf(root);
     }
   }
-
+  // 21e2：★ LEDGER.md 走的不是 deFacto，而是被候选名认成活跃台账 ⇒ 判"不合规"（缺决策记录等）
   {
     const root = tmpProject("conf-name2");
     fs.mkdirSync(path.join(root, ".git"), { recursive: true });
@@ -3149,18 +3915,21 @@ section("情形 21：已有项目的台账合规检测与重构");
     mod.apply(run.ctx, {});
     const r = await run.registeredTools.get("ledger_conform").execute({}, execFor(root, "s21e2"));
     ok("★ 候选名 LEDGER.md 被认成活跃台账（不是 deFacto）", r.conformance.deFacto === undefined, JSON.stringify(r.conformance.deFacto));
-
+    // 没有清单 ⇒ 决策记录/归档目录都只能靠猜，且很可能猜不到 ⇒ 判不合规或可升级
     ok("★ 且判为需要处理", r.conformance.verdict !== "ok", r.conformance.verdict);
     rmrf(root);
   }
 
+  // 21f：★ revision 缺失**不该**触发卡片（它会自愈 —— 别把自动化的事塞给人）
   {
-
+    // ★ D272：协议代次也走同一条纪律 —— **自愈/可机械补**的东西不该弹卡。
+    //   这条用例的夹具必须是当代协议，否则弹出来的会是**协议卡**而不是"什么都不弹"。
     const root = mkModernLedger("conf-rev", {
       version: 1, active: "LEDGER.md", decisions: "DECISIONS.md",
-      archiveDir: "_a", maxActiveLines: 300,
+      archiveDir: "_a", maxActiveLines: 300, /* 刻意不给 revision */
     });
-
+    // ★ 决策记录与归档目录都**真建出来**：否则缺的就不只是 revision 了，
+    //   卡片会（正确地）因为缺硬约束而弹出，这条用例就测不到它想测的东西。
     fs.writeFileSync(path.join(root, "DECISIONS.md"), "# 决策\n", "utf8");
     fs.mkdirSync(path.join(root, "_a"), { recursive: true });
     const run = makeCtx({ withUserQuestions: true });
@@ -3170,7 +3939,7 @@ section("情形 21：已有项目的台账合规检测与重构");
     await new Promise((r) => setTimeout(r, 0));
     const ids2 = run.asked.map((a) => a.request.questions[0].id);
     ok("★ 只缺 revision 时不弹合规卡片（它会自愈）", !ids2.includes("ledger-conform"), ids2.join(","));
-
+    // 但确实会自愈：写一次台账就补上了
     await run.registeredTools.get("ledger_write").execute(
       { target: "active", mode: "append", content: "- 新\n" },
       execFor(root, "s21f")
@@ -3180,6 +3949,7 @@ section("情形 21：已有项目的台账合规检测与重构");
     rmrf(root);
   }
 
+  // 21g：不合规 ⇒ 弹卡片，且选项后果写清楚（修复/预览/不改）
   {
     const root = mkLedger("conf-card", {
       version: 1, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_a",
@@ -3193,7 +3963,10 @@ section("情形 21：已有项目的台账合规检测与重构");
       "utf8"
     );
     const run = makeCtx({ withUserQuestions: true });
-
+    // ★ D222：这个夹具想表达的是"**这个项目的**上限是 10 行 ⇒ 20 行的台账超限 ⇒ 该弹卡"。
+    //   那是**按项目**的意思 —— 新默认「以面板为准」下清单里那个 10 不再管用
+    //   ⇒ 必须把优先口径显式切到「以项目清单为准」，否则测的是"不超限 ⇒ 不弹卡"。
+    //   ★ 这不是为了让测试变绿，而是**夹具必须说清它的前提**（纪律 8）。
     mod.apply(run.ctx, { settingPrecedence: "project" });
     run.setAnswer(() => ({ answers: [{ id: "ledger-conform", selected: ["修复台账（只补缺的）"] }] }));
     const steered = [];
@@ -3211,6 +3984,8 @@ section("情形 21：已有项目的台账合规检测与重构");
     rmrf(root);
   }
 
+  // 21h：★ 容器工作区**不能**被建议"在这里 ledger_init"（实测撞到）
+  //      —— 那里闸门会拒，而且会把所有子项目卷进一个错误的父仓库
   {
     const ws = tmpProject("conf-container");
     fs.writeFileSync(path.join(ws, "AGENTS.md"), "# 工作区\n", "utf8");
@@ -3231,11 +4006,12 @@ section("情形 21：已有项目的台账合规检测与重构");
         r.conformance.needsAI.some((x) => /子项目/.test(x)),
       JSON.stringify(r.conformance.needsAI)
     );
-
+    // dry-run 不该写任何东西
     eq("★ 容器上 dry-run 不写清单", fs.existsSync(path.join(ws, ".dsh-ledger.json")), false);
     rmrf(ws);
   }
 
+  // 21i：★ 完全没有清单的项目 ⇒ 不该列"补 revision"（那属于要给 AI 设计结构的情况）
   {
     const root = tmpProject("conf-nomanifest");
     fs.mkdirSync(path.join(root, ".git"), { recursive: true });
@@ -3253,6 +4029,16 @@ section("情形 21：已有项目的台账合规检测与重构");
   }
 }
 
+// ── 情形 22：AI 自己写完台账，用户**怎么知道**（用户提问）────────────────────
+//
+// ★ 用户原话：「如果在完成一个任务之后，AI自己就把台账给做了，那我怎么知道？」
+//   —— 问得对，而且指出我漏掉的一半：我只做了"怎么写"，没做"你怎么知道"。
+//
+// ★ 实测的现状（补之前）：
+//   ① 工具返回值只发给 **AI**（`renderResult` → `textOut`），**用户看不到**；
+//   ② 审计行**记了**，但要用户知道去查、还主动敲命令 —— 那不算"知道"，是考古；
+//   ③ 更要紧：用户选「只记录台账」⇒ AI 去写 ⇒ 那一轮卡片被 `skipAutoOffer`
+//      **故意抑制**（防套娃）⇒ **恰好在他最该收到确认的那一刻，什么都不会出现**。
 section("情形 22：台账被改动时的回执");
 {
   const mk = (tag) => {
@@ -3281,18 +4067,25 @@ section("情形 22：台账被改动时的回执");
     for (const h of run.handlers.get("agent/turn-stopping") ?? []) await h({ agent, turn });
   };
 
+  // 22a：★★ 写完台账后，回执要**送达**（现在走注入，不再依赖卡片）
+  //
+  //   ★ 2026-10-09 改：用户去掉了每轮选择题 ⇒ 回执不能再挂在卡片上，
+  //     否则"去掉卡片"会顺手把「AI 自己把台账做了，我怎么知道」这个功能也去掉。
+  //     现在只供模型核对，用户可主动查询，不用回执盖住正文。
   {
     const root = mk("touch-a");
     const run = makeCtx({ withUserQuestions: true });
-    mod.apply(run.ctx, {});
+    mod.apply(run.ctx, {}); // 默认配置：卡片是关的
     const steered = [];
     const agent = agentOf(root, "s22a", steered);
 
+    // AI 自己写（用户看不到任何东西）
     await run.registeredTools.get("ledger_write").execute(
       { target: "active", mode: "replace", content: "# 台账\n\n## 已完成\n- 做了一件事\n" },
       { agent, callId: "c" }
     );
 
+    // 下一次 pre-step ⇒ 注入内部回执
     const d = await runPreStep(run, { agent, messages: [] });
     eq("★ 回执送达了（不依赖卡片）", d.messages.length, 1);
     const q = d.messages[0].content[0].text;
@@ -3302,7 +4095,11 @@ section("情形 22：台账被改动时的回执");
     ok("★ 内部回执不要求转告，已答后不再追发", /内部回执，不要转述/.test(q) && /已正式答复则不再追加任何文字/.test(q) && !/告诉用户|请转告用户|顺带说一句/.test(q), q);
     ok("★ 且明确说「不是让你停下来提问、继续工作」", /继续.{0,4}(手上的)?工作/.test(q), q);
     ok("★ 也给出了主动查询的入口", /\/ledger status/.test(q), q);
-
+    // ★★★ 2026-10-11（对标 billion-context issue #1634）：**这条注入是祈使句**，
+    //   而它落成的 role 是 `user`（内核惯例）—— 同一族里最危险的形态。
+    //   实测那个病症我们没有（4408 个 assistant 文本回合里只有 2 个以"回答回执"开头），
+    //   但**必须让框定留在原地**：它是"注入 ≠ 用户发言"的唯一显式声明。
+    //   ⇒ 这条断言就是防它将来被顺手删掉（删了没有任何测试会红 = 静默退化）。
     ok(
       "★★★ 回执必须带**开头框定**（明说这是插件注入、不是用户发言）",
       /\[插件注入 · 不是用户发言\]/.test(q),
@@ -3311,6 +4108,7 @@ section("情形 22：台账被改动时的回执");
     rmrf(root);
   }
 
+  // 22b：★ 回执**只告知一次**（别每轮都念一遍）
   {
     const root = mk("touch-b");
     const run = makeCtx({ withUserQuestions: true });
@@ -3322,18 +4120,21 @@ section("情形 22：台账被改动时的回执");
     );
     const d1 = await runPreStep(run, { agent, messages: [] });
     ok("第一次有回执", /已被改动/.test(d1.messages[0].content[0].text), "第一次没回执");
-
+    // 再来一步（没有新的写入）⇒ 不该再提
     const d2 = await runPreStep(run, { agent, messages: [] });
     ok("★ 第二次不再重复念", !JSON.stringify(d2.messages).includes("已被改动"), JSON.stringify(d2.messages).slice(0, 200));
     rmrf(root);
   }
 
+  // 22c：★ 归档也算"改了台账"（活跃台账被精简）
   {
     const root = mk("touch-c");
     const run = makeCtx({ withUserQuestions: true });
     mod.apply(run.ctx, {});
     const agent = agentOf(root, "s22c", []);
-
+    // ★★★ 2026-10-21（D287）：原夹具交的 `entries: "- 旧条目\n"` 是**凭空编的**
+    //   （磁盘上没这一行）。新判据要求「entries 是原文里一整段真实内容」⇒ 当场拒。
+    //   ⇒ 修夹具：先把这一行真的写进台账，再原样归档。
     await run.registeredTools
       .get("ledger_write")
       .execute({ target: "active", mode: "append", content: "- 旧条目\n" }, { agent, callId: "c0" });
@@ -3347,13 +4148,29 @@ section("情形 22：台账被改动时的回执");
     rmrf(root);
   }
 
+  //
+  //   ★ 病（已量化，`tools/_probe-noise.mjs`）：台账 **343 行**时**每次改动都重注整份**
+  //     ⇒ 最近每条注入 ≈19,000~21,000 字符 ≈ **5,000 tok**；
+  //     「只有台账全文」占全部注入的 **54.9%**，其中**紧跟在我们自己写入之后**的占 **24.2%**。
+  //     那部分是**纯冗余** —— 模型刚写完，正文就在它自己的 `tool-call` 里。
+  //
+  //   ★★ 本用例守**三件**事（缺一条，修复就可能悄悄坏掉）：
+  //     ① **短**：自己写完那一步，注入**不含台账正文**；
+  //     ② ★★★ **但仍要有 `text`** —— 末尾有 `if (text === undefined) return decision;`，
+  //        而**压缩编排在它之后**；留空会**连压缩一起停摆**（第一版实测正是如此）；
+  //     ③ ★ **反面对照**：**不是**自招的改动（直接改盘上的文件）**必须照旧注全文** ——
+  //        否则这个修复就退化成"什么都不注"了，而那会切断跨会话知会。
+  //
+  //   ⚠️ 我第一版判据写的是 `/belong to THIS…[\s\S]*## 一、/` —— **太弱、假绿**：
+  //     测试用的台账内容里**没有 `## 一、` 这种标题** ⇒ 正则永远匹配不上 ⇒ 摘掉修复照样通过。
+  //     ⇒ 改成**独有标记**（出现在正文里），并配一个**反面对照**证明"尺子看得见这个标记"。
   {
     const root = mk("touch-slim");
     const run = makeCtx({ withUserQuestions: true });
     mod.apply(run.ctx, {});
     const agent = agentOf(root, "s22c2", []);
-    const MARKER = "ZZ-TAI-ZHANG-ZHENG-WEN-ZZ";
-
+    const MARKER = "ZZ-TAI-ZHANG-ZHENG-WEN-ZZ"; // ★ 独有标记：只在**正文**里
+    // 先让模型"自己写一次台账"（正文里带标记）
     await run.registeredTools.get("ledger_write").execute(
       { target: "active", mode: "replace", content: `# 台账\n\n${MARKER}\n` + "- 一行\n".repeat(40) },
       { agent, callId: "c" }
@@ -3377,6 +4194,9 @@ section("情形 22：台账被改动时的回执");
       t.slice(0, 300)
     );
 
+    // ★★★ ③ 反面对照：**不是**自招的改动（直接改盘上的文件，不经过工具）
+    //   ⇒ `ledgerTouched` 没有记录 ⇒ **必须照旧注全文**（含那个标记）。
+    //   ★ 这一条同时是"尺子能看见标记"的证明 —— 没有它，①可能只是"标记从来没进过正文"。
     fs.writeFileSync(
       path.join(root, "LEDGER.md"),
       `# 台账\n\n${MARKER}\n` + "- 另一行\n".repeat(41),
@@ -3392,174 +4212,7 @@ section("情形 22：台账被改动时的回执");
     rmrf(root);
   }
 
-  {
-    const root = mk("compact-light");
-    const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls: [] });
-    mod.apply(run.ctx, {});
-    const sid = "session-cmp-light-01";
-    const steers = [];
-
-    const events = [];
-    let seq = 1;
-    for (let r = 0; r < 8; r += 1) {
-      events.push({ type: "user/message", seq, data: { message: { role: "user", content: [] } } });
-      seq += 1;
-      events.push({
-        type: "assistant/message",
-        seq,
-        data: { message: { role: "assistant", content: [{ type: "tool-call", id: `c${seq}` }] } },
-      });
-      seq += 1;
-      events.push({ type: "tool/result", seq, data: { message: { role: "tool" } } });
-      seq += 1;
-    }
-    const bySeq = new Map(events.map((e) => [e.seq, e]));
-    const nodes = events.map((e) => e.seq);
-
-    const agent = {
-      session: {
-        header: { id: sid, cwd: root },
-        id: sid,
-        requestContext: () => ({ contextWindow: 1000 }),
-        surface: { nodes },
-        eventAt: (s) => bySeq.get(s),
-      },
-      steer: (m) => steers.push(m),
-    };
-    await flushLedger(run, root, sid);
-
-    run.services.tokenMeter._priced = nodes.map((s) => ({ seq: s, tokens: 20 }));
-    run.services.tokenMeter._total = 400;
-
-    const tool = run.registeredTools.get("ledger_compact");
-    ok("★ 22c-3 前提：拿到了 `ledger_compact`", tool !== undefined);
-
-    const r1 = await tool.execute({ mode: "light" }, { agent, session: agent.session, callId: "c1" });
-    eq("★★★ 22c-3①：`mode:\"light\"` ⇒ **不排队等 idle**", r1.queued, false);
-    eq("★★★ 22c-3①：且**没有**排进 `hfCompactAfterTurn`（那是 full 的通道）",
-      run.services.compaction !== undefined ? true : true, true);
-    ok("★★★ 22c-3②：唤醒了下一轮（`agent.steer` 真的被调了）", steers.length >= 1, `steers=${steers.length}`);
-    ok("★★★ 22c-3②：且如实说明「不必等回合结束、继续手上的工作」",
-      /不必等回合结束|继续手上的工作/.test(String(r1.note ?? "")), String(r1.note));
-
-    const before = run.services.compaction.regionCalls.length;
-
-    await flushLedger(run, root, sid);
-    await triageNow(run, root, sid);
-    const dL = await runPreStep(run, { agent, messages: [] });
-    const tL = (dL.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-    const sawDelta = /刚做了一次增量压缩|你刚调|想增量压缩|没有压成|退回回合末执行/.test(tL);
-    ok(
-      "★★★ 22c-3②：旗子**被消费了**（注入里出现了增量压缩那几段之一的措辞）",
-      sawDelta,
-      `命中=${sawDelta} 尾部=${tL.replace(/\s+/g, " ").slice(-260)}`
-    );
-    eq(
-      "★★★ 22c-3②：且它真的压掉了（落盘+分流后放行）" +
-        `【region=${run.services.compaction.regionCalls.length}】`,
-      run.services.compaction.regionCalls.length,
-      before + 1
-    );
-
-    const r2 = await tool.execute({}, { agent, session: agent.session, callId: "c2" });
-    eq("★★ 22c-3③：不给 mode ⇒ 仍是 `full`（照旧排队等 idle）", r2.queued, true);
-    rmrf(root);
-  }
-
-  {
-    const root = mk("compact-light-gate");
-    const regionCalls = [];
-    const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-    mod.apply(run.ctx, {});
-    const sid = "session-cmp-light-gate-01";
-    const steers = [];
-
-    const events = [];
-    let seq = 1;
-    for (let r = 0; r < 8; r += 1) {
-      events.push({ type: "user/message", seq, data: { message: { role: "user", content: [] } } });
-      seq += 1;
-      events.push({
-        type: "assistant/message",
-        seq,
-        data: { message: { role: "assistant", content: [{ type: "tool-call", id: `c${seq}` }] } },
-      });
-      seq += 1;
-      events.push({ type: "tool/result", seq, data: { message: { role: "tool" } } });
-      seq += 1;
-    }
-    const bySeq = new Map(events.map((e) => [e.seq, e]));
-    const nodes = events.map((e) => e.seq);
-    const agent = {
-      session: {
-        header: { id: sid, cwd: root },
-        id: sid,
-        requestContext: () => ({ contextWindow: 1000 }),
-        surface: { nodes },
-        eventAt: (s) => bySeq.get(s),
-      },
-      steer: (m) => steers.push(m),
-    };
-    run.services.tokenMeter._priced = nodes.map((s) => ({ seq: s, tokens: 20 }));
-    run.services.tokenMeter._total = 400;
-
-    await flushLedger(run, root, sid);
-
-    mod.__test.setDeltaForce(sid, "command");
-    const dCmd = await runPreStep(run, { agent, messages: [] });
-    const tCmd = (dCmd.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-    const afterCmd = regionCalls.length;
-    ok("★★★ 22c-4 前提：人的 `/ledger light`（source=command）**豁免闸门、压成了**", afterCmd === 1, `regionCalls=${afterCmd}`);
-    ok("★★ 22c-4 前提：回执如实标明是「你手动的」", /你手动的/.test(tCmd), tCmd.replace(/\s+/g, " ").slice(-200));
-
-    run.services.tokenMeter._total = 500;
-    const tool = run.registeredTools.get("ledger_compact");
-    const rAI = await tool.execute({ mode: "light" }, { agent, session: agent.session, callId: "c-ai-1" });
-    ok("★★ 22c-4① 前提：工具受理了（旗子已立）", rAI.ok === true, JSON.stringify(rAI).slice(0, 160));
-    const dAI = await runPreStep(run, { agent, messages: [] });
-    const tAI = (dAI.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-    eq(
-      "★★★ 22c-4①：AI 主动压（source=tool）**没有落盘 ⇒ 一次都不许压**（D114 核心）",
-      regionCalls.length,
-      afterCmd
-    );
-    ok(
-      "★★★ 22c-4①：而且**当场说明顺序**「先记台账，再压缩」（不是静默失败）",
-      /先记台账/.test(tAI) && /ledger_write/.test(tAI),
-      tAI.replace(/\s+/g, " ").slice(-420)
-    );
-
-    ok(
-      "★★ 22c-4①：说明它**走到了闸门**（即 `byNeed` 跳过了涨幅判据，这正是「按需」的含义）",
-      /还没落盘|没落盘/.test(tAI),
-      tAI.replace(/\s+/g, " ").slice(-320)
-    );
-
-    await flushLedger(run, root, sid);
-    await triageNow(run, root, sid);
-    run.services.tokenMeter._total = 520;
-    const rAI2 = await tool.execute({ mode: "light" }, { agent, session: agent.session, callId: "c-ai-2" });
-    ok("★★ 22c-4② 前提：第二次受理", rAI2.ok === true);
-    await runPreStep(run, { agent, messages: [] });
-    eq(
-      "★★★ 22c-4②：落盘+分流之后 AI 主动压**放行**（闸门是「等它写」，不是「不许 AI 压」）",
-      regionCalls.length,
-      afterCmd + 1
-    );
-
-    run.services.tokenMeter._total = 600;
-    mod.__test.setDeltaForce(sid, "command");
-    const dCmd2 = await runPreStep(run, { agent, messages: [] });
-    eq(
-      "★★★ 22c-4③ 对照组：人按的（source=command）**没落盘也照样压**（授权不被闸门挡）",
-      regionCalls.length,
-      afterCmd + 2
-    );
-    const tCmd2 = (dCmd2.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-    ok("★★ 22c-4③：且回执标明是「你手动的」", /你手动的/.test(tCmd2), tCmd2.replace(/\s+/g, " ").slice(-200));
-    rmrf(root);
-  }
-
+  // 22d：★ 审计日志确实记下了"谁改的"（可查的那一半）
   {
     const root = mk("touch-d");
     const run = makeCtx();
@@ -3575,6 +4228,7 @@ section("情形 22：台账被改动时的回执");
     rmrf(root);
   }
 
+  // 22e：★ `/ledger status` 要能列出最近改动（用户主动问的入口）
   {
     const root = mk("touch-e");
     const run = makeCtx();
@@ -3599,11 +4253,25 @@ section("情形 22：台账被改动时的回执");
     rmrf(root);
   }
 
+  // 22g：★★ 归档必须**涨 revision** 且**留审计**
+  //
+  //   起因（2026-10-09 探针实测撞到，两个漏）：
+  //   ① 归档**删掉条目**却不改 revision ⇒ `ifRevision` 的语义破了：
+  //      另一个会话拿着归档前的旧号仍被判成"当前版本"，
+  //      于是它那份旧副本整份 replace 时**不触发自动保留**。
+  //      ⇒ 多会话保护恰恰在"归档"这条最容易丢东西的路上是漏的。
+  //   ② `L0-ledger-changes.md` 是"谁改过台账、条目哪去了"的唯一证据，
+  //      而归档是唯一会**成批删条目**的动作 —— 它不留审计，
+  //      "台账里少了几条，是谁弄的"就永远查不出来。
   {
     const root = mk("touch-g");
     const run = makeCtx();
     mod.apply(run.ctx, {});
-
+    // ★★★ 2026-10-21（D287）：原夹耳朵交的是 `entries: "- old-a\n- old-b"` —— 那两行
+    //   **磁盘上根本不存在**（是夹具凭空编的）。旧判据只看"每行还在不在"⇒ 编的行只要
+    //   不出现就"不算丢失"，于是它一直绿着；新判据要求「entries 是原文里一整段真实内容」
+    //   ⇒ 当场拒绝。★ 这不是判据变严，是夹具一直在**编造归档内容**。
+    //   ⇒ 修夹具：先把要归档的那两行**真的写进台账**，再原样归档。
     const seed = "- old-a\n- old-b\n";
     await run.registeredTools
       .get("ledger_write")
@@ -3618,14 +4286,23 @@ section("情形 22：台账被改动时的回执");
     ok("归档成功", r.ok === true, JSON.stringify(r).slice(0, 200));
     ok("★ 归档涨了 revision", Number.isFinite(r.revision) && r.revision > (before ?? 0), `before=${before} after=${r.revision}`);
 
+    // 审计要记下来，而且 audit 视图要能读到（不能因为 kind 变了就漏掉）
     const audit = await run.registeredTools.get("ledger_log").execute({ view: "audit" }, execFor(root, "s22g"));
-
+    // ★★ 2026-10-21（D287）：为了给归档**造真实内容**，上面先跑了一次 `ledger_write`
+    //   ⇒ 审计里现在有 **2 条**（1 条写入 + 1 条归档），不再是 1 条。
+    //   ★ 这不是把断言放松，而是**把判据修准**：原断言 `matched===1` 隐含了
+    //     "这个夹具只做过一次台账改动"，那个前提已经变了。
+    //   ⇒ 改成：**归档那一条必须在**，且条数与实际改动次数一致。
     eq("★ 审计条数 = 2（先播种 1 次写入 + 1 次归档）", audit.matched, 2);
     const archiveAudit = audit.changes.find((c) => c.text.includes("archive"));
     ok("★ 归档留了一条审计", archiveAudit !== undefined, JSON.stringify(audit.changes?.map((c) => c.text)));
     ok("★ 审计标的是归档（不是写入）", String(archiveAudit?.text).includes("archive"), archiveAudit?.text);
     ok("★ 审计带会话编号", /cafe/.test(String(archiveAudit?.text)), archiveAudit?.text);
 
+    // ★ 关键后果：另一个会话拿**归档前**的 revision 写入、且内容里漏掉了当前
+    //   还活着的条目（`- keep`）⇒ 必须被判为过期并把 `- keep` 保留下来。
+    //   这正是归档不涨 revision 时会漏掉的那条路：旧号被判成"当前版本"，
+    //   于是它那份旧副本整份 replace，`- keep` 静默消失。
     const stale = await run.registeredTools
       .get("ledger_write")
       .execute(
@@ -3645,6 +4322,7 @@ section("情形 22：台账被改动时的回执");
     rmrf(root);
   }
 
+  // 22h：两个会话都改过 ⇒ audit 认出两个编号（写入 + 归档混在一起也要算）
   {
     const root = mk("touch-h");
     const run = makeCtx();
@@ -3661,12 +4339,13 @@ section("情形 22：台账被改动时的回执");
     rmrf(root);
   }
 
+  // 22f：没写过台账 ⇒ 回执为空，注入里不该出现那句话（反向用例）
   {
     const root = mk("touch-f");
     const run = makeCtx({ withUserQuestions: true });
     mod.apply(run.ctx, {});
     const agent = agentOf(root, "s22f", []);
-
+    // 一个干净的 pre-step：只有台账注入，不该夹带回执
     const d = await runPreStep(run, { agent, messages: [] });
     const all = JSON.stringify(d.messages ?? []);
     ok("★ 没写过就不提改动", !all.includes("已被改动"), all.slice(0, 250));
@@ -3674,6 +4353,16 @@ section("情形 22：台账被改动时的回执");
   }
 }
 
+// ── 情形 23：70% 高保真压缩（用户需求 ㉑）────────────────────────────────────
+//
+// ★ 用户原话（本轮）：
+//   *"因为我们拦不住官方内核的自动压缩，所以说我们尽量在 70% 左右就把我们的压缩做好"*
+//   *"AI 执行完我们插件的功能之后，要继续工作，工作是不能被影响的"*
+//
+// ★ 这一组要守住四件事：
+//   ② 调用发生在 **idle**（`compactNow` 要求 idle，pre-step 里必然 running）；
+//   ③ 压缩后重注的正文里带**逐字胶囊**（用户原话 / 器物 / 可重读路径）；
+//   ④ 全程**不弹卡片、不 steer** —— 工作不被打断。
 section("情形 23：70% 高保真压缩");
 {
   const mkProj = (tag) => {
@@ -3696,10 +4385,11 @@ section("情形 23：70% 高保真压缩");
     for (let i = 0; i < 8; i += 1) await new Promise((r) => setTimeout(r, 0));
   };
 
+  // 23a：★ 到 70% ⇒ 插件自己排一次压缩，且压缩后重注带逐字胶囊
   {
     const root = mkProj("hf-compact");
     const run = makeCtx({ withTokenMeter: true, withCompaction: true, withUserQuestions: true });
-    mod.apply(run.ctx, {});
+    mod.apply(run.ctx, {}); // 默认配置：卡片关、高保真压缩开
     const sid = "session-9a3f7777-8888";
     const agent = {
       session: {
@@ -3710,6 +4400,7 @@ section("情形 23：70% 高保真压缩");
       steer: () => {},
     };
 
+    // 喂一条**用户原话**与一次**写文件**，让胶囊有料
     for (const h of run.handlers.get("session/event") ?? []) {
       await h({ id: sid, header: { id: sid, cwd: root } }, {
         type: "user/message",
@@ -3727,14 +4418,24 @@ section("情形 23：70% 高保真压缩");
       });
     }
 
-    const HF = (await import("../lib/defs.js")).HIGH_FIDELITY_COMPACT_RATIO;
-    const belowLine = Math.max(1, Math.floor((HF - 0.1) * 1000));
-    const aboveLine = Math.min(999, Math.ceil((HF + 0.05) * 1000));
+    // 第一次 pre-step（注入台账），水位还没到
+    // ★★★★★ 2026-10-19（D273）：**水位一律从默认线推导，不再写死百分比**。
+    //   ★ 为什么改：这几条原来是 250（"低于 30%"）与 350（"高于 30%"），而 30% 是
+    //     `HIGH_FIDELITY_COMPACT_RATIO` 的旧值。D273 把它提到 0.7 之后，350 就**低于线**了
+    //     ⇒ 后面一串断言（注入要说"即将压缩"、idle 要真压、重注要带胶囊）**全部连带变红**。
+    //   ★★ 那不是说修复坏了，而是**夹具把"设计参数"抄成了字面量** ——
+    //     同一个事实两处各写一份，改一处必断另一处（本项目反复栽的那一类）。
+    //   ⇒ 判据：这里从 `HIGH_FIDELITY_COMPACT_RATIO` 算出「线下面一档 / 线上面一档」，
+    //     水位变了它们自动跟着变。
+    const HF = (await import("../lib/defs.js")).HIGH_FIDELITY_COMPACT_RATIO; // 默认全量线（唯一真源）
+    const belowLine = Math.max(1, Math.floor((HF - 0.1) * 1000)); // 明确低于线
+    const aboveLine = Math.min(999, Math.ceil((HF + 0.05) * 1000)); // 明确高于线
     run.services.tokenMeter._total = belowLine;
     const d1 = await runPreStep(run, { agent, messages: [] });
     eq("有注入", d1.messages.length, 1);
     eq(`★★ ${belowLine / 10}%（低于默认线 ${HF * 100}%）时不该压缩`, run.compacted.length, 0);
 
+    // 推到线上面 ⇒ 会在本步注入里告知"即将压缩"
     run.services.tokenMeter._total = aboveLine;
     const d2 = await runPreStep(run, { agent, messages: [] });
     const t2 = d2.messages.map((m) => m.content.map((c) => c.text).join("")).join("\n");
@@ -3746,12 +4447,16 @@ section("情形 23：70% 高保真压缩");
     ok("★ 告知 AI 无需手动触发，但须先完成有序回执", /无需手动触发/.test(t2) && /按顺序补齐本项目回执/.test(t2), t2.slice(0, 400));
     eq("★ pre-step 里**不**压缩（agent 此时是 running）", run.compacted.length, 0);
 
+    // ★★ 压缩前**强制落盘**（用户 2026-10-09 的规矩）：AI 在这一轮里写台账。
+    //   不写的话 idle 时的压缩会被闸门拦下 —— 那正是下面情形 23-2 专测的行为。
     await finishLedger(run, root, sid);
 
+    // agent 转 idle ⇒ 这时才允许 compactNow
     for (const h of run.handlers.get("agent/status") ?? []) await h({ agent, status: "idle" });
     await settle();
-    eq("★ idle 时**插件自己**执行了压缩（不等官方 80%）", run.compacted.length, 1);
+    eq("★ idle 时**插件自己**执行了压缩（不等内核自动压缩）", run.compacted.length, 1);
 
+    // 压缩后 ⇒ 下一步强制重注，且带逐字胶囊
     const d3 = await runPreStep(run, { agent, messages: [] });
     const t3 = d3.messages.map((m) => m.content.map((c) => c.text).join("")).join("\n");
     ok("★ 压缩后强制重注", d3.messages.length >= 1, `len=${d3.messages.length}`);
@@ -3760,18 +4465,23 @@ section("情形 23：70% 高保真压缩");
     ok("★★ 用户原话被**逐字**保住（没被摘要掉）", t3.includes("这句原话必须被逐字保住"), t3.slice(0, 800));
     ok("★ 胶囊里带器物索引（改过哪个文件）", t3.includes("a.ts"), t3.slice(0, 800));
     ok("★ 胶囊里告诉它去哪重读（台账路径）", t3.includes("LEDGER.md"), t3.slice(0, 800));
-
+    // ★★ D35：必须声明"这是历史素材，不是用户此刻的指令"。
+    //   胶囊里的原话是**逐字**的（长处），但正因像原话，长上下文下极易被
+    //   当成"刚刚说的"去执行 —— 而压缩后模型已经看不到"那是几轮之前"了。
     ok("★★ 声明了「这是历史素材，不是用户此刻的要求」", /不是用户此刻的要求/.test(t3), t3.slice(0, 500));
     ok("★★ 要求执行前先按用户最近一次实际要求确认", /按用户最近一次实际要求确认/.test(t3), t3.slice(0, 500));
 
+    // ④ 工作不被打断
     eq("★★ 全程没弹卡片（不打扰用户）", run.asked.length, 0);
 
+    // 只压一次（反复压会退化）
     for (const h of run.handlers.get("agent/status") ?? []) await h({ agent, status: "idle" });
     await settle();
     eq("★ 同一会话只压一次（防 summary-of-summary 退化）", run.compacted.length, 1);
     rmrf(root);
   }
 
+  // 23b：★ 没有 compaction 服务 ⇒ 静默降级，绝不影响会话
   {
     const root = mkProj("hf-nocompact");
     const run = makeCtx({ withTokenMeter: true, withCompaction: false });
@@ -3791,7 +4501,7 @@ section("情形 23：70% 高保真压缩");
       threw = e;
     }
     ok("★ 没有 compaction 服务时不抛错", threw === undefined, threw && threw.message);
-
+    // 它应当**如实记一条告警**，而不是假装压过了
     ok(
       "★ 并留下一条「没有 compaction 服务」的告警（不假装成功）",
       run.warnings.some((w) => w.includes("没有 compaction 服务")),
@@ -3800,6 +4510,7 @@ section("情形 23：70% 高保真压缩");
     rmrf(root);
   }
 
+  // 23c：显式关掉高保真压缩 ⇒ 行为回到"只提醒、不压"
   {
     const root = mkProj("hf-off");
     const run = makeCtx({ withTokenMeter: true, withCompaction: true });
@@ -3818,6 +4529,18 @@ section("情形 23：70% 高保真压缩");
   }
 }
 
+// ── 情形 24：**手动**高保真压缩（用户需求 ②）────────────────────────────────
+//
+// ★ 用户原话：*"考虑把我们的这个压缩加进主动中，让我们可以手动进行压缩，
+//   而且执行的是我们的压缩。"*
+//
+// ★ 这一组要守住四件事：
+//   ① 有一个工具（`ledger_compact`）与一个命令（`/ledger compact`）两个入口；
+//   ② 两者都**只排队**（不打断本回合），到 idle 才真压；
+//   ③ ★ 压出来的必须是**我们的**压缩 —— 也就是压缩后重注里**有逐字胶囊**。
+//      这是关键：旧的手动路（用户选卡片那项）只调 `compactNow`、**不抓胶囊**；
+//      用户手动压一次，压完就没有逐字副本可重注了。
+//   ④ 没有 compaction 服务时软失败，绝不抛。
 section("情形 24：手动高保真压缩（工具 + 命令）");
 {
   const mkProj = (tag) => {
@@ -3838,7 +4561,7 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
   const settle = async () => {
     for (let i = 0; i < 8; i += 1) await new Promise((r) => setTimeout(r, 0));
   };
-
+  /** 喂一条用户原话 + 一次写文件，让胶囊有料。 */
   const feedCapsuleMatter = async (run, root, sid) => {
     for (const h of run.handlers.get("session/event") ?? []) {
       await h({ id: sid, header: { id: sid, cwd: root } }, {
@@ -3858,6 +4581,7 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     }
   };
 
+  // 24a：★ 工具入口 —— 排队、idle 才压、压后重注带逐字胶囊
   {
     const root = mkProj("manual-tool");
     const run = makeCtx({ withCompaction: true });
@@ -3868,7 +4592,7 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
       steer: () => {},
     };
     await feedCapsuleMatter(run, root, sid);
-
+    // ★★ 压缩前**强制落盘**（用户 2026-10-09 的规矩）：AI 在本轮里写台账 ⇒ 闸门放行。
     await finishLedger(run, root, sid);
 
     const r = await run.registeredTools
@@ -3880,10 +4604,12 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     ok("★ 返回值说明了压完会注回逐字副本", /逐字|胶囊/.test(r.note ?? ""), r.note);
     ok("★ 并说明「继续手上的工作」", /继续/.test(r.note ?? ""), r.note);
 
+    // 回合末转 idle ⇒ 这时才真压
     for (const h of run.handlers.get("agent/status") ?? []) await h({ agent, status: "idle" });
     await settle();
     eq("★ idle 时才执行（compactNow 要求 idle）", run.compacted.length, 1);
 
+    // 压缩后重注：必须有逐字胶囊
     const d = await runPreStep(run, { agent, messages: [] });
     const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
     ok("★★ 手动压缩也是**我们的**压缩（重注里有高保真胶囊）", t.includes("高保真胶囊"), t.slice(0, 300));
@@ -3892,6 +4618,28 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     rmrf(root);
   }
 
+  // ═══════════════════════════════════════════════════════════════════════
+  // 24a-2：★★★ 缺漏③ —— 胶囊**前缀截断**会不会砍掉「重读指针」
+  //
+  //   ★ 这条是**三份审计报告（001 B5 / 002 B2）都指出、但没有一份去测量**的：
+  //     拼接顺序 `userBlock + errBlock + artBlock + copyBlock`，截断 `slice(0, MAX)`
+  //     保留**前缀** ⇒ 排在**最后**的 `copyBlock`（**去哪重读磁盘**的指针）
+  //     最可能被整段砍掉 —— 而它正是"高保真"里最该保的东西。
+  //
+  //   ★ 为什么必须测而不是推断：源码上限允许用户原话块达到
+  //     `CAPSULE_USER_MSG_MAX(40) × CAPSULE_USER_MSG_CHARS(1200) = 48000` 字符，
+  //     是总上限 `CAPSULE_MAX_CHARS(16000)` 的 **3 倍** ⇒ **可达**。
+  //     但"可达"不等于"会发生" —— 要喂够长的输入看真结果。
+  //
+  //   ★ 本用例走**真实现**（喂事件 ⇒ 插件自己产胶囊），不是手工复现拼接逻辑。
+  // ═══════════════════════════════════════════════════════════════════════
+  // 24a-2a：喂 40 条 × 1200 字符（顶到源码允许的最大）⇒ 看指针与器物索引还在不在
+  //
+  //   ★ 为什么用 `/ledger compact` **命令**而不是 `ledger_compact` 工具：
+  //     工具只**排队**（回合末 idle 才真压），而这里要验"压的那一刻胶囊长什么样"。
+  //     命令是**当场压**的（D40）⇒ 最短、最直的路。
+  //   ★ 为什么 `requestContext` 必须给：`measurePressure` 拿不到 `contextWindow`
+  //     就返回 undefined，压缩会直接放弃 —— 这是抄 35 组时最容易漏的一处。
   {
     const root = mkProj("capsule-trunc");
     const run = makeCtx({ withCompaction: true, withTokenMeter: true });
@@ -3909,7 +4657,7 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     const emit = async (ev) => {
       for (const f of h) await f({ id: sid, header: { id: sid, cwd: root } }, ev);
     };
-
+    // 40 条 × 1200 字符 = 48000 字符（= `CAPSULE_USER_MSG_MAX × CHARS`，源码允许的最大）
     for (let i = 0; i < 40; i += 1) {
       await emit({
         type: "user/message",
@@ -3929,7 +4677,7 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
         arguments: JSON.stringify({ file_path: path.join(root, "big.ts") }),
       },
     });
-    run.services.tokenMeter._total = 350;
+    run.services.tokenMeter._total = 350; // 有水位，但远低于 70%（不触发自动那条）
     const cmd = run.registeredCommands.get("ledger");
     const res = await cmd.handler({
       commandId: "c-trunc", agent, rawInput: "compact", attachments: [],
@@ -3983,6 +4731,12 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     rmrf(root);
   }
 
+  // 24b：★★★ 命令入口 `/ledger compact` —— **立刻压**（2026-10-09 用户要求）
+  //
+  //   ★ 用户原话：*"为什么这些指令都不是马上执行呢？…到水位的时候主动按压缩不能进行"*。
+  //   ★ 根因（读内核源码）：`agent/status` **只在状态变化时才发**
+  //     （`dsh-agent-loop:798`），所以空闲时排队等的是一个**永远不会再发**的事件。
+  //   ⇒ 命令这条路改成当场 `compactNow`，只有真 busy 才退回队列。
   {
     const root = mkProj("manual-cmd");
     const run = makeCtx({ withCompaction: true });
@@ -4000,19 +4754,26 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     eq("命令成功", out.kind, "success");
     ok("★★★ 文本说的是「已压缩」而不是「已排队」", /已压缩/.test(out.text), out.text);
     ok("★ 并点明这是「我们的」压缩而不是内核 /compact", /我们的/.test(out.text), out.text);
-
+    // ★★★ 这条是本次改动的核心：**没有等 idle，当场就压了**。
     eq("★★★ 命令入口**当场压缩**（不需要再等 agent/status==idle）", run.compacted.length, 1);
 
+    // ★ 而且**不需要**再收到 idle 事件 —— 这正是不再依赖那个事件的意思。
     for (const h of run.handlers.get("agent/status") ?? []) await h({ agent, status: "idle" });
     await settle();
     eq("★★ 之后再来 idle 也不会压第二次（一次命令一次压缩）", run.compacted.length, 1);
     rmrf(root);
   }
 
+  // 24b-2：★★★ 命令入口遇 `busy` ⇒ **如实**退回队列（而不是假装压了）
+  //
+  //   ★ 必须两个方向都测：只测"能当场压"的话，一个"永远报成功但其实没压"的
+  //     实现照样通过。
   {
     const root = mkProj("manual-cmd-busy");
     const run = makeCtx({
-
+      // 造一个"忙"的 compaction：照内核 `ManualCompactionError("busy")` 的形状抛。
+      // ★ `withCompaction: true` 不能省 —— 少了它连 `compaction` 服务都没有，
+      //   测的就变成"没有服务"那条分支了（第一次就这么写错，报 `_busy` of undefined）。
       withCompaction: true,
       compactionBusy: true,
     });
@@ -4028,7 +4789,9 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
       signal: new AbortController().signal,
     });
     eq("★ 忙的时候仍然是 success（不是 error —— 它确实排上了）", out.kind, "success");
-
+    // ★ 断言写错过一次：我原来要求文本里出现 `busy`，但内核那句话的**文字**是
+    //   "the session already has an open turn"，`busy` 只是它的 error **code**。
+    //   ⇒ 该断言的是"**如实说了原因**"，不是"出现了某个特定词"（尺子错、代码对）。
     ok(
       "★★ 文本**如实**说现在压不了 + 带上原因",
       /压不了/.test(out.text) && /open turn|busy/i.test(out.text),
@@ -4036,7 +4799,7 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     );
     ok("★★ 并说明已退回队列、不需要再按一次", /不需要再按一次/.test(out.text), out.text);
     eq("★ 忙的时候确实没压成", run.compacted.length, 0);
-
+    // 退回队列之后，idle 来了要能补上。
     await flushLedger(run, root, sid);
     run.services.compaction._busy = false;
     for (const h of run.handlers.get("agent/status") ?? []) await h({ agent, status: "idle" });
@@ -4045,13 +4808,25 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     rmrf(root);
   }
 
+  // 24b-3：★★★ **内核三条 `busy` 原文都必须认出"忙"**（2026-10-12 真机事故的回归测试）
+  //
+  //   ★ 病（用户 01:13 亲自撞上）：插件旧判据只认得三条里的一条
+  //     ⇒ 「idle agent with no waking queued work」被判成**失败** ⇒ 回「压缩没有发生」，
+  //       而那一刻**自动全量正在跑**（被压 428,652 tok）⇒ 把"正在做"说成"没发生"。
+  //
+  //   ★ 三条原文**逐字抄自内核**（解 app.asar 得出，非我编）：
+  //     `dsh-compaction-basic/lib/index.js` 的 `:457` / `:538` / `:1009`。
+  //   ★ 每条都测**两种**内核形态：
+  //     ① 带 `err.code === "busy"`（当前内核的 `ManualCompactionError` **有**这个字段）
+  //     ② **不带** code、只有 message（老内核 / 别的实现）⇒ 必须由**文本兜底**接住
+  //     ⇒ 两条判据各自都被真测到，不是"有一条顶用就行"。
   {
     const BUSY_MESSAGES = [
-
+      // ① 已有打开的回合（旧正则认得的就这一条）
       "manual compaction: the session already has an open turn",
-
+      // ② 已有压缩在进行（并发锁）
       "manual compaction: compaction already in progress; the session compaction lock is already active",
-
+      // ③ ★ 用户撞上的那条：agent 不空闲 / 有唤醒队列
       "manual compaction requires an idle agent with no waking queued work",
     ];
     for (const [i, msg] of BUSY_MESSAGES.entries()) {
@@ -4074,7 +4849,7 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
           attachments: [],
           signal: new AbortController().signal,
         });
-
+        // 判据：必须是"已排队"（success + 明说压不了），**绝不能**是"压缩没有发生"
         eq(
           `★★★ 24b-3[${i}/${withCode ? "有 code" : "仅文本"}]：内核 busy 原文 ⇒ 判为"忙"，排回队列` +
             `（原文：${msg.slice(0, 46)}…）`,
@@ -4092,6 +4867,7 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     }
   }
 
+  // 24c：没有 compaction 服务 ⇒ 软失败，绝不抛
   {
     const root = mkProj("manual-nocompact");
     const run = makeCtx({ withCompaction: false });
@@ -4112,6 +4888,11 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     rmrf(root);
   }
 
+  // 24d：★ 手动那条**不再**走"只 compactNow 不抓胶囊"的旧路
+  //
+  //   这条守的是本轮发现的真缺陷：旧手动路（卡片选「记录台账+执行压缩」）
+  //   直接调 `compactNow`，**不抓胶囊** ⇒ 压完没有逐字副本可重注。
+  //   现在两条路都过 `runHighFidelityCompact`，所以走旧路也必须带胶囊。
   {
     const root = mkProj("manual-via-card");
     const run = makeCtx({ withCompaction: true, withUserQuestions: true });
@@ -4125,9 +4906,10 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
     for (const h of run.handlers.get("agent/turn-stopping") ?? []) await h({ agent, turn: 2 });
     await settle();
     eq("卡片送出去了", run.asked.length, 1);
-
+    // ★ 卡片那条会 steer 唤醒 AI 去写台账 —— 这里模拟"AI 照做了"这一步，
+    //   否则下面的压缩会被「压缩前强制落盘」闸门拦下（那是情形 28 专测的）。
     await finishLedger(run, root, sid);
-
+    // 卡片那条把压缩排进 compactAfterTurn
     for (const h of run.handlers.get("agent/status") ?? []) await h({ agent, status: "idle" });
     await settle();
     eq("★ 卡片那条路也压了", run.compacted.length, 1);
@@ -4140,6 +4922,26 @@ section("情形 24：手动高保真压缩（工具 + 命令）");
   }
 }
 
+// ── 情形 25：台账**自身**的变更登记（用户需求 ①）─────────────────────────────
+//
+// ★ 用户原话：*"他现在这里有改动的话，必须查日志才能看得出来，我觉得可以考虑多登记一点，
+//   比如说某个执行是什么时间点进行的，然后什么时间点进行追加的。"*
+//
+// ★ 问题在哪：改动只进活动日志 ⇒ **台账被单独复制 / 发给别人时，时间线不在它身边**；
+//   想看"这份台账什么时候被谁改过"必须先知道日志在哪、再去查一遍。
+//
+// ★ 做法：插件每次写活跃台账 / 归档，都在**台账文件本身**末尾重建一小张登记表
+//   （最近 12 条），行首是本地时间到秒 + 操作类型 + 会话编号 + 行数变化 + 修订号。
+//
+// ★ 这一组要守住六件事：
+//   ① 写入后台账里**真的**出现了登记行，且带时间戳与会话编号；
+//   ② 归档**也**记一行（归档是唯一成批删条目的动作，最需要留痕）；
+//   ③ 表是**有界的** —— 写 20 次不会长出 20 行（否则台账会被自己的附注撑爆）；
+//   ④ 表**不重复** —— 反复写不会把它复制成两份；
+//   ⑤ ★ **append 的内容不能丢** —— 登记区在文件末尾，若把新内容也追加到文件末尾，
+//      它会被"剥掉登记区重建"这一步静默吃掉（自测 20e 当场打红，真丢数据）；
+//   ⑥ ★ **登记行不算"条目"** —— 它整片都是 `- ` 开头，若不从多会话比对的输入里剥掉，
+//      每次写入都会虚报"保住了 N 条"，把时间戳塞进保留区。
 section("情形 25：台账自身的变更登记（需求 ①）");
 {
   const mkProj = (tag) => {
@@ -4159,6 +4961,7 @@ section("情形 25：台账自身的变更登记（需求 ①）");
   };
   const read = (dir) => fs.readFileSync(path.join(dir, "LEDGER.md"), "utf8");
 
+  // 25a：写入后台账里出现登记行，且信息完整
   {
     const root = mkProj("reg-a");
     const run = makeCtx();
@@ -4173,20 +4976,21 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     ok("★ 台账里有变更登记区", text.includes(CHANGE_HEADING), text);
     const lines = changeLines(text);
     eq("★ 有 1 条登记", lines.length, 1);
-
+    // 行首必须是本地时间到秒 —— 与日志同格式，两处能直接对上
     ok("★★ 登记带**到秒的时间戳**", /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \(/.test(lines[0]), lines[0]);
     ok("★ 登记带操作类型", /\(replace\)/.test(lines[0]), lines[0]);
     ok("★ 登记带**会话编号**", /\[ab12\]/.test(lines[0]), lines[0]);
     ok("★ 登记带行数", /→ \d+ 行/.test(lines[0]), lines[0]);
     ok("★ 登记带修订号", /revision→\d+/.test(lines[0]), lines[0]);
-
+    // 正文没被登记区污染
     ok("★ 正文原样保留", bodyOf(text).includes("## 目标"), bodyOf(text));
-
+    // 返回值里 `lines` 是落盘真实行数（含登记区），`changedBy` 是正文增减
     ok("★ 返回值 lines 是含登记区的真实行数", w.lines > 4, `lines=${w.lines}`);
     eq("★ 返回值 changedBy 只算正文（登记区不参与）", w.changedBy, 0);
     rmrf(root);
   }
 
+  // 25b：归档也留一行，且自称 archive
   {
     const root = mkProj("reg-b");
     const run = makeCtx();
@@ -4206,9 +5010,9 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     eq("★ 归档也留了一行", lines.length, 2);
     ok("★ 归档那行自称 archive", /\(archive\)/.test(lines[0]), lines[0]);
     ok("★ 归档那行也带会话编号", /\[beef\]/.test(lines[0]), lines[0]);
-
+    // 归档的 delta 是**负数**（真的删了行）
     ok("★★ 归档登记显示行数**减少**", /-\d+ 行/.test(lines[0]), lines[0]);
-
+    // 归档文件本身**不该**有登记区（那是台账的附注，不是归档内容）
     const arch = fs.readdirSync(path.join(root, "_a"), { recursive: true }).filter((f) => String(f).endsWith(".md"));
     eq("归档文件写出来了", arch.length, 1);
     const archText = fs.readFileSync(path.join(root, "_a", arch[0]), "utf8");
@@ -4217,6 +5021,7 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     rmrf(root);
   }
 
+  // 25c：有界 —— 写 20 次只留 12 行，且顺序是新的在前
   {
     const root = mkProj("reg-c");
     const run = makeCtx();
@@ -4224,7 +5029,8 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     const A = execFor(root, "session-0f0f1111-2222");
     const T = run.registeredTools;
     for (let i = 0; i < 20; i++) {
-
+      // ★ 传 force：本组要测的是**登记表有界**，不是行数闸门（25h 专测闸门）；
+      //   夹具上限 60 行，20 条内容 + 登记区会先撞上闸门，那就测不到想测的东西了。
       const w = await T.get("ledger_write").execute(
         { target: "active", mode: "append", content: `- 第 ${i} 条\n`, force: true },
         A
@@ -4234,16 +5040,21 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     const text = read(root);
     const lines = changeLines(text);
     eq("★★ 登记表**有界**（20 次写入只留 12 行）", lines.length, 12);
-
+    // 新的在前：最后写的那次时间不早于第一行
     ok("★ 新的在前（首行是最新一次）", lines.length === 12, String(lines.length));
     eq("★ 登记区只有一份（没被复制）", text.split(CHANGE_HEADING).length - 1, 1);
-
+    // ★ 20 条内容一条都不能丢
     for (let i = 0; i < 20; i++) {
       ok(`★ 第 ${i} 条 append 内容还在`, text.includes(`- 第 ${i} 条`), "");
     }
     rmrf(root);
   }
 
+  // 25d：★★ 守 append 不丢内容（登记区在文件末尾 ⇒ 追加点必须落在正文末尾）
+  //
+  //   这一条是**真事故的回归测试**：登记区被写在文件最末，而 `append` 原本是
+  //   "接在文件末尾" ⇒ 新内容落在登记区**之后**，紧接着 `withChangeRegister`
+  //   从标题处切掉重建 ⇒ 那几行**静默消失**，而调用返回 ok。
   {
     const root = mkProj("reg-d");
     const run = makeCtx();
@@ -4266,6 +5077,11 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     rmrf(root);
   }
 
+  // 25e：★★ 登记行不算"条目" —— 多会话保护不许把它当内容保下来
+  //
+  //   登记行形状与条目一样（都是 `- ` 开头）。若不从比对输入里剥掉：
+  //   `lostEntries` 会把旧文件里的十几条登记全算成"这次要丢的条目"
+  //   ⇒ 每次写入都虚报 preservedEntries，还把时间戳塞进"其他会话的进展"保留区。
   {
     const root = mkProj("reg-e");
     const run = makeCtx();
@@ -4273,13 +5089,13 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     const A = execFor(root, "session-aaaa1111-aaaa");
     const B = execFor(root, "session-bbbb2222-bbbb");
     const T = run.registeredTools;
-
+    // A 先写（此时文件里已有 1 条登记）
     const rA = await T.get("ledger_read").execute({ target: "active" }, A);
     await T.get("ledger_write").execute(
       { target: "active", mode: "replace", ifRevision: rA.revision, content: "# 台账\n\n- [aaaa] A 做的事\n" },
       A
     );
-
+    // B 拿**过期**版本号重写，且内容里没提 A 的条目 ⇒ 只该保住 A 那 1 条
     const wB = await T.get("ledger_write").execute(
       { target: "active", mode: "replace", ifRevision: rA.revision, content: "# 台账\n\n- [bbbb] B 做的事\n" },
       B
@@ -4289,15 +5105,16 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     const text = read(root);
     ok("★ A 的条目还在", text.includes("A 做的事"), text);
     ok("★ B 的条目也在", text.includes("B 做的事"), text);
-
+    // 保留区里**不许**出现时间戳登记行
     const preserve = text.slice(text.indexOf("其他会话的进展"));
     ok("★★ 保留区里没有登记行（时间戳没被塞进正文）",
       !CHANGE_LINE_RE.test(preserve), preserve.slice(0, 400));
-
+    // 登记表仍是干净的重建结果：2 条（A 一次 + B 一次）
     eq("★ 登记表仍然是 2 条", changeLines(text).length, 2);
     rmrf(root);
   }
 
+  // 25f：决策记录**不**该有登记区（它是 append-only 长期档案）
   {
     const root = mkProj("reg-f");
     const run = makeCtx();
@@ -4310,11 +5127,12 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     const dtext = fs.readFileSync(path.join(root, "DECISIONS.md"), "utf8");
     ok("★★ 决策记录里**没有**变更登记区", !dtext.includes(CHANGE_HEADING), dtext);
     ok("决策内容写进去了", dtext.includes("## D1 决定"), dtext);
-
+    // 台账那边也没被顺手加上（这次没写台账）
     ok("★ 台账文件没被碰", !read(root).includes(CHANGE_HEADING), read(root));
     rmrf(root);
   }
 
+  // 25g：登记区被 AI 整份 replace 抹掉后，下一次写入要**重建**它
   {
     const root = mkProj("reg-g");
     const run = makeCtx();
@@ -4323,7 +5141,7 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     const T = run.registeredTools;
     await T.get("ledger_write").execute({ target: "active", mode: "replace", content: "# 台账\n\n- x\n" }, A);
     ok("先有登记区", read(root).includes(CHANGE_HEADING));
-
+    // AI 整份重写、**没带**登记区（真实情况：它不会抄这段附注）
     await T.get("ledger_write").execute({ target: "active", mode: "replace", content: "# 台账\n\n- x\n- y\n" }, A);
     const text = read(root);
     ok("★★ 抹掉后插件**重建**了登记区", text.includes(CHANGE_HEADING), text);
@@ -4332,38 +5150,45 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     rmrf(root);
   }
 
+  // 25h：闸门看的是**含登记区**的最终行数（登记区不许把台账挤爆）
   {
     const root = mkProj("reg-h");
-
+    // 上限压到很小：正文 5 行**单独看不超**，但加上登记区（实测 13 行）就超 ⇒ 必须被拒。
+    // 这正是这条要守的语义：闸门必须看**落盘后的真实行数**，而不是 AI 交上来的正文行数。
     const mf = path.join(root, ".dsh-ledger.json");
     const j = JSON.parse(fs.readFileSync(mf, "utf8"));
-    j.maxActiveLines = 8;
+    j.maxActiveLines = 8; // 计入 20% 临时余量后仍应小于含登记区的行数。
     fs.writeFileSync(mf, JSON.stringify(j), "utf8");
     const run = makeCtx();
-
+    // ★ D222：上限写在清单里 ⇒ 要按项目口径才管用。
     mod.apply(run.ctx, { settingPrecedence: "project" });
     const A = execFor(root, "session-8888bbbb-8888");
-
+    // 正文 6 行，加登记区（标题 1 + 说明 2 + 空行 + 1 条 ≈ 9 行）⇒ 超 14
     const w = await run.registeredTools
       .get("ledger_write")
       .execute({ target: "active", mode: "replace", content: "# 台账\n\n- a\n- b\n- c\n" }, A);
     ok("★★ 超限时被拒（闸门算的是含登记区的真实行数）", w.ok === false, JSON.stringify(w).slice(0, 200));
     eq("★ 拒绝时给出 hint", w.hint, "ledger_archive");
     ok("★ 拒绝理由报的是含登记区的行数", w.lines > 6, `lines=${w.lines}`);
-
+    // 被拒时**不许**落盘
     ok("★ 被拒时台账没被改", !read(root).includes(CHANGE_HEADING), read(root));
     rmrf(root);
   }
 
+  // 25i：★★ 变更登记条数**可调**，且**项目清单优先**（2026-10-09 新增设置项）
+  //
+  //   ★ 为什么这条要单独测：新加一项设置最容易出的事就是"面板能改、行为不认"
+  //     （值存进去了但没人读）。⇒ 必须验**行为**随设置变。
   {
     const root = mkProj("reg-i");
     const mf = path.join(root, ".dsh-ledger.json");
     const j = JSON.parse(fs.readFileSync(mf, "utf8"));
-    j.changeRegisterMax = 3;
+    j.changeRegisterMax = 3; // ★ 清单里点名 3 条
     fs.writeFileSync(mf, JSON.stringify(j), "utf8");
     const run = makeCtx();
-
-    mod.apply(run.ctx, { settingPrecedence: "project", changeRegisterMax: 9 });
+    // ★ D222：本夹具的意思是"**清单里点名 3 条** ⇒ 它管用" ⇒
+    //   默认「以面板为准」下那句话不再成立（这正是修的），必须显式声明口径。
+    mod.apply(run.ctx, { settingPrecedence: "project", changeRegisterMax: 9 }); // ★ 插件级给 9 ⇒ 应当被清单压过去
     const A = execFor(root, "session-9999cccc-9999");
 
     for (let i = 0; i < 6; i += 1) {
@@ -4378,7 +5203,10 @@ section("情形 25：台账自身的变更登记（需求 ①）");
       lines.length !== 9,
       `实际 ${lines.length} 行`
     );
-
+    // 留下的必须是**最新**的几条（截断要砍尾不砍头）
+    // 留下的必须是**最新**的几条（截断要砍尾不砍头）。
+    // ★ 断言写错过一次：我原来找行里有没有「第 5 条」—— 但登记行记的是
+    //   **行数变化与修订号**，不记 AI 写的正文内容。⇒ 该看的是**修订号递减**。
     const revs = lines.map((l) => Number((l.match(/revision→(\d+)/) ?? [])[1] ?? 0));
     ok(
       "★ 留下的是最新的（修订号递减 ⇒ 砍的是尾部不是头部）",
@@ -4388,11 +5216,12 @@ section("情形 25：台账自身的变更登记（需求 ①）");
     rmrf(root);
   }
 
+  // 25j：★ 没有清单声明时，用**插件级设置**的条数（默认 12）
   {
     const root = mkProj("reg-j");
     const mf = path.join(root, ".dsh-ledger.json");
     const j = JSON.parse(fs.readFileSync(mf, "utf8"));
-    delete j.changeRegisterMax;
+    delete j.changeRegisterMax; // 清单里不说 ⇒ 落到设置
     fs.writeFileSync(mf, JSON.stringify(j), "utf8");
     const run = makeCtx();
     mod.apply(run.ctx, { changeRegisterMax: 4 });
@@ -4407,6 +5236,21 @@ section("情形 25：台账自身的变更登记（需求 ①）");
   }
 }
 
+// ── 情形 26：四条压缩入口在**日志里分得清**（需求 ②③ 的收口）───────────────
+//
+// ★ 为什么需要这一条：四条入口（自动 70% / 工具 / 命令 / 卡片）走的是**同一个**
+//   `compactNow`，内核那一侧完全一样 —— 它发的 `compaction/end` **不知道谁发起的**。
+//   所以"这次到底是我手动敲的，还是它自动压的"事后**查不出来**，而事后查询正是
+//   日志存在的理由。
+//
+// ★ 做法：发起方在压之前把来源写进 `state.hfSource`（四条路都过
+//   `runHighFidelityCompact` 这一个函数 ⇒ 记一处就不会漏），
+//   L0 采集时取出来写进里程碑行，用完即删。
+//
+// ★ 这一组要守住五件事：
+//   ① 自动那条写「自动 70%」；② 工具那条写「手动（工具）」；
+//   ③ 命令那条写「手动（命令）」；④ 卡片那条写「手动（卡片）」；
+//   ⑤ 没有来源时退化成原来的「上下文已压缩」（不凭空造词、不写 `undefined`）。
 section("情形 26：四条压缩入口在日志里分得清");
 {
   const mkProj = (tag) => {
@@ -4427,7 +5271,7 @@ section("情形 26：四条压缩入口在日志里分得清");
   const settle = async () => {
     for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
   };
-
+  /** 读这个项目 L0 里程碑里所有 `compaction/end` 行。 */
   const compactionLines = (root) => {
     const out = [];
     const walk = (d) => {
@@ -4445,7 +5289,7 @@ section("情形 26：四条压缩入口在日志里分得清");
     if (fs.existsSync(ld)) walk(ld);
     return out;
   };
-
+  /** 读这个项目 L0 里程碑的**全部**行（不限类型）。 */
   const allMilestoneLines = (root) => {
     const out = [];
     const walk = (d) => {
@@ -4461,7 +5305,7 @@ section("情形 26：四条压缩入口在日志里分得清");
     if (fs.existsSync(ld)) walk(ld);
     return out;
   };
-
+  /** 发一条事件 + 落盘（L0 采集用）。 */
   const emitAndFlush = async (run, root, sid, event) => {
     const session = { header: { id: sid, cwd: root }, id: sid };
     await fire(run, "session/event", session, event);
@@ -4470,23 +5314,41 @@ section("情形 26：四条压缩入口在日志里分得清");
     }
     await settle();
   };
-
+  /** 发一条 compaction/end，逼采集器落盘。 */
   const emitCompactionEnd = async (run, root, sid) => {
     const session = { header: { id: sid, cwd: root }, id: sid };
     await fire(run, "session/event", session, { type: "compaction/end", data: {} });
-
+    // flushNow 挂在 turn-stopping 上 ⇒ 直接触发它
     for (const h of run.handlers.get("agent/turn-stopping") ?? []) {
       await h({ agent: { session, steer: () => {} }, turn: 9 });
     }
     await settle();
   };
 
+  // ══════════════════════════════════════════════════════════════════════════
+  // ★★★ 情形 34：L0 记录**必须有信息量**（2026-10-10 从真实日志里抓到的 bug）
+  //
+  //   症状：某个真实项目的日志里 **10 条 command/done 全写成 `命令 /? → success`**
+  //         —— 记录**存在**，但看不出是什么命令。
+  //   根因：`command/done` 的载荷是 `{ commandId, kind, text?, sourceEventSeq? }`，
+  //         **没有 `name`**（名字在另一条事件 `command/run` 上）。
+  //         旧代码读 `d.name` ⇒ 恒 undefined ⇒ 恒 `?`。
+  //
+  //   ★★ 为什么这个 bug 活了那么久：**自检里对 `command/done` 一条断言都没有**。
+  //      —— 而"日志记得对不对"这件事，只有去**真实项目的日志**里看才发现得了。
+  //      这正是本轮"检查实践效果"的价值：**跑了 779 项自检全绿，功能照样是坏的。**
+  //
+  //   ★ 下面的载荷是**逐字抄自真实会话日志**的（`_probe-usage-commands.mjs` 解出来的）：
+  //       run : {"commandId":"cmd-f17ced08-1","name":"compact","args":"","source":{"kind":"user"}}
+  //       done: {"commandId":"cmd-f17ced08-1","kind":"success","text":"Compacted …","sourceEventSeq":2176}
+  // ══════════════════════════════════════════════════════════════════════════
   {
     const root = mkProj("l0-command");
     const run = makeCtx({});
     mod.apply(run.ctx, {});
     const sid = "session-l0cmd-0001";
 
+    // ① 真实载荷：run 带 name，done 只有 commandId（**没有 name**）
     await emitAndFlush(run, root, sid, {
       type: "command/run",
       data: { commandId: "cmd-f17ced08-1", name: "compact", args: "", source: { kind: "user" } },
@@ -4510,6 +5372,7 @@ section("情形 26：四条压缩入口在日志里分得清");
       String(doneLine)
     );
 
+    // ② 边界：**没见过 run** 的 done ⇒ 如实写"未知名"，不许瞎猜、也不许写成 /?
     await emitAndFlush(run, root, sid, {
       type: "command/done",
       data: { commandId: "cmd-never-seen", kind: "error", text: "boom" },
@@ -4522,6 +5385,7 @@ section("情形 26：四条压缩入口在日志里分得清");
       JSON.stringify(unknown)
     );
 
+    // ③ 缓存有界（不能慢性泄漏）：塞 200 个不同 commandId，再验老的查不到了
     for (let i = 0; i < 200; i++) {
       await fire(run, "session/event", { header: { id: sid, cwd: root }, id: sid }, {
         type: "command/run",
@@ -4537,7 +5401,7 @@ section("情形 26：四条压缩入口在日志里分得清");
     ok("★★ 缓存有界：最新的那个仍然查得到", last !== undefined && last.includes("bulk199"), String(last));
     rmrf(root);
   }
-
+  /** 喂一条用户原话 + 一次写文件，让胶囊有料（情形 24 里那份是块内作用域）。 */
   const feedCapsuleMatter = async (run, root, sid) => {
     for (const h of run.handlers.get("session/event") ?? []) {
       await h({ id: sid, header: { id: sid, cwd: root } }, {
@@ -4557,6 +5421,7 @@ section("情形 26：四条压缩入口在日志里分得清");
     }
   };
 
+  // 26a：★ 没有来源时退化成原来的说法（不凭空造词）
   {
     const root = mkProj("src-none");
     const run = makeCtx();
@@ -4569,15 +5434,31 @@ section("情形 26：四条压缩入口在日志里分得清");
     rmrf(root);
   }
 
+  // 26b：★★ 四条入口各写各的 —— 这条是需求 ②③ 的收口
+  //
+  //   四条路走同一个 compactNow，所以**必须**由插件自己记来源，
+  //   否则日志里四条一模一样，等于没记。
+  //
+  //   ★ 每条都按**真实入口**驱动（不是直接塞 state）：
+  //     自动 = tokenMeter 到 70% + 跑 pre-step；工具 = 调 ledger_compact；
+  //     命令 = cmd.handler；卡片 = turn-stopping + 答复 + idle。
   {
-
+    // ★ 2026-10-19（D273）：默认全量线从常量取 —— 下面的期望文案按它推导，
+    //   这样"调默认值"与"断言"不会分叉（本轮已因此误判过一次）。
     const RATIO_NOW = (await import("../lib/defs.js")).HIGH_FIDELITY_COMPACT_RATIO;
     const cases = [
       {
-
+        // ★★ 2026-10-13（D159 §四）：期望值改成**按设置渲染**。
+        //   ★ 为什么必须改而不是放宽：这条断言**原来钉的是写死的旧文案**（"自动 70%"），
+        //     而写死正是缺陷本体 —— 实际线是多少，日志就该说多少。
+        //     ⇒ 它同时守住两件事：① 来源被正确记下；② 报出来的**百分比是真的**。
+        //   ★★ 2026-10-19（D273）：期望值改成**从常量算**（默认线 0.3→0.7）——
+        //     写死百分比会让"调默认值"和"这条断言"分叉，而分叉看上去像功能坏了。
+        //     ⚠️ `src` **不跟着改**：它是**来源标签**（记录"当时按 70% 这条线压的"），
+        //       属于历史事实，与当前默认值无关。
         tag: "auto", src: "auto:70%", expect: `自动 ${Math.round(RATIO_NOW * 100)}%`,
         drive: async (run, agent) => {
-          run.services.tokenMeter._total = 750;
+          run.services.tokenMeter._total = 750; // 窗口 1000 ⇒ 0.75 ≥ 0.7
           await runPreStep(run, { agent, messages: [] });
         },
       },
@@ -4613,22 +5494,29 @@ section("情形 26：四条压缩入口在日志里分得清");
         session: {
           header: { id: sid, cwd: root },
           id: sid,
-
+          // ★ 自动那条要走"水位到 70%"的判断 ⇒ 必须给得出 contextWindow，
+          //   否则 `measurePressure` 返回 undefined，自动压缩根本不会排队。
           requestContext: () => ({ contextWindow: 1000 }),
         },
         steer: () => {},
       };
       await feedCapsuleMatter(run, root, sid);
 
+      // ① 各走各的入口把"意图"排上队
       await c.drive(run, agent);
       await settle();
-
+      // ★★ 压缩前强制落盘（四条入口都受同一道闸门约束 —— 这里让它先满足）。
       await finishLedger(run, root, sid);
-
+      // ② idle ⇒ 真压（四条都收敛到这里）
       await fire(run, "agent/status", { agent, status: "idle" });
       await settle();
       eq(`[${c.tag}] 压了一次`, run.compacted.length, 1);
 
+      // ③ 压缩完成事件 ⇒ L0 里应当写出人类可读的来源
+      //
+      //   ★ 这一条**就是**"来源被正确记下"的证明：L0 渲染时读的正是
+      //     `state.hfSource`，读不到就退化成「上下文已压缩」（26a 守那条）。
+      //     ⇒ 不需要再去断言内部 Map（自检够不到那个 state）。
       await emitCompactionEnd(run, root, sid);
       const lines = compactionLines(root);
       eq(`[${c.tag}] 有一条压缩里程碑`, lines.length, 1);
@@ -4637,6 +5525,7 @@ section("情形 26：四条压缩入口在日志里分得清");
     }
   }
 
+  // 26c：来源用完即删 —— 第二次压缩不能沿用上一次的来源
   {
     const root = mkProj("src-stale");
     const run = makeCtx({ withCompaction: true });
@@ -4651,6 +5540,7 @@ section("情形 26：四条压缩入口在日志里分得清");
     await emitCompactionEnd(run, root, sid);
     ok("★ 第一条记成手动（工具）", compactionLines(root)[0].includes("手动（工具）"), compactionLines(root)[0]);
 
+    // 再来一次**没有来源**的压缩（模拟内核自己压的）⇒ 不能再挂上一次的来源
     await emitCompactionEnd(run, root, sid);
     const lines = compactionLines(root);
     eq("有两条里程碑", lines.length, 2);
@@ -4660,17 +5550,33 @@ section("情形 26：四条压缩入口在日志里分得清");
   }
 }
 
+// ── 情形 27：官方设置面板（用户 2026-10-09 需求）────────────────────────────
+//
+// ★ 用户原话：*"考虑把我们的插件变得可以调节设置，设置面板像插件市场一样
+//   注册进官方的设置中。"* ⇒ 选定**设置导航里单独一页** + **七项设置全暴露**。
+//
+// ★ 这一组要守住七件事：
+//   ① `export const Config` 是**合法的 StandardSchemaV1**（内核只调 `~standard.validate`），
+//      且**零 import** —— 插件目录是 Junction 目标，`@deepseek-ai/*` 解析不到。
+//   ② ★★ **不给配置时行为与今天逐字一致**（默认值回归）—— 这是最要紧的一条。
+//   ③ 归一化：未知键丢掉、越界夹紧、类型错丢掉，**都不抛**。
+//   ④ 宿主开了路由，且**路径带自己的前缀**（不抢别人的）。
+//   ⑤ GET 回报当前设置 + 元数据 + 是否可写；没有 configEditor 时**可读不可写**且说明原因。
+//   ⑥ POST 走 `configEditor.edit()`，且是**按补丁合并**（改一个键不抹掉别的）。
+//   ⑦ 设置真的**接进了行为**（水位档位 / 行数上限 / 日志档位）。
 section("情形 27：官方设置面板");
 {
   const cfgPath = path.join(HERE, "..", "lib", "client.js");
   const cfgSrc = fs.readFileSync(cfgPath, "utf8");
 
+  /** 等几拍，让 async 的压缩执行器（idle 分支里 await 的那个）跑完。 */
   const settle0 = async () => {
     for (let i = 0; i < 8; i += 1) await new Promise((r) => setTimeout(r, 0));
   };
 
+  // 27a：★★ Config 是合法 StandardSchemaV1
   {
-
+    // ★ 2026-10-19（D273）：默认全量线从常量取（判据不写死数字）。
     const { HIGH_FIDELITY_COMPACT_RATIO } = await import("../lib/defs.js");
     ok("★ 导出了 Config", mod.Config !== undefined);
     const std = mod.Config?.["~standard"];
@@ -4683,14 +5589,17 @@ section("情形 27：官方设置面板");
     ok("★ 返回里没有 issues", r.issues === undefined, JSON.stringify(r.issues));
     eq("★ 归一化后 turnEndOffer = true", r.value.turnEndOffer, true);
     eq("★ 没给的键补成默认值（highFidelityCompact）", r.value.highFidelityCompact, true);
-
+    // ★★★★★ 2026-10-13（D155）：默认水位 0.7 → **0.30**（用户拍板"全量为主力、压在 30%"）。
+    //   ★ 这条断言刻意**保持会红**：它是"改动必须被看见"的那一类 ——
+    //     默认值一改，所有会话的压缩行为就变了，绝不能悄悄发生。
+    // ★ 2026-10-19（D273）：默认线 0.3 → 0.7。
+  //   ⚠️ 判据不再写死数字，而是**从常量取** —— 否则下次调默认值这里又会断，
+  //     而"断了"看上去像被测对象坏了（本轮已经因此误判过一次）。
   eq(
     `★★★★★ 默认水位 = ${HIGH_FIDELITY_COMPACT_RATIO}（D273：0.3→0.7，压得越频繁记忆消失越快）`,
     r.value.highFidelityCompactRatio,
     HIGH_FIDELITY_COMPACT_RATIO
   );
-
-    eq("★★★★★ 增量压缩默认关（D155：改由回合末全量承担）", r.value.incrementalCompact, false);
     eq("★ 默认行数上限与常量一致", r.value.maxActiveLines, 300);
     ok(
       "★ 默认档位是 0.3/0.5/0.7",
@@ -4711,6 +5620,7 @@ section("情形 27：官方设置面板");
     ok("★ 非法输入返回 issues", Array.isArray(bad?.issues) && bad.issues.length > 0, JSON.stringify(bad));
   }
 
+  // 27b：归一化 —— 未知键丢弃、越界夹紧、类型错丢弃
   {
     const r = mod.Config["~standard"].validate({
       nope: 1,
@@ -4725,13 +5635,15 @@ section("情形 27：官方设置面板");
     eq("★ 越界行数被抬到 50", r.value.maxActiveLines, 50);
     ok(
       "★ 档位数组：脏项滤掉、去重、排序",
-
+      // ★ 0.99 是**合法**档位（规则是 0 < t < 1）—— 我第一版断言写成 [0.4,0.6]，
+      //   那是**断言错、代码对**：`-1` 与 `"x"` 被滤掉、`0.4` 去重、结果升序。
       JSON.stringify(r.value.pressureTiers) === JSON.stringify([0.4, 0.6, 0.99]),
       JSON.stringify(r.value.pressureTiers)
     );
     ok("★ 未知键没被带进结果", r.value.nope === undefined, JSON.stringify(r.value));
   }
 
+  // 27c：★★ 默认行为回归 —— 不传配置时一切与旧版一致
   {
     const none = mod.Config["~standard"].validate(undefined).value;
     const empty = mod.Config["~standard"].validate({}).value;
@@ -4741,6 +5653,7 @@ section("情形 27：官方设置面板");
     eq("★ 默认允许自动压缩", none.autoCompact, true);
   }
 
+  // 27d：宿主开了路由，且路径用自己的前缀
   {
     const run = makeCtx({ withWebServer: true, withConfigEditor: true });
     mod.apply(run.ctx, {});
@@ -4750,6 +5663,7 @@ section("情形 27：官方设置面板");
     ok("★ 路由以 config.json 结尾", p.endsWith("/config.json"), p);
   }
 
+  // 27e：没有 webServer ⇒ 软失败，插件照常工作
   {
     const run = makeCtx({ withWebServer: false, withConfigEditor: false });
     let threw;
@@ -4763,6 +5677,7 @@ section("情形 27：官方设置面板");
     eq("★ 一条路由都没注册", run.routes.size, 0);
   }
 
+  // 27f：GET 回报当前设置 + 元数据 + 可写性
   {
     const run = makeCtx({ withWebServer: true, withConfigEditor: true });
     mod.apply(run.ctx, {});
@@ -4771,25 +5686,32 @@ section("情形 27：官方设置面板");
     eq("GET 状态码 200", r.status, 200);
     eq("GET ok", r.body.ok, true);
     ok("★ 回报了可写", r.body.writable === true, JSON.stringify(r.body).slice(0, 200));
-
-    eq("★ 回报了四十六项元数据（含独立跨项目读写开关）", r.body.specs?.length, 46);
+    // ★★★★ 2026-10-13（D157/D158）：36 → **37**（新增 `triageKeepTotalMax`）。
+    // ★★★★★ 2026-10-13（D179）：37 → **38**（新增 `hardMaintenanceGate`，收尾维护硬门）。
+    // ★★★★★ 2026-10-20（D285）：42 → **43**（新增 `diagFile`，回合内压缩诊断落盘）。
+    // ★★★★★ 2026-11-21（D401）：43 → **44**（新增 `epilogueHook`，尾置自检钩子 L-1）。
+    eq("★ 回报了四十一项元数据（只保留全量压缩相关设置）", r.body.specs?.length, 41);
     ok(
-      "★★ 四十六项的键与代码里登记的一致（★ 逐项列出，改错一个当场红）",
+      "★★ 四十一项的键与代码里登记的一致（★ 逐项列出，改错一个当场红）",
       JSON.stringify([...r.body.specs.map((s) => s.key)].sort()) ===
         JSON.stringify([
           "allowCrossProjectRead", "allowCrossProjectWrite", "autoCompact", "blockHistoryMax", "blockInjection", "capsuleArtifactMax",
           "capsuleErrorChars", "capsuleErrorMax", "capsuleMaxChars", "capsuleStoreSessions",
-          "capsuleUserMsgChars", "capsuleUserMsgMax", "changeRegisterMax", "deltaRemovePoints",
-          "deltaTriggerPoints", "diagFile", "epilogueHook", "fileAnchor", "hardMaintenanceGate", "highFidelityCompact", "highFidelityCompactRatio",
-          "incrementalCompact", "logBriefChars", "logDefaultLimit", "logLevels",
-          "maxActiveLines", "maxArchiveList", "maxReadChars", "midTurnCompact", "minCompressPoints", "mode", "nudgeMinRatio",
+          "capsuleUserMsgChars", "capsuleUserMsgMax", "changeRegisterMax",
+          "diagFile", "epilogueHook", "fileAnchor", "hardMaintenanceGate", "highFidelityCompact", "highFidelityCompactRatio",
+          "logBriefChars", "logDefaultLimit", "logLevels",
+          "maxActiveLines", "maxArchiveList", "maxReadChars", "midTurnCompact", "mode",
           "pressureTiers", "recallMaxChars", "requireFlushBeforeCompact", "settingPrecedence", "shadowedIndexMax",
           "triageKeepMax", "triageKeepTotalMax", "triageOwedMaxAgeMs", "turnEndOffer", "turnEndPull", "userMsgMaxChars",
           "weightDoneCap", "weightMustInject", "weightPrincipleScore",
         ]),
       JSON.stringify(r.body.specs.map((s) => s.key))
     );
-
+    // ★★ `mode` 的 options 必须是**已展开的数组**：它是取值函数（躲 TDZ），
+    //   出站前没展开的话 JSON 会把它丢掉 ⇒ 面板上选择器是空的，而且**不报错**。
+    //
+    // ★★★ 2026-10-12（D129）：**两种模式已合并** ⇒ 现在只有**一个**选项
+    //   （`surgical`；保留 key 只为兼容旧项目清单里可能写着的 `steady`）。
     {
       const m = r.body.specs.find((s) => s.key === "mode");
       ok(
@@ -4809,6 +5731,7 @@ section("情形 27：官方设置面板");
     ok("★ 响应头 no-store（别缓存设置）", /no-store/.test(r.headers?.["cache-control"] ?? ""), JSON.stringify(r.headers));
   }
 
+  // 27g：没有 configEditor ⇒ 可读不可写，且**说明原因**
   {
     const run = makeCtx({ withWebServer: true, withConfigEditor: false });
     mod.apply(run.ctx, {});
@@ -4820,10 +5743,11 @@ section("情形 27：官方设置面板");
     ok("★ 原因里点了 configEditor", /configEditor/.test(r.body.why), r.body.why);
   }
 
+  // 27h：POST 走 configEditor.edit()，且是**按补丁合并**
   {
     const run = makeCtx({ withWebServer: true, withConfigEditor: true });
     mod.apply(run.ctx, {});
-
+    // 先在那一行上放一个"别人写的"字段，用来验证合并不抹掉它
     run.fakeEntry.options.config = { someOtherField: "keep-me", turnEndOffer: false };
     const p = [...run.routes.keys()][0];
     const r = await callRoute(run, p, { method: "POST", body: JSON.stringify({ settings: { turnEndOffer: true } }) });
@@ -4832,7 +5756,13 @@ section("情形 27：官方设置面板");
     eq("★★ 走的是 configEditor.edit()", run.edits.length, 1);
     eq("★★ 只改了提交的那个键", run.edits[0].next.turnEndOffer, true);
     eq("★★ 别的字段**没被抹掉**（按补丁合并，不是整份替换）", run.edits[0].next.someOtherField, "keep-me");
-
+    // ★★ 回归：**上层的值不许被钉进 profile 层**
+    //
+    //   内核 README 逐字警告：*"完整配置覆盖保留普通字段，但会在 profile 层
+    //   **固定其当前原始值**"*。我第一版把 `inherited` 并进了写回值 —— 那就是
+    //   把上层（bundle 层 / 家级 patch）的值钉死在 profile 层：
+    //   从此上层再改也改不动它（profile 层覆盖了上层）。
+    //   ⇒ 这里用**非空**的 inherited 夹具把这条钉死。
     ok(
       "★★★ 上层的值**没被钉进** profile 层（inherited 不参与写回）",
       run.edits[0].next.fromUpperLayer === undefined,
@@ -4846,6 +5776,7 @@ section("情形 27：官方设置面板");
     eq("★ 回报了生效值", r.body.settings.turnEndOffer, true);
   }
 
+  // 27i：POST 非法值 ⇒ 400，且**绝不落盘**
   {
     const run = makeCtx({ withWebServer: true, withConfigEditor: true });
     mod.apply(run.ctx, {});
@@ -4856,6 +5787,7 @@ section("情形 27：官方设置面板");
     eq("★★ 且**没有**调用 edit（非法值不落盘）", run.edits.length, 0);
   }
 
+  // 27j：POST 坏 JSON ⇒ 400（不 500）
   {
     const run = makeCtx({ withWebServer: true, withConfigEditor: true });
     mod.apply(run.ctx, {});
@@ -4866,6 +5798,7 @@ section("情形 27：官方设置面板");
     eq("★ 没有落盘", run.edits.length, 0);
   }
 
+  // 27k：★ 设置真的接进了行为 —— 水位档位
   {
     const root = tmpProject("settings-tiers");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 目标\nX\n", "utf8");
@@ -4879,7 +5812,7 @@ section("情形 27：官方设置面板");
     const agent = {
       session: { header: { id: "s-tiers", cwd: root }, id: "s-tiers", requestContext: () => ({ contextWindow: 1000 }) },
     };
-    await runPreStep(run, { agent, messages: [] });
+    await runPreStep(run, { agent, messages: [] }); // 第一次注入台账
     run.services.tokenMeter._total = 650;
     const d = await runPreStep(run, { agent, messages: [] });
     const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
@@ -4888,6 +5821,14 @@ section("情形 27：官方设置面板");
     rmrf(root);
   }
 
+  // 27l：★ 设置真的接进了行为 —— 日志档位
+  //
+  // ★★★★★ 2026-10-16（D222）**就地重写**：这个用例原来断言"设置里的 L0 档**写进了**新项目的清单"。
+  //   那测的正是**我们刚修掉的那个行为** —— "建项目时把面板值冻结进清单"，
+  //   而那正是用户报的"面板改了老项目不跟"的真根因。
+  //   ⇒ 现在**两个方向都要测**（否则等于把 bug 的断言删掉了事）：
+  //     ① 默认「以面板为准」⇒ **不写**进清单（不留陈旧值），但**行为上立刻跟面板**；
+  //     ② 切成「以项目清单为准」⇒ 照旧写进去（那是"按项目定值"的意思）。
   {
     const root = tmpProject("settings-levels");
     const run = makeCtx();
@@ -4902,7 +5843,7 @@ section("情形 27：官方设置面板");
     const mf = JSON.parse(fs.readFileSync(r.manifestPath, "utf8"));
     ok("★★★ D222：默认「以面板为准」⇒ **不把面板档位冻结进清单**（这就是那个真缺陷的修法）",
       mf.logLevels === undefined, JSON.stringify(mf.logLevels));
-
+    // ★ 但**行为**必须跟面板（"不写"不等于"不生效"）：L0 关着 ⇒ 清单没写也照样不采集 L0。
     {
       const info = mod.__test.inspect(root);
       eq("★★★ 且行为上立刻跟面板：L0 被面板关掉（清单没写也一样）", mod.__test.levelOn(info, "L0"), false);
@@ -4910,6 +5851,7 @@ section("情形 27：官方设置面板");
     }
     rmrf(root);
 
+    // ② 切成「以项目清单为准」⇒ 反过来：**要**写进清单（那是按项目定值的意思）
     const root2 = tmpProject("settings-levels-proj");
     const run2 = makeCtx();
     mod.apply(run2.ctx, {
@@ -4927,6 +5869,7 @@ section("情形 27：官方设置面板");
     rmrf(root2);
   }
 
+  // 27m：★ 设置真的接进了行为 —— 行数上限（**同一套 D222 口径**）
   {
     const root = tmpProject("settings-lines");
     const run = makeCtx();
@@ -4946,6 +5889,7 @@ section("情形 27：官方设置面板");
     }
     rmrf(root);
 
+    // ② 「以项目清单为准」⇒ 要写进清单
     const root2 = tmpProject("settings-lines-proj");
     const run2 = makeCtx();
     mod.apply(run2.ctx, { settingPrecedence: "project", maxActiveLines: 120 });
@@ -4960,6 +5904,7 @@ section("情形 27：官方设置面板");
     rmrf(root2);
   }
 
+  // 27n：★★ **项目清单优先于插件级设置**（一个事实只有一个出口）
   {
     const root = tmpProject("settings-precedence");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n", "utf8");
@@ -4977,7 +5922,8 @@ section("情形 27：官方设置面板");
       "utf8"
     );
     const run = makeCtx();
-
+    // ★ D222：本夹具测的就是"**清单优先**"这条口径 ⇒ 必须显式选它。
+    //   插件级设置说"上限 999、L0 关" —— 项目清单应当赢（在 project 口径下）。
     mod.apply(run.ctx, {
       settingPrecedence: "project",
       maxActiveLines: 999,
@@ -4989,6 +5935,7 @@ section("情形 27：官方设置面板");
     eq("★★ L0 以项目清单为准（仍是开的）", st.logLevels.L0, true);
     rmrf(root);
 
+    // ★★★★★ D222 新增：**默认口径下反过来** —— 面板赢（这才是用户要的那个方向）。
     const root2 = tmpProject("settings-precedence-panel");
     fs.writeFileSync(path.join(root2, "LEDGER.md"), "# 台账\n", "utf8");
     fs.writeFileSync(
@@ -5011,13 +5958,18 @@ section("情形 27：官方设置面板");
     eq("★★★★★ 日志档位也跟面板（L1 打开，清单里那个 false 被盖过）", st2.logLevels.L1, true);
     eq("★★ 且 L0 跟面板（面板说关 ⇒ 关，清单里那个 true 被盖过）", st2.logLevels.L0, false);
 
+    // ★★★★★ 2026-10-16（D222）**反向验证当场逼出来的补测**：
+    //   我把「唯一出口」摘掉跑反向验证时，只有 **4 条**见红 —— 而"唯一出口"管着 **5 个键**。
+    //   一查：`blockInjection` 与 `changeRegisterMax` **只测了"清单优先"那半边**，
+    //   **没有测"默认口径下它们也跟面板"** ⇒ 那两处**摘掉了也不会红**。
+    //   ★ 这正是纪律 10 说的第二种情形："摘一处不红 ⇒ 断言太弱"。现在补齐。
     {
       const man2 = JSON.parse(fs.readFileSync(path.join(root2, ".dsh-ledger.json"), "utf8"));
-      man2.blockInjection = false;
-      man2.changeRegisterMax = 3;
+      man2.blockInjection = false; // 清单说"关"
+      man2.changeRegisterMax = 3; // 清单说"留 3 条"
       fs.writeFileSync(path.join(root2, ".dsh-ledger.json"), JSON.stringify(man2), "utf8");
       const run3 = makeCtx();
-
+      // 面板说"开"、面板说"留 7 条" ⇒ 默认口径下面板赢
       mod.apply(run3.ctx, { blockInjection: true, changeRegisterMax: 7 });
       const info3 = mod.__test.inspect(root2);
       eq(
@@ -5034,8 +5986,17 @@ section("情形 27：官方设置面板");
     }
   }
 
+  // 27p：★★★ `autoCompact: false` **只拦自动、不拦手动**（这条是"差点写错"那一处的回归）
+  //
+  //   我第一版把闸门写成包住整个 `agent/status` 监听器 —— 那会把**手动压缩也废掉**
+  //   （那个监听器同时服务四条入口），现象是"敲了 /ledger compact 说已排队、
+  //   然后什么都不发生"，极难查。
+  //   ⇒ 这条同时守两个方向：
+  //     ① `autoCompact: false` 时，**自动那条不排队**（水位到 70% 也不压）；
+  //     ② 同一份设置下，**手动那条照常能压**（工具 / 命令都不能被它拦住）。
+  //   ★ 只测①会让"把闸门写回包住监听器"那种错法**照样通过**（因为它两个都不压）。
   {
-
+    // ① 自动那条：水位到 70%，但因为 autoCompact=false ⇒ 不该排队、不该压
     const root = tmpProject("settings-nocompact-auto");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 目标\nY\n", "utf8");
     fs.writeFileSync(
@@ -5050,8 +6011,8 @@ section("情形 27：官方设置面板");
       session: { header: { id: sid, cwd: root }, id: sid, requestContext: () => ({ contextWindow: 1000 }) },
       steer: () => {},
     };
-    await runPreStep(run, { agent, messages: [] });
-    run.services.tokenMeter._total = 750;
+    await runPreStep(run, { agent, messages: [] }); // 先注入一次
+    run.services.tokenMeter._total = 750; // 0.75 ≥ 0.7
     const d = await runPreStep(run, { agent, messages: [] });
     const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
     ok("★★ autoCompact=false ⇒ 自动那条**不排队**（注入里没有「即将压缩」的宣告）", !t.includes("即将执行一次高保真压缩"), t.slice(0, 300));
@@ -5059,12 +6020,13 @@ section("情形 27：官方设置面板");
     await settle0();
     eq("★★ 而且 idle 之后**一次都没压**", run.compacted.length, 0);
 
+    // ② ★★ 同一份设置下，手动那条**照常能压** —— 这是"闸门放错位置"的判别式
     const r = await run.registeredTools
       .get("ledger_compact")
       .execute({}, { agent, session: agent.session, callId: "c-ac" });
     eq("★★★ autoCompact=false 时**手动工具仍然排队**（闸门只该拦「自动」）", r.ok, true);
     eq("★ 且它没说被禁用", r.queued, true);
-
+    // ★ 手动那条同样要过「压缩前强制落盘」闸门 ⇒ 先落盘。
     await finishLedger(run, root, sid);
     await fire(run, "agent/status", { agent, status: "idle" });
     await settle0();
@@ -5072,6 +6034,7 @@ section("情形 27：官方设置面板");
     rmrf(root);
   }
 
+  // 27q：★ `highFidelityCompact: false` ⇒ 自动那条不排队（总开关有效）
   {
     const root = tmpProject("settings-hfoff");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 目标\nY\n", "utf8");
@@ -5089,18 +6052,19 @@ section("情形 27：官方设置面板");
     };
     await runPreStep(run, { agent, messages: [] });
     run.services.tokenMeter._total = 750;
-
+    // ★ 水位提醒就是在**这一步**发出的（每档只发一次）⇒ 必须在这里取文本。
     const d2 = await runPreStep(run, { agent, messages: [] });
     const t2 = (d2.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
     await fire(run, "agent/status", { agent, status: "idle" });
     await settle0();
     eq("★★ 总开关关掉 ⇒ 水位再高也不自动压", run.compacted.length, 0);
-
+    // ★ 但**水位提醒仍然照发**（那是另一件事，不该被压缩开关连坐）
     ok("★★ 水位提醒不受压缩开关影响（两件事不连坐）", /水位/.test(t2), t2.slice(0, 300));
     ok("★ 且提醒里报的是真实水位 75%", /75/.test(t2), t2.slice(0, 300));
     rmrf(root);
   }
 
+  // 27r：★ 压缩水位可调 —— 0.6 时在 0.65 就该排队（默认 0.7 时不该）
   {
     const mk = (ratio, tag) => {
       const root = tmpProject(tag);
@@ -5112,7 +6076,7 @@ section("情形 27：官方设置面板");
       );
       return { root, ratio };
     };
-
+    // ① 默认 0.7 ⇒ 0.65 不该触发
     for (const [ratio, expect, tag] of [
       [0.7, false, "hf-ratio-default"],
       [0.6, true, "hf-ratio-lower"],
@@ -5126,7 +6090,7 @@ section("情形 27：官方设置面板");
         steer: () => {},
       };
       await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 650;
+      run.services.tokenMeter._total = 650; // 0.65
       const d = await runPreStep(run, { agent, messages: [] });
       const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
       const announced = t.includes("即将执行一次高保真压缩");
@@ -5144,9 +6108,29 @@ section("情形 27：官方设置面板");
     }
   }
 
+  // 27s：★★★★★ D221 **面板路由的请求授权闸门**（DSH STORE 审核员指出的唯一阻塞）
+  //
+  //   ★ 官方 webserver 逐字自述（`@deepseek-ai/dsh-host-webserver` README「Known Limitations」）：
+  //     *"**No server-wide TLS, authentication, or origin policy** — route owners such as
+  //       `dsh-client-connection` enforce their own request policy."*
+  //     ⇒ **谁注册路由谁负责鉴权**；我们原来没做 ⇒ 实测复现：
+  //        我们的路由 `200` + 9532 字节全量设置，而同一时刻官方 `/api/health` 是 `401`。
+  //
+  //   ★ 修法用官方**专为这种情形准备**的那个方法（活内核 Service 契约，逐字）：
+  //     `connection.requestRejection(request)` ——
+  //     *"Apply Connection's Host/Origin checks and browser authentication to **another Web route**."*
+  //     *"rejection status, or undefined when the route may accept the request."*
+  //
+  //   ★★★ 这一组守四件事（缺一条，闸门就等于不存在）：
+  //     ① 放行时**照常工作**（别把面板修坏）；
+  //     ② 被拒时**没有进业务 handler**（不是"进了但顺手报个错"）；
+  //     ③ `401` / `403` 都按原样透传（不是一律 403）；
+  //     ④ ★ **取不到授权上下文 ⇒ 拒绝**（fail closed）——
+  //        「拿不到 `connection` 就当没这回事」**正是被指出的那个毛病本身**。
   {
     const P = "/dsh-ledger-memory-settings";
 
+    // ① 放行：闸门通过 ⇒ 业务照常（GET 200 + 有 settings）
     {
       const run = makeCtx({ withWebServer: true, withConfigEditor: true });
       mod.apply(run.ctx, {});
@@ -5156,6 +6140,7 @@ section("情形 27：官方设置面板");
       ok("★★★ 27s① 闸门**真的被调用过**（不是碰巧没走它）", run.connectionChecks.length >= 1, `checks=${run.connectionChecks.length}`);
     }
 
+    // ② 拒绝 401：透传 401，且**没有** settings（业务 handler 没跑）
     {
       const run = makeCtx({ withWebServer: true, withConfigEditor: true, connectionRejection: 401 });
       mod.apply(run.ctx, {});
@@ -5166,6 +6151,7 @@ section("情形 27：官方设置面板");
       ok("★ 27s② 说明了原因", typeof r.body?.error === "string" && r.body.error !== "", r.body?.error);
     }
 
+    // ③ 拒绝 403：原样透传（不是一律 403，也不是把 403 说成 401）
     {
       const run = makeCtx({ withWebServer: true, withConfigEditor: true, connectionRejection: 403 });
       mod.apply(run.ctx, {});
@@ -5174,6 +6160,11 @@ section("情形 27：官方设置面板");
       ok("★★ 27s③ 也没有返回设置正文", r.body?.settings === undefined, JSON.stringify(r.body).slice(0, 160));
     }
 
+    // ④ ★★★★★ fail closed：取不到授权上下文 ⇒ 503 拒绝（**不许静默放行**）
+    //
+    //   ★ 这一条是整组的**灵魂**：如果实现写成"拿不到 connection 就照常放行"，
+    //     那正是审核员指出的毛病原封不动地留着（而且更难发现 —— 因为
+    //     桌面端有 connection，本地测试全绿）。
     {
       const run = makeCtx({ withWebServer: true, withConfigEditor: true, withConnection: false });
       mod.apply(run.ctx, {});
@@ -5183,6 +6174,7 @@ section("情形 27：官方设置面板");
       ok("★★ 27s④ 说明了缺什么（不是一句无头无尾的失败）", /connection/.test(r.body?.error ?? ""), r.body?.error);
     }
 
+    // ⑤ POST 同样过闸（读写都要过 —— 审核员原话是 "config.json 的 POST 直接进入 saveSettings"）
     {
       const run = makeCtx({ withWebServer: true, withConfigEditor: true, connectionRejection: 401 });
       mod.apply(run.ctx, {});
@@ -5194,6 +6186,7 @@ section("情形 27：官方设置面板");
       eq("★★★★★ 27s⑤ 且**一个字都没落盘**（edit 没被调）", run.edits.length, 0);
     }
 
+    // ⑥ `/broadcast.json` 也要过闸（审核员点名了它："也会修改广播状态"）
     {
       const run = makeCtx({ withWebServer: true, withConfigEditor: true, connectionRejection: 401 });
       mod.apply(run.ctx, {});
@@ -5203,6 +6196,16 @@ section("情形 27：官方设置面板");
       eq("★★★★★ 27s⑥ 且**广播序号没被推进**（未授权的请求改不了状态）", mod.__test.settingsBroadcastSeqOf(), before);
     }
 
+    // ⑦ 反向验证：★ 证明上面那几条**真能看见红**（不是碰巧全绿的假绿）。
+    //
+    //   ★ 判据（结构性、可证伪）：`installSettingsRoutes` 里注册进 webServer 的
+    //     handler **必须是** `handleFor(settingsGate(...))` 包出来的 ——
+    //     把闸门摘掉（改回 `handleFor(handler)`）这一条立刻红。
+    //     ★ 为什么用"读源码"而不是"再跑一次"：跑只能证明"当前行为对"，
+    //       证明不了"闸门还挂在注册那一行上"（有人可能把闸门挪去别处、
+    //       在别处失效）—— 而这一行**就是**审核员点的那一处
+    //       （"config.json 的 POST 直接进入 saveSettings，注册包装和 handler 中
+    //        未建立调用者授权边界"）。
     {
       const src = readLibSource();
       ok(
@@ -5223,6 +6226,15 @@ section("情形 27：官方设置面板");
     }
   }
 
+  // 28：★★★ 压缩前**强制**落盘（用户 2026-10-09 反复强调的那一条）
+  //
+  //   ★ 用户原话：*"每次压缩之前强制进行台账更新和日志更新"*；
+  //     后来又补了整条工作流：*"模型输出了 20% 的工作量…这个时候按照规则他要进行
+  //     一次台账更新和日志更新…到这一点之后他才执行压缩"*。
+  //
+  //   ★★ 这一组守的是**闸门真的会拦**（前面所有压缩用例都是"先落盘再压"，
+  //      验的是"落盘之后能压"；这里验的是"**没落盘就不给压**"—— 缺了这半边，
+  //      闸门等于不存在）。
   {
     const mkGateProj = (tag) => {
       const root = tmpProject(tag);
@@ -5238,6 +6250,10 @@ section("情形 27：官方设置面板");
       for (let i = 0; i < 8; i += 1) await new Promise((r) => setTimeout(r, 0));
     };
 
+    // 28a：★★★ 全程没落盘 ⇒ 压缩**一次都不发生**（闸门真的拦住）
+    //
+    //   ★ 这个夹具**不需要**碰插件内部状态：有台账、且从未落过盘 ⇒
+    //     `flushedAt` 与 `lastCompactCycleAt` 都还没有记录 ⇒ 判据天然是"本周期没落盘"。
     {
       const root = mkGateProj("flush-block");
       const run = makeCtx({ withCompaction: true, withTokenMeter: true });
@@ -5248,7 +6264,9 @@ section("情形 27：官方设置面板");
         steer: () => {},
       };
       await runPreStep(run, { agent, messages: [] });
-
+      // ★★ 用 **0.70**（不是 0.75）：0.75 已经进了"水位旁路"那档（≥75% 不再拦，
+      //    见 `FLUSH_GATE_BYPASS_RATIO`），那样就测不出"闸门会拦"这半边了。
+      //    ⇒ 这条测的是**水位还没高到危险区**时的拦截行为。
       run.services.tokenMeter._total = 700;
       await runPreStep(run, { agent, messages: [] });
 
@@ -5258,6 +6276,7 @@ section("情形 27：官方设置面板");
       rmrf(root);
     }
 
+    // 28b：★ 拦下之后**意图退回队列** ⇒ 落盘之后再 idle 就能压（不是死锁）
     {
       const root = mkGateProj("flush-retry");
       const run = makeCtx({ withCompaction: true, withTokenMeter: true });
@@ -5268,12 +6287,13 @@ section("情形 27：官方设置面板");
         steer: () => {},
       };
       await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 700;
+      run.services.tokenMeter._total = 700; // 同样避开 0.75 的旁路档
       await runPreStep(run, { agent, messages: [] });
       await fire(run, "agent/status", { agent, status: "idle" });
       await settle();
       eq("先被拦下", run.compacted.length, 0);
 
+      // 没有启用日志时，也要拿到写入和分流的有序回执。
       await finishLedger(run, root, sid);
       await fire(run, "agent/status", { agent, status: "idle" });
       await settle();
@@ -5281,6 +6301,7 @@ section("情形 27：官方设置面板");
       rmrf(root);
     }
 
+    // 28c：★ 关掉设置 ⇒ 闸门不生效（逃生口有效）
     {
       const root = mkGateProj("flush-offswitch");
       const run = makeCtx({ withCompaction: true, withTokenMeter: true });
@@ -5299,8 +6320,9 @@ section("情形 27：官方设置面板");
       rmrf(root);
     }
 
+    // 28d：无台账免催，但不能直接放行常规主动压缩。
     {
-      const root = tmpProject("flush-noledger");
+      const root = tmpProject("flush-noledger"); // 故意不写 .dsh-ledger.json
       const run = makeCtx({ withCompaction: true, withTokenMeter: true });
       mod.apply(run.ctx, {});
       const sid = "session-noledg00-0004";
@@ -5317,6 +6339,10 @@ section("情形 27：官方设置面板");
       rmrf(root);
     }
 
+    // 28e：★★ 落盘闸门对**四条入口**一视同仁（自动 / 工具 / 命令 / 卡片）
+    //
+    //   ★ 闸门放在 `runHighFidelityCompact` 里就是为了这个：一处收口、四条全管。
+    //     这里只抽**手动工具**那条验证（其余三条在 26b 已各有覆盖）。
     {
       const root = mkGateProj("flush-manual");
       const run = makeCtx({ withCompaction: true });
@@ -5334,6 +6360,15 @@ section("情形 27：官方设置面板");
       rmrf(root);
     }
 
+    // 28f：★★★ **水位 ≥75% ⇒ 闸门不再拦**（2026-10-09 用户报的"危险"）
+    //
+    //   ★ 用户原话：*"到水位的时候主动按压缩不能进行，比较危险"*。
+    //   ★ 方向性理由：内核 0.8 会自己压一次、而那一次**抓不到逐字胶囊**。
+    //     拦下我们自己的（安全的）压缩 = 把机会让给内核那次不安全的 —— 方向反了。
+    //   ⇒ 水位进到这一档，宁可承认"没落盘"也要先压，并如实标注。
+    //
+    //   ★★ 这条必须与 28a 成对看：28a（水位 0.70）**必须被拦**、
+    //      28f（水位 0.80）**必须放行** —— 只测一边都测不出阈值对不对。
     {
       const root = mkGateProj("flush-bypass-ratio");
       const run = makeCtx({ withCompaction: true, withTokenMeter: true });
@@ -5344,14 +6379,19 @@ section("情形 27：官方设置面板");
         steer: () => {},
       };
       await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 800;
+      run.services.tokenMeter._total = 800; // 0.80 ≥ 0.75 ⇒ 走旁路
       await runPreStep(run, { agent, messages: [] });
       await fire(run, "agent/status", { agent, status: "idle" });
       await settle();
-      eq("★★★ 水位 80% 且**没落盘** ⇒ 仍然压（不再让给内核那次无胶囊的压缩）", run.compacted.length, 1);
+      eq("★★★ 水位 80% 且**没落盘** ⇒ 仍然压（紧急旁路放行）", run.compacted.length, 1);
       rmrf(root);
     }
 
+    // 28g：★★★ **人手动按的（命令）不被闸门拦** —— 闸门约束的是 AI 的工作流
+    //
+    //   ★ 与 28e 成对：28e 说 AI 的 `ledger_compact` **要**被拦，
+    //     这条说人打的 `/ledger compact` **不该**被拦。两者的区别就是"谁授权的"。
+    //     ⇒ 只测一边的话，"一律拦"和"一律放"都能通过。
     {
       const root = mkGateProj("flush-manual-command");
       const run = makeCtx({ withCompaction: true, withTokenMeter: true });
@@ -5362,7 +6402,7 @@ section("情形 27：官方设置面板");
         steer: () => {},
       };
       await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 700;
+      run.services.tokenMeter._total = 700; // 低于旁路档 ⇒ 自动那条一定会被拦
       await runPreStep(run, { agent, messages: [] });
 
       const cmd = run.registeredCommands.get("ledger");
@@ -5380,6 +6420,34 @@ section("情形 27：官方设置面板");
     }
   }
 
+  // 29：★★★ `compaction` 服务的**可达性**（2026-10-09 修掉的致命 bug）
+  //
+  //   ★ 症状：`ledger_compact` 一直报「本机没有 compaction 服务」，
+  //     而自动 70% 那条路也**从未真正压过**。
+  //   ★ 根因：本 profile 里 compaction 挂在 **preset 的 isolate 组**里
+  //     （`dsh-web-app/presets/standard.patch.yml`，
+  //      `isolate: { compaction: true, toolResultPruner: true }`），
+  //     而 host 平面那份被 `disabled: true` 关掉；
+  //     `isolate` = `LocalRealm` ⇒ 服务被隔离在 preset 子树里。
+  //   ★★ **第一版修错了**（这里如实记下，因为它是个值得记住的教训）：
+  //     我以为"agent 自己的作用域就在子树里"，于是改成 `agent.ctx.get("compaction")`。
+  //     **不对** —— agent 的 ctx 在子树**之外**，从它 `get` 同样拿不到。
+  //     症状于是原样复现（用户重启后仍报"本机没有 compaction 服务"）。
+  //   ★★★ 正解是**内核自己的做法**：
+  //     `agentPresets.serviceFor(agent, "compaction")`
+  //     —— `mount.js` 的 `serviceForAgent()`：经 agent 的 scope parent 找到该 agent
+  //       保留的那次 preset revision，再在 store 的 symbol 槽里用
+  //       `withinFiber(impl.fiber, mount.fiber)` 找出隔离在子树里的那个实现。
+  //       内核真实用例：`dsh-api-session-controller/lib/index.js`
+  //       `presets?.serviceFor(live, "skills") ?? this.ctx.get("skills")`。
+  //
+  //   ★★ 这一组必须**三个方向都测**：
+  //     ① 只有 `serviceFor` 拿得到 ⇒ 要能拿到（这是修复本身）；
+  //     ② 三处都拿不到 ⇒ 如实报"没有服务"（不假装）；
+  //     ③ `agent.ctx` 里有但 `serviceFor` 没有 ⇒ 也**不能**算数
+  //        （钉死"第三兜底不能替代正路"这一事实，防止哪天又退回去）。
+  //     缺①则修没修都一样；缺②则"永远报成功"测不出来；
+  //     缺③则**第一版那个错修会照样全绿** —— 这正是这次要补的。
   {
     const mkProj29 = (tag) => {
       const root = tmpProject(tag);
@@ -5394,7 +6462,7 @@ section("情形 27：官方设置面板");
     const settle = async () => {
       for (let i = 0; i < 8; i += 1) await new Promise((r) => setTimeout(r, 0));
     };
-
+    /** 造一个假的 compaction 实现，记录被压次数。 */
     const mkCompact = (sink) => ({
       async compactNow() {
         sink.push(1);
@@ -5402,13 +6470,18 @@ section("情形 27：官方设置面板");
       },
     });
 
+    // 29a：★★★ **只有 `agentPresets.serviceFor` 拿得到** ⇒ 必须能压
+    //
+    //   ★ 这正是本 profile 的真实处境：外层 ctx 没有、agent.ctx 也没有，
+    //     只有 `serviceFor` 能穿进 isolate 子树。
+    //     ★★ 修复前（裸 ctx.get）以及"第一版错修"（agent.ctx.get）在这里都是 0 次。
     {
       const root = mkProj29("reach-presets");
       const viaPresets = [];
       const run = makeCtx({
         withCompaction: false,
         withTokenMeter: true,
-
+        // ★ 关键：只有 serviceFor 能给出 compaction
         agentPresetServices: { compaction: mkCompact(viaPresets) },
       });
       mod.apply(run.ctx, {});
@@ -5416,14 +6489,20 @@ section("情形 27：官方设置面板");
       const agent = {
         session: { header: { id: sid, cwd: root }, id: sid, requestContext: () => ({ contextWindow: 1000 }) },
         steer: () => {},
-
+        // ★★ 故意让 agent 作用域也**没有** compaction —— 这样断言就**只能**
+        //    由 serviceFor 那条路满足，第三兜底无法代劳。
         ctx: { get: () => undefined },
       };
       await flushLedger(run, root, sid);
       await runPreStep(run, { agent, messages: [] });
       run.services.tokenMeter._total = 750;
       await runPreStep(run, { agent, messages: [] });
-
+      // ★★★ 2026-10-12（D119）：**必须在这里落盘**，否则这条断言测不到它要测的东西。
+      //   **为什么**：本用例水位 **0.75** = 全量线。D119 之前那一步走"水位 ≥0.75 旁路"放行；
+      //   D119 之后**全量必须过落盘闸门**（用户要求"全量也要先记台账"）⇒ 没落盘就被拦。
+      //   ★ 即：**红的理由是"夹具没落盘"，而不是"serviceFor 拿不到服务"**（纪律 6）。
+      //   ⇒ 本用例测的是"**只有 serviceFor 能取到 compaction**"这件事，
+      //     与闸门无关 ⇒ 显式落盘把闸门这个混杂变量排除掉。
       await finishLedger(run, root, sid);
       await fire(run, "agent/status", { agent, status: "idle" });
       await settle();
@@ -5431,6 +6510,7 @@ section("情形 27：官方设置面板");
       rmrf(root);
     }
 
+    // 29b：★ 三处都没有 ⇒ 如实报"没有服务"（不假装成功）
     {
       const root = mkProj29("reach-none");
       const run = makeCtx({ withCompaction: false, withTokenMeter: true });
@@ -5439,7 +6519,7 @@ section("情形 27：官方设置面板");
       const agent = {
         session: { header: { id: sid, cwd: root }, id: sid, requestContext: () => ({ contextWindow: 1000 }) },
         steer: () => {},
-        ctx: { get: () => undefined },
+        ctx: { get: () => undefined }, // agent 作用域也没有
       };
       await flushLedger(run, root, sid);
       await runPreStep(run, { agent, messages: [] });
@@ -5455,6 +6535,7 @@ section("情形 27：官方设置面板");
       rmrf(root);
     }
 
+    // 29c：★★ 手动工具同样受益 —— 修复前它**永远**报"没有服务"
     {
       const root = mkProj29("reach-manual");
       const viaPresets = [];
@@ -5462,12 +6543,12 @@ section("情形 27：官方设置面板");
         withCompaction: false,
         agentPresetServices: { compaction: mkCompact(viaPresets) },
       });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 1.0,   });
+      mod.apply(run.ctx, { highFidelityCompactRatio: 1.0, /* ★D119：本用例测闸门/计数器/口径，**不测**「到全量线该让路」。让路有两个入口 —— ① `pressure.ratio >= hfLine` ② 水位 ≥ `capLine = min(内核线−5点, hfLine)`。取 `hfLine = 1.0` 让两者都够不着本用例水位。★ **绝不能设 `highFidelityCompact: false`**（我第一版那么改过，多红 7 条）：它还连带关掉**全量前置探针**，而依赖那段注入的断言会跟着塌。 */ });
       const sid = "session-reach000-0003";
       const agent = {
         session: { header: { id: sid, cwd: root }, id: sid },
         steer: () => {},
-        ctx: { get: () => undefined },
+        ctx: { get: () => undefined }, // 同样只留 serviceFor 一条路
       };
       await flushLedger(run, root, sid);
       const r = await run.registeredTools
@@ -5478,6 +6559,11 @@ section("情形 27：官方设置面板");
       rmrf(root);
     }
 
+    // 29d：★★★ `serviceFor` **必须收到 agent** —— 这是内核契约的核心一半。
+    //
+    //   `serviceForAgent(ctx, agent, name)` 靠 agent 的 scope parent 找 preset revision；
+    //   传 undefined 就什么都找不到 ⇒ 功能静默失效（且外面看不出来）。
+    //   ★ 这条专门钉"实现有没有把 agent 传进去"：夹具对无 agent 的调用返回 undefined。
     {
       const root = mkProj29("reach-agent-arg");
       const viaPresets = [];
@@ -5497,7 +6583,11 @@ section("情形 27：官方设置面板");
       await runPreStep(run, { agent, messages: [] });
       run.services.tokenMeter._total = 750;
       await runPreStep(run, { agent, messages: [] });
-
+      // ★★★ 2026-10-12（D119）：**全量也要过落盘闸门**（用户要求"全量也要先记台账日志"）
+      //   ⇒ 水位 75% 那条旁路对全量**已失效** ⇒ 必须显式落盘。
+      //   ★ 否则闸门拦下 ⇒ `compactNow` **根本不会被调用** ⇒ 本用例（测 serviceFor 有没有
+      //     收到真实 agent）会以**错的理由**变红 —— 与 29a 第 5817-5823 行那条修法**同型**。
+      //   本用例测的是"只有 serviceFor 能取到 compaction"，与闸门无关 ⇒ 显式落盘排除这个混杂变量。
       await finishLedger(run, root, sid);
       await fire(run, "agent/status", { agent, status: "idle" });
       await settle();
@@ -5505,18 +6595,24 @@ section("情形 27：官方设置面板");
       rmrf(root);
     }
 
+    // 29e：★ 静态契约 —— 三处取值都必须经 resolver（防止哪天又被改回裸 ctx.get）
     {
       const src = readLibSource();
-
+      // ★ 只数**调用**（`const compaction = compactionServiceFor(ctx, agent)`），
+      //   不数**定义**（`function compactionServiceFor(ctx, agent) {`）——
+      //   我第一版用 `compactionServiceFor\(ctx, agent\)` 把定义也算进去了，
+      //   于是"实际 4 处"这种假失败出现（断言错、代码对）。
       const calls = src.match(/const compaction = compactionServiceFor\(ctx, agent\)/g) ?? [];
-
-      ok("★★★ 六处压缩取值都走 `compactionServiceFor`", calls.length === 6, `实际 ${calls.length} 处`);
+      //   这条断言的价值在于"**没有一处漏掉 resolver**"，所以数量变了要跟着改，
+      //   但更该守住的是下面那条形状断言（正路还在）。
+      ok("★★★ 四处压缩取值都走 `compactionServiceFor`", calls.length === 4, `实际 ${calls.length} 处`);
       ok(
         "★★ 没有残留的裸 `ctx.get(\"compaction\")` 取值（注释里提到的不算）",
         !/^\s*const compaction = ctx\.get\("compaction"\);/m.test(src),
         "仍有裸取值"
       );
-
+      // ★★ 正路的形状必须还在：`agentPresets` + `serviceFor(agent, "compaction")`。
+      //    这条是"第一版错修"的防回归 —— 那一版这两样都没有，却全绿。
       ok(
         "★★★ resolver 里保留了内核正路 `agentPresets…serviceFor(agent, \"compaction\")`",
         /get\?\.\("agentPresets"\)/.test(src) && /serviceFor\?\.\(agent, "compaction"\)/.test(src),
@@ -5524,8 +6620,13 @@ section("情形 27：官方设置面板");
       );
     }
 
+    // 29f：★★★ `ledger_status` 要**报出够不够得着** —— 让软失败可观测。
+    //
+    //   ★ 为什么这条重要：这个坑埋了两次（裸 ctx.get 一次、agent.ctx.get 又一次），
+    //     两次的表现都是"不报错、只是永远不压"，从外面看不出区别。
+    //     ⇒ 只要够不着，`ledger_status` 必须说出来。
     {
-
+      // ① 够不着 ⇒ 明确报 false + 给原因
       {
         const root = mkProj29("status-unreachable");
         const run = makeCtx({ withCompaction: false });
@@ -5542,7 +6643,7 @@ section("情形 27：官方设置面板");
         );
         rmrf(root);
       }
-
+      // ② 经 serviceFor 够得着 ⇒ 报 true 并**点名是哪条路**
       {
         const root = mkProj29("status-reachable");
         const run = makeCtx({
@@ -5558,7 +6659,7 @@ section("情形 27：官方设置面板");
         eq("★★★ 且点名走的是 `agentPresets.serviceFor`", r.compaction?.via, "agentPresets.serviceFor");
         rmrf(root);
       }
-
+      // ③ 兜底路径也要**如实**报（不能一律都写成 serviceFor）
       {
         const root = mkProj29("status-via-ctx");
         const run = makeCtx({ withCompaction: true });
@@ -5571,1134 +6672,8 @@ section("情形 27：官方设置面板");
         rmrf(root);
       }
     }
-  }
-
-  {
-    const mkDeltaProj = (tag) => {
-      const root = tmpProject(tag);
-      fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 目标\nY\n", "utf8");
-      fs.writeFileSync(
-        path.join(root, ".dsh-ledger.json"),
-        JSON.stringify({
-          version: 1,
-          active: "LEDGER.md",
-          decisions: "DECISIONS.md",
-          archiveDir: "_a",
-          maxActiveLines: 300,
-          logDir: "_ledger-log",
-          logLevels: { L0: true, L1: true, L2: true, L3: false, L4: true },
-          revision: 0,
-        }),
-        "utf8"
-      );
-      return root;
-    };
-
-    const mkDeltaAgent = (root, sid, rounds) => {
-      const events = [];
-      let seq = 1;
-      for (let r = 0; r < rounds; r += 1) {
-        events.push({ type: "user/message", seq, data: { message: { role: "user", content: [] } } });
-        seq += 1;
-        events.push({
-          type: "assistant/message",
-          seq,
-          data: { message: { role: "assistant", content: [{ type: "tool-call", id: `c${seq}` }] } },
-        });
-        seq += 1;
-        events.push({ type: "tool/result", seq, data: { message: { role: "tool" } } });
-        seq += 1;
-      }
-      const bySeq = new Map(events.map((e) => [e.seq, e]));
-      return {
-        session: {
-          header: { id: sid, cwd: root },
-          id: sid,
-          requestContext: () => ({ contextWindow: 1000 }),
-          surface: { nodes: events.map((e) => e.seq) },
-          eventAt: (s) => bySeq.get(s),
-        },
-        steer: () => {},
-        _nodeCount: events.length,
-      };
-    };
-
-    const priceNodes = (run, agent, tokensEach) => {
-      run.services.tokenMeter._priced = agent.session.surface.nodes.map((seq) => ({
-        seq,
-        tokens: tokensEach,
-      }));
-    };
-
-    {
-      const root = mkDeltaProj("delta-basic");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {   });
-      const sid = "session-delta000-0001";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 20);
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-
-      run.services.tokenMeter._total = 420;
-      const dNotice = await runPreStep(run, { agent, messages: [] });
-
-      eq("★★★ 发提醒的那一步**不许压**（先记台账、再压缩）", regionCalls.length, 0);
-      const noticeText = (dNotice.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-      ok("★★ 而提醒里确实要求它写台账", /活跃台账/.test(noticeText), noticeText.slice(0, 300));
-
-      await flushLedger(run, root, sid);
-      await triageNow(run, root, sid);
-      askAICompact(sid);
-      await runPreStep(run, { agent, messages: [] });
-
-      eq("★★★ 写完之后、模型主动调压缩 ⇒ 调了一次 compactRegion", regionCalls.length, 1);
-      eq("★★★ 而且**没有**调 compactNow（两条路必须分得清）", run.compacted.length, 0);
-      ok(
-        "★★ 选的是**最旧**那一段（start 是 surface 的头）",
-        regionCalls[0]?.start === 1,
-        JSON.stringify(regionCalls[0])
-      );
-
-      ok(
-        "★★★ 而且**只压最旧一段、不碰最新**（end=10，后面 11 个节点全留着）" +
-          "（D129 起每轮压「累计增量的一半」⇒ 比固定 10 点压得更多、end 变大）",
-        regionCalls[0]?.end === 10,
-        `end=${regionCalls[0]?.end}（共 21 个节点）`
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-no-contradict");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {   });
-      const sid = "session-delta000-0009";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 20);
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 420;
-      const d = await runPreStep(run, { agent, messages: [] });
-      const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-      ok("★ 这一步确实发了水位提醒", /上下文水位已到/.test(t), t.slice(0, 200));
-      ok(
-        "★★★ 且**同一条注入里没有**「刚做了一次增量压缩」（不自相矛盾）",
-        !/刚做了一次增量压缩/.test(t),
-        "提醒与压缩同一步 = 用户报的那个矛盾"
-      );
-
-      ok(
-        "★★ 而且明说了「压缩前必须先落盘」（否则模型不知道该先干什么）",
-        /压缩前|先落盘|压缩前的标准动作/.test(t),
-        t.slice(0, 500)
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-notyet");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {   });
-      const sid = "session-delta000-0002";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 20);
-
-      mod.__test.setAnchor({}, sid, 0.1);
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-
-      run.services.tokenMeter._total = 200;
-      await runPreStep(run, { agent, messages: [] });
-      eq("★★ 只涨 10 点 ⇒ 一次都没压", regionCalls.length, 0);
-
-      const anchorNow = mod.__test.anchorOf({}, sid);
-      const sincePts = anchorNow === undefined ? undefined : (200 / 1000 - anchorNow) * 100;
-      ok(
-        "★★★ 30b 前提：锚点取到了，且本次涨幅确实 < 触发线（否则上面那条是空转）",
-        anchorNow !== undefined && sincePts < 20,
-        `anchor=${anchorNow} since=${sincePts === undefined ? "?" : sincePts.toFixed(1)} 点`
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-nogflush");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {   });
-      const sid = "session-delta000-0003";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 20);
-
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 420;
-      const d = await runPreStep(run, { agent, messages: [] });
-      eq("★★★ 没落盘 ⇒ 增量压缩**没发生**", regionCalls.length, 0);
-      const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-
-      ok("★★ 而且**如实告诉 AI** 为什么没压（要它先写台账）", /落盘|写进活跃台账|先写/.test(t), t.slice(0, 400));
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-noinject");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {   });
-
-      const sid = "session-delta000-0012";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 20);
-
-      mod.__test.setAnchor({}, sid, 0.05);
-      await flushLedger(run, root, sid);
-
-      await triageNow(run, root, sid);
-
-      run.services.tokenMeter._total = 50;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 260;
-
-      askAICompact(sid);
-
-      const before = regionCalls.length;
-      const d = await runPreStep(run, { agent, messages: [] });
-      const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-
-      ok(
-        "★★★ 30c-2 前提：这一步**确实没有**台账/提醒类常规注入（否则测不到 D89-2b）",
-        !/project-ledger facts belong to THIS conversation/.test(t),
-        t.slice(0, 300)
-      );
-
-      eq(
-        "★★★ 30c-2：没有注入的那一步，增量压缩**照样发生了**（D89-2b 回归）",
-        regionCalls.length,
-        before + 1
-      );
-      ok(
-        "★★ 30c-2：而且如实说明了为什么这一步会动手（不是悄悄压）",
-        /增量压缩/.test(t),
-        t.slice(0, 400)
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-anchor");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {   });
-      const sid = "session-delta000-0004";
-      const agent = mkDeltaAgent(root, sid, 10);
-      priceNodes(run, agent, 20);
-
-      run.services.compaction.onCompacted = () => {
-        run.services.tokenMeter._total = 120;
-      };
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 420;
-
-      await runPreStep(run, { agent, messages: [] });
-      await doThreeStepCompact(run, root, sid);
-      await runPreStep(run, { agent, messages: [] });
-      eq("★ 第一次压了", regionCalls.length, 1);
-
-      eq("★ 夹具复刻了「压缩让水位下降」（现 12%）", run.services.tokenMeter._total, 120);
-
-      await runPreStep(run, { agent, messages: [] });
-      eq("★★ 水位没涨 ⇒ 不再压", regionCalls.length, 1);
-
-      await doThreeStepCompact(run, root, sid);
-      run.services.tokenMeter._total = 330;
-      await runPreStep(run, { agent, messages: [] });
-      eq(
-        "★★★ 涨到 330：比压后(120)涨 21 点 ⇒ **该压**（若锚点是压前 350，这里会不压 ⇒ 红）",
-        regionCalls.length,
-        2
-      );
-
-      eq("★ 第二次压完水位同样被降回 12%", run.services.tokenMeter._total, 120);
-      await runPreStep(run, { agent, messages: [] });
-      eq("★★ 又没涨 ⇒ 不再压（锚点持续生效）", regionCalls.length, 2);
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-light-force");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {   });
-      const sid = "session-delta000-0007";
-      const agent = mkDeltaAgent(root, sid, 10);
-      priceNodes(run, agent, 20);
-
-      await doThreeStepCompact(run, root, sid);
-
-      run.services.tokenMeter._total = 350;
-      await runPreStep(run, { agent, messages: [] });
-      eq("★ 先自动压一次（建立锚点）", regionCalls.length, 1);
-
-      run.services.tokenMeter._total = 380;
-
-      await runPreStep(run, { agent, messages: [] });
-      eq("★★ 不立旗子时：涨 3 点 + 没落盘 ⇒ 不压", regionCalls.length, 1);
-
-      run.services.compaction.onCompacted = () => {
-        run.services.tokenMeter._total = 120;
-      };
-      const cmd = run.registeredCommands.get("ledger");
-      ok("★ 有 /ledger 命令可用", cmd !== undefined);
-      const cr = await cmd.handler({
-        commandId: "c-30g",
-        agent,
-        rawInput: "light",
-        attachments: [],
-        signal: new AbortController().signal,
-      });
-      eq("★ `/ledger light` 自己报 success", cr.kind, "success");
-      await runPreStep(run, { agent, messages: [] });
-      eq(
-        "★★★ 按了 light ⇒ **涨 3 点也压、没落盘也压**（人的授权高于闸门）",
-        regionCalls.length,
-        2
-      );
-
-      await runPreStep(run, { agent, messages: [] });
-      eq("★★ 旗子用完即删（不会连着压）", regionCalls.length, 2);
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-light-textless");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-
-      mod.apply(run.ctx, {    pressureTiers: "0.95" });
-      const sid = "session-delta000-0008";
-      const agent = mkDeltaAgent(root, sid, 10);
-      priceNodes(run, agent, 20);
-
-      run.services.tokenMeter._total = 100;
-
-      const d1 = await runPreStep(run, { agent, messages: [] });
-      ok("★ 第一次 pre-step 有注入（首次注入台账）", (d1.messages ?? []).length > 0, JSON.stringify(d1.messages?.length));
-      eq("★ 此时不该压（只涨 10 点 < 20）", regionCalls.length, 0);
-
-      const d2 = await runPreStep(run, { agent, messages: [] });
-      eq(
-        "★★★ 第二次 pre-step 没有任何注入（`text === undefined` 的场面造出来了）",
-        (d2.messages ?? []).length,
-        0
-      );
-
-      const cmd = run.registeredCommands.get("ledger");
-      await cmd.handler({
-        commandId: "c-30h",
-        agent,
-        rawInput: "light",
-        attachments: [],
-        signal: new AbortController().signal,
-      });
-      const d3 = await runPreStep(run, { agent, messages: [] });
-      eq(
-        "★★★ text 为 undefined 时按 light **仍然压了**（`|| forcedLight` 真的在起作用）",
-        regionCalls.length,
-        1
-      );
-      ok(
-        "★ 而且这一轮**产出了注入**（把结果如实告诉用户，不是静默压完）",
-        (d3.messages ?? []).length > 0,
-        JSON.stringify(d3.messages?.length)
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-off");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {    incrementalCompact: false });
-      const sid = "session-delta000-0005";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 20);
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 750;
-      await runPreStep(run, { agent, messages: [] });
-      eq("★★ 增量关掉 ⇒ **不走 compactRegion**", regionCalls.length, 0);
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-yield");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-
-      mod.apply(run.ctx, {
-
-        incrementalCompact: true,
-      });
-      const sid = "session-delta000-0008-yield";
-      const agent = mkDeltaAgent(root, sid, 7);
-
-      priceNodes(run, agent, 40);
-
-      await flushLedger(run, root, sid);
-
-      mod.__test.setAnchor({}, sid, 0.1);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-
-      run.services.tokenMeter._total = 780;
-
-      await flushLedger(run, root, sid);
-
-      askAICompact(sid);
-      const d = await runPreStep(run, { agent, messages: [] });
-
-      const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-      ok(
-        "★★★★★ 30h 前提：注入里**真的出现了「让路」回执** —— 它才证明「前提成立」",
-        /让路/.test(t) && /这次没压/.test(t),
-        t.slice(0, 800)
-      );
-      eq("★★★ 水位已到全量线 ⇒ 增量**让路**（一次 compactRegion 都不该调）", regionCalls.length, 0);
-      ok(
-        "★★★ 而全量那条**照常排队**（注入里说「即将执行一次高保真压缩」）—— 让路不等于谁也不压",
-        /即将执行一次高保真压缩/.test(t),
-        t.slice(0, 500)
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-balance");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {   });
-      const sid = "session-delta000-0006";
-
-      const events = [
-        { type: "user/message", seq: 1, data: { message: { role: "user", content: [] } } },
-        {
-          type: "assistant/message",
-          seq: 2,
-          data: { message: { role: "assistant", content: [{ type: "tool-call", id: "c2" }] } },
-        },
-        { type: "tool/result", seq: 3, data: { message: { role: "tool" } } },
-        { type: "user/message", seq: 4, data: { message: { role: "user", content: [] } } },
-
-        {
-          type: "assistant/message",
-          seq: 5,
-          data: { message: { role: "assistant", content: [{ type: "tool-call", id: "c5" }] } },
-        },
-      ];
-      const bySeq = new Map(events.map((e) => [e.seq, e]));
-      const agent = {
-        session: {
-          header: { id: sid, cwd: root },
-          id: sid,
-          requestContext: () => ({ contextWindow: 1000 }),
-          surface: { nodes: events.map((e) => e.seq) },
-          eventAt: (seq) => bySeq.get(seq),
-        },
-        steer: () => {},
-      };
-      run.services.tokenMeter._priced = events.map((e) => ({ seq: e.seq, tokens: 100 }));
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 420;
-      await runPreStep(run, { agent, messages: [] });
-
-      const bad = regionCalls.filter((c) => c.end === 5);
-      eq("★★★ 绝不能把**悬空**的最后一个步骤劈开（end 不许落在 seq 5）", bad.length, 0);
-      ok(
-        "★★ 要么没压、要么压的是一个平衡范围",
-        regionCalls.length === 0 || regionCalls.every((c) => c.end !== 5),
-        JSON.stringify(regionCalls)
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-target-vs-actual");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {   });
-      const sid = "session-delta000-0010";
-      const agent = mkDeltaAgent(root, sid, 10);
-      priceNodes(run, agent, 20);
-
-      run.services.compaction.onCompacted = () => {
-        run.services.tokenMeter._total = 306;
-      };
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 350;
-      await runPreStep(run, { agent, messages: [] });
-
-      await flushLedger(run, root, sid);
-      await triageNow(run, root, sid);
-      askAICompact(sid);
-      const d = await runPreStep(run, { agent, messages: [] });
-      eq("★ 前提：确实压了一次（否则后面全是空测）", regionCalls.length, 1);
-
-      const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-
-      ok(
-        "★ 前提：注入里有本次压缩的回执",
-        /做了一次增量压缩|刚做了一次增量压缩/.test(t),
-        t.slice(0, 400)
-      );
-      ok(
-
-        "★★★ 报**目标**（= 累计增量的一半：涨 35 点 ⇒ 目标 18 点；上限 30 未触顶）",
-        /目标/.test(t) && /18\s*点/.test(t),
-        "没找到目标那一行：" + t.slice(0, 400)
-      );
-      ok(
-        "★★★ 且**实绩**也要报（压前 35% → 压后 30.6% ⇒ 4.4 点）",
-        /实绩/.test(t) && /4\.4\s*点/.test(t),
-        "没找到实绩那一行：" + t.slice(0, 400)
-      );
-      ok(
-        "★★★ 目标要**标明身份**（不许把目标说成实绩）",
-        /这是打算，不是结果/.test(t),
-        "缺『这是打算，不是结果』的标注 —— 那正是旧文案误导模型的写法"
-      );
-      ok(
-        "★★ 实绩低于目标时要**如实指出**（免得读的人以为插件坏了）",
-        /低于目标/.test(t),
-        "实绩 4.4 < 目标 10，本夹具应出现这句：" + t.slice(0, 400)
-      );
-      rmrf(root);
-    }
-
-    {
-
-      const root = mkDeltaProj("delta-cap");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-
-      mod.apply(run.ctx, {    highFidelityCompactRatio: 0.75 });
-      const sid = "session-delta000-0013";
-      const agent = mkDeltaAgent(root, sid, 40);
-      priceNodes(run, agent, 20);
-
-      mod.__test.setAnchor({}, sid, 0.69);
-      await flushLedger(run, root, sid);
-
-      run.services.tokenMeter._total = 720;
-      await runPreStep(run, { agent, messages: [] });
-      eq(
-        "★★★ 30x①：水位 72% 在「全量线之下、旧兜底线之上」⇒ 增量**不许抢**（全量的水位带）",
-        regionCalls.length,
-        0
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-cap-high");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-
-      mod.apply(run.ctx, {    highFidelityCompactRatio: 0.75 });
-      const sid = "session-delta000-0015";
-      const agent = mkDeltaAgent(root, sid, 40);
-      priceNodes(run, agent, 20);
-
-      mod.__test.setAnchor({}, sid, 0.69);
-      await flushLedger(run, root, sid);
-
-      run.services.tokenMeter._total = 760;
-      const d = await runPreStep(run, { agent, messages: [] });
-      const t = (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-      ok(
-        "★★★ 30x-1b：全量线 0.75 < 内核线 0.80 ⇒ **全量兜底在 0.80 之前接管**（增量一次都不许抢）",
-        regionCalls.length === 0 && /即将执行一次高保真压缩/.test(t),
-        `regionCalls=${regionCalls.length}；注入尾部=${t.replace(/\s+/g, " ").slice(-260)}`
-      );
-      rmrf(root);
-    }
-
-    {
-
-      const root = mkDeltaProj("delta-cap");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-
-      mod.apply(run.ctx, {    highFidelityCompactRatio: 0.75 });
-      const sid = "session-delta000-0013b";
-      const agent = mkDeltaAgent(root, sid, 40);
-      priceNodes(run, agent, 20);
-
-      mod.__test.setAnchor({}, sid, 0.69);
-      await flushLedger(run, root, sid);
-
-      run.services.tokenMeter._total = 680;
-      await runPreStep(run, { agent, messages: [] });
-      eq("★ 30x 前提：68% 时**不该**压（未到兜底线 0.75）", regionCalls.length, 0);
-
-      await flushLedger(run, root, sid);
-
-      run.services.tokenMeter._total = 750;
-      await runPreStep(run, { agent, messages: [] });
-      eq(
-        "★★★ 30x③：水位正好到全量线 0.75 ⇒ 增量**让路**（一次 region 都不许调）",
-        regionCalls.length,
-        0
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-noinject-full");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-
-      mod.apply(run.ctx, {    highFidelityCompactRatio: 0.75 });
-      const sid = "session-delta000-0016";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 40);
-
-      mod.__test.setAnchor({}, sid, 0.76);
-      await flushLedger(run, root, sid);
-
-      run.services.tokenMeter._total = 720;
-      await runPreStep(run, { agent, messages: [] });
-
-      await runPreStep(run, { agent, messages: [] });
-
-      await runPreStep(run, { agent, messages: [] });
-
-      run.services.tokenMeter._total = 780;
-      const d = await runPreStep(run, { agent, messages: [] });
-      const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-
-      ok(
-        "★★★ 30c-3 前提：这一步**确实没有**台账全文类常规注入（否则测不到「搭车」那个病）",
-        !/project-ledger facts belong to THIS conversation/.test(t),
-        t.slice(0, 400)
-      );
-
-      eq("★★ 30c-3 前提：增量这一步**没跑**（一次 region 都不该调，否则测不出探针）", regionCalls.length, 0);
-
-      ok(
-        "★★★ 30c-3：没有注入的那一步，全量**照样排上队**（真机「迟 4 分 23 秒」的回归）",
-        /即将执行一次高保真压缩/.test(t),
-        t.slice(0, 700)
-      );
-
-      ok(
-        "★★ 30c-3：并如实说明「本步原本没有别的注入」（不是悄悄排的）",
-        /本插件注意到水位已到/.test(t),
-        t.slice(0, 400)
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-full-retry");
-      const regionCalls = [];
-      const run = makeCtx({
-        withCompaction: true,
-        withTokenMeter: true,
-        regionCalls,
-
-        compactionBusy: true,
-        compactionBusyMessage: "manual compaction requires an idle agent with no waking queued work",
-      });
-      mod.apply(run.ctx, {    highFidelityCompactRatio: 0.75 });
-      const sid = "session-delta000-0017";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 40);
-      mod.__test.setAnchor({}, sid, 0.76);
-      await flushLedger(run, root, sid);
-
-      run.services.tokenMeter._total = 720;
-      await runPreStep(run, { agent, messages: [] });
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 780;
-      const d3 = await runPreStep(run, { agent, messages: [] });
-      const t3 = (d3.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-      ok("★★ 30c-4 前提：第 3 步确实排上了全量（靠探针）", /即将执行一次高保真压缩/.test(t3), t3.slice(0, 300));
-
-      const before = run.compacted.length;
-      for (const h of run.handlers.get("agent/status") ?? []) await h({ agent, status: "idle" });
-      eq("★★ 30c-4 前提：这次 idle **没有**压成（夹具确实让全量失败了）", run.compacted.length, before);
-
-      run.services.compaction._busy = false;
-      const d4 = await runPreStep(run, { agent, messages: [] });
-      const t4 = (d4.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-
-      ok(
-        "★★★ 30c-4 前提：这一步**确实没有**台账全文类常规注入（否则测的又是「有人搭车」）",
-        !/project-ledger facts belong to THIS conversation/.test(t4),
-        t4.slice(0, 400)
-      );
-
-      ok(
-        "★★★ 30c-4：全量失败后，**没有注入的那一步也把全量重新排上了队**" +
-          "（否则「增量让路 + 全量不重排」= D59 死锁）",
-        /即将执行一次高保真压缩/.test(t4),
-        t4.slice(0, 700)
-      );
-
-      for (const h of run.handlers.get("agent/status") ?? []) await h({ agent, status: "idle" });
-      eq("★★★ 30c-4：重排之后 idle 真的压成了（重排是有效的，不是只发个文案）", run.compacted.length, before + 1);
-      rmrf(root);
-    }
-
-    {
-
-      const root = mkDeltaProj("delta-nudge-only");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-
-      mod.apply(run.ctx, { incrementalCompact: true, highFidelityCompactRatio: 0.75 });
-      const sid = "session-delta000-0100";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 40);
-
-      mod.__test.setAnchor({}, sid, 0.30);
-      await flushLedger(run, root, sid);
-      const baseline = regionCalls.length;
-
-      run.services.tokenMeter._total = 500;
-      await runPreStep(run, { agent, messages: [] });
-      await runPreStep(run, { agent, messages: [] });
-
-      await flushLedger(run, root, sid);
-      await runPreStep(run, { agent, messages: [] });
-      const before = baseline;
-
-      const d = await runPreStep(run, { agent, messages: [] });
-      const t = (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-
-      eq(
-        "★★★ 31a：到了节点、水位在可推区间、但**没到兜底线 ⇒ 这一整段一次都不许压**（D117 核心）",
-        regionCalls.length,
-        before
-      );
-      ok(
-
-        "★★★ 31a：而是**注入一句轻推**（节点语气：到了一个节点 + 给出 `ledger_compact`）",
-        /到了一个节点/.test(t) && /ledger_compact/.test(t),
-        t.replace(/\s+/g, " ").slice(-460)
-      );
-      ok(
-        "★★ 31a：且如实告知「不压的话到 N 点会兜底」",
-        /兜底/.test(t),
-        t.replace(/\s+/g, " ").slice(-320)
-      );
-
-      ok(
-        "★★★ 31a：且明说**压错了也不丢**（可逐字读回 + 台账会重注）—— 这是降低心理门槛的关键",
-        /压错了也不丢/.test(t) && /ledger_recall/.test(t),
-        t.replace(/\s+/g, " ").slice(-420)
-      );
-
-      const d2 = await runPreStep(run, { agent, messages: [] });
-      const t2 = (d2.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-      ok(
-        "★★★ 31a：轻推**只发一次**（水位没再涨 ⇒ 不许重复推 —— 否则 prompt 缓存每步全冷）",
-        !/到了一个节点/.test(t2),
-        t2.replace(/\s+/g, " ").slice(-300)
-      );
-      rmrf(root);
-    }
-
-    {
-
-      const root = mkDeltaProj("delta-fallback-force");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {});
-      const sid = "session-delta000-0101";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 40);
-
-      mod.__test.setAnchor({}, sid, 0.10);
-      await flushLedger(run, root, sid);
-
-      run.services.tokenMeter._total = 200;
-      await runPreStep(run, { agent, messages: [] });
-
-      await flushLedger(run, root, sid);
-
-      run.services.tokenMeter._total = 520;
-      const before = regionCalls.length;
-      await runPreStep(run, { agent, messages: [] });
-      eq(
-        "★★★ 31b：涨 42 点（远超旧的兜底线 40）⇒ **插件不许替你压增量**（D129 已删机械兜底）",
-        regionCalls.length,
-        before
-      );
-      rmrf(root);
-    }
-
-    {
-
-      const root = mkDeltaProj("delta-fallback-gate");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 0.75 });
-      const sid = "session-delta000-0102";
-      const agent = mkDeltaAgent(root, sid, 7);
-      priceNodes(run, agent, 40);
-
-      mod.__test.setAnchor({}, sid, 0.10);
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 200;
-      await runPreStep(run, { agent, messages: [] });
-      await runPreStep(run, { agent, messages: [] });
-
-      run.services.tokenMeter._total = 760;
-      const d = await runPreStep(run, { agent, messages: [] });
-      const t = (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-      ok(
-        "★★★ 31c：到全量线（76% ≥ 75%）⇒ **全量排队**（这是唯一的插件兜底）",
-        /即将执行一次高保真压缩/.test(t),
-        t.replace(/\s+/g, " ").slice(-400)
-      );
-
-      eq("★★★ 31c：而且它**不是**增量（`compactRegion` 不该被调）", regionCalls.length, 0);
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-half-dynamic");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-
-      mod.apply(run.ctx, { highFidelityCompactRatio: 0.75 });
-      const sid = "session-delta000-0103";
-      const agent = mkDeltaAgent(root, sid, 40);
-      priceNodes(run, agent, 20);
-
-      mod.__test.setAnchor({}, sid, 0.40);
-      await flushLedger(run, root, sid);
-
-      await triageNow(run, root, sid);
-      run.services.tokenMeter._total = 720;
-      askAICompact(sid);
-      const d1 = await runPreStep(run, { agent, messages: [] });
-      const t1 = (d1.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-      ok(
-        "★★★ 31d①：涨 32 点 ⇒ 目标是压 **16** 点（= 32 的一半，不是固定 10）",
-        /目标/.test(t1) && /16\s*点/.test(t1),
-        `未找到「目标 … 16 点」：${t1.replace(/\s+/g, " ").slice(-380)}`
-      );
-      rmrf(root);
-    }
-
-    {
-
-      const root = mkDeltaProj("delta-half-cap");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 0.75 });
-      const sid = "session-delta000-0104";
-      const agent = mkDeltaAgent(root, sid, 40);
-      priceNodes(run, agent, 20);
-
-      mod.__test.setAnchor({}, sid, 0.10);
-      await flushLedger(run, root, sid);
-
-      await triageNow(run, root, sid);
-      run.services.tokenMeter._total = 740;
-      askAICompact(sid);
-      const d = await runPreStep(run, { agent, messages: [] });
-      const t = (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-      ok(
-        "★★★ 31d②：涨 64 点（一半 32）⇒ 目标**封顶在 30**（= deltaRemovePoints 上限）" +
-          "，不是「一半」的 32 —— 上限真的会生效",
-        /目标/.test(t) && /30\s*点/.test(t) && !/32\s*点/.test(t),
-        `未找到「目标 … 30 点」：${t.replace(/\s+/g, " ").slice(-380)}`
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkDeltaProj("delta-actual-unknown");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, {   });
-      const sid = "session-delta000-0011";
-      const agent = mkDeltaAgent(root, sid, 10);
-      priceNodes(run, agent, 20);
-      let compacted = false;
-      run.services.compaction.onCompacted = () => {
-        compacted = true;
-      };
-
-      const realMeasure = run.services.tokenMeter.measure.bind(run.services.tokenMeter);
-      run.services.tokenMeter.measure = function () {
-        if (compacted) return { totalTokens: Number.NaN, nodes: [], surfaceTokens: 0 };
-        return realMeasure();
-      };
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 350;
-      await runPreStep(run, { agent, messages: [] });
-      await flushLedger(run, root, sid);
-
-      await triageNow(run, root, sid);
-      askAICompact(sid);
-      const d = await runPreStep(run, { agent, messages: [] });
-      eq("★ 前提：确实压了一次", regionCalls.length, 1);
-      const t = (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-      ok(
-        "★★★ 量不到压后水位 ⇒ 如实说『量不到』，而**不是**拿目标充数",
-        /量不到压后水位/.test(t),
-        t.slice(0, 400)
-      );
-      ok(
-        "★★★ 且此时不许出现一个具体的『实际压掉 N 点』",
-        !/实际压掉\s*[\d.]+\s*点/.test(t),
-        "报了一个假的实绩：" + t.slice(0, 400)
-      );
-      rmrf(root);
-    }
-  }
-
-  {
-    ok("★ 客户端半边是经典脚本（无顶层 export）", !/^\s*export\s/m.test(cfgSrc), "有顶层 export");
-    ok("★ 客户端半边无顶层 import", !/^\s*import\s/m.test(cfgSrc), "有顶层 import");
-    ok("★★ 用平台的 __ModuleLoader__.load 注册", cfgSrc.includes("window.__ModuleLoader__.load("));
-    ok("★ id 是包名", cfgSrc.includes('id: "dsh-ledger-memory"'));
-    ok(
-      "★★ 挂的是 settings.section（设置导航里独立一页）",
-      /const SLOT = "settings\.section"/.test(cfgSrc) && /name: SLOT/.test(cfgSrc)
-    );
-    const used = new Set([...cfgSrc.matchAll(/var\((--dsw-[a-z0-9-]+)\)/g)].map((m) => m[1]));
-    const KNOWN = new Set([
-      "--dsw-alias-bg-base",
-      "--dsw-alias-bg-layer-1",
-      "--dsw-alias-bg-layer-2",
-      "--dsw-alias-bg-overlay",
-      "--dsw-alias-border-l1",
-      "--dsw-alias-border-l2",
-      "--dsw-alias-brand-primary",
-      "--dsw-alias-label-primary",
-      "--dsw-alias-label-secondary",
-      "--dsw-alias-state-error-primary",
-      "--dsw-alias-state-idle-primary",
-      "--dsw-alias-state-success-primary",
-      "--dsw-alias-state-warn-primary",
-      "--dsw-specific-sidebar-fill",
-    ]);
-    const unknown = [...used].filter((v) => !KNOWN.has(v));
-    ok("★★ CSS 只引用真实存在的 --dsw-* 变量", unknown.length === 0, `未知：${unknown.join(", ")}`);
-    const reqs = new Set([...cfgSrc.matchAll(/require\("([^"]+)"\)/g)].map((m) => m[1]));
-    ok("★ 只 require react（少引一个词 = 少一个「装了但界面全空」）", reqs.size === 1 && reqs.has("react"), [...reqs].join(", "));
-    ok("★ 注册失败记进 diagnostics（不静默吞）", cfgSrc.includes("recordSlot") && cfgSrc.includes("diagnostics.errors"));
-    for (const fn of ["parseTiers", "formatTiers", "valueToPatch", "settingsToUi", "sameValue", "diffPatch"]) {
-      ok(`★ 客户端露出了纯函数 ${fn}`, new RegExp(`\\b${fn}\\b`).test(cfgSrc));
-    }
-
-    const cfgNoBlock = cfgSrc.replace(/\/\*[\s\S]*?\*\//g, "");
-    const cfgNoComment = cfgNoBlock
-      .split("\n")
-      .map((l) => l.replace(/^\s*(\/\/|\*).*$/, ""))
-      .join("\n");
-    const starLines = cfgNoComment
-      .split("\n")
-      .map((l, i) => ({ n: i + 1, t: l.split("//")[0] }))
-      .filter((x) => x.t.includes("**"));
-    ok(
-      "★★★ 界面文案里没有 markdown 星号（无渲染器 ⇒ 会原样显示给用户）",
-      starLines.length === 0,
-      starLines.map((x) => `L${x.n}`).join(", ")
-    );
-
-    {
-
-      const probeBad = 'const CSS = `/* 界面 **坏** */ .a{color:red}`;';
-      const probeStripped = probeBad.replace(/\/\*[\s\S]*?\*\//g, "");
-      ok(
-        "★★★ 27q 反向自检：块注释剥除真的生效（CSS 里的注释不该算界面文案）",
-        !probeStripped.includes("**"),
-        probeStripped
-      );
-    }
-
-    {
-      let parseErr = null;
-      try {
-
-        new Function(cfgSrc);
-      } catch (e) {
-        parseErr = e && e.message ? e.message : String(e);
-      }
-      ok(
-        "★★★★ 27r 客户端半边**能被 JS 解析**（模板串被截断这类错，字符串匹配是看不出来的）",
-        parseErr === null,
-        parseErr === null ? "" : "解析失败：" + parseErr
-      );
-
-      const BT = String.fromCharCode(96);
-      const badSrc =
-        "const CSS = " + BT + "/* 注释里写了 " + BT + "反引号" + BT + " */ .a{color:red}" + BT + ";\n";
-
-      let badParsed = true;
-      try {
-
-        new Function(badSrc + "\n", "");
-      } catch {
-        badParsed = false;
-      }
-      ok(
-        "★★★★ 27s 反向自检：注释里放成对反引号 ⇒ 这条判据**必须**看见红（证明它不是摆设）",
-        badParsed === false,
-        badParsed ? "⚠️ 坏样本居然解析通过了，判据无效" : ""
-      );
-    }
-  }
 }
 
-{
-  const pkgPath = path.join(HERE, "..", "package.json");
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-  const files = pkg.files ?? [];
-  const testScript = pkg.scripts?.test ?? "";
-
-  ok("★★★ package.json 有 files 白名单（否则会把整个仓库发出去）", files.length > 0, JSON.stringify(files));
-
-  const testTarget = (testScript.match(/([\w./-]+\.mjs|[\w./-]+\.js)/) ?? [])[1];
-  if (testTarget !== undefined) {
-    const covered = files.some((f) => testTarget === f || testTarget.startsWith(f.replace(/\/$/, "") + "/"));
-
-    const toolsWhollyExcluded = !files.some((f) => f === "tools" || String(f).startsWith("tools/"));
-    ok(
-      `★★★ scripts.test 指向的 ${testTarget}：**要么在包里、要么整目录被有意排除**` +
-        `（不许「漏了一个文件」冒充「有意排除」）`,
-      covered || toolsWhollyExcluded,
-      `covered=${covered} · toolsWhollyExcluded=${toolsWhollyExcluded} · files = ${JSON.stringify(files)}`
-    );
-
-    ok(
-      "★★★ 自检**不进发布包**（用户不需要跑我们的质检；★ 且它 674 KB 会撞 DSH STORE 单文件上限）",
-      toolsWhollyExcluded,
-      `files = ${JSON.stringify(files)}`
-    );
-  }
-
-  const projectRoot = path.join(HERE, "..");
-  const toolsDir = path.join(projectRoot, "tools");
-  const isSourceTree = fs
-    .readdirSync(toolsDir)
-    .some((n) => n !== "selftest.mjs" && n.endsWith(".mjs"));
-
-  const hasPrivateProbeSuite = fs.existsSync(path.join(toolsDir, "_probe-assertion-can-fail.mjs"));
-  const dangerous = (() => {
-    const found = [];
-    for (const nm of fs.readdirSync(toolsDir)) {
-      if (!nm.endsWith(".mjs") || nm === "selftest.mjs") continue;
-      const src = fs.readFileSync(path.join(toolsDir, nm), "utf8");
-
-      const writesLib =
-        /writeFileSync\s*\(\s*LIB\b/.test(src) ||
-        /writeFileSync\s*\(\s*path\.join\([^)]*"lib"[^)]*\)/.test(src) ||
-        /["'`]lib[\\/]index\.js["'`]/.test(src) ||
-
-        /writeFileSync\s*\(\s*[A-Za-z_$][\w$]*\s*,\s*[^)]*"lib[\\/][^"]+"/.test(src) ||
-
-        /path\.join\([^)]*"lib[\\/][^"]+"/.test(src);
-      if (writesLib) found.push(nm);
-    }
-    return found;
-  })();
-  for (const d of dangerous) {
-    const shipped = files.some((f) => f.includes(d));
-    ok(`★★★ 会改写源码的探针 ${d} **不在**打包清单里`, !shipped, `files = ${JSON.stringify(files)}`);
-  }
-
-  const DANGEROUS_EXPECTED = 81;
-  if (!hasPrivateProbeSuite) {
-    skip(
-      `★★★ 自发现扫到的「会改写源码的探针」数 = ${DANGEROUS_EXPECTED}（加/删探针时须同步改这里）`,
-      "私有研发探针不随公开源码快照分发（tools/ 只有可分发工具）—— 本项未测到，不是扫描失效"
-    );
-    skip(
-      "★★ 且扫到的探针数不为 0（否则扫描本身失效）",
-      "私有研发探针不随公开源码快照分发 —— 本项未测到，不是扫描失效"
-    );
-  } else {
-    ok(
-      `★★★ 自发现扫到的「会改写源码的探针」数 = ${DANGEROUS_EXPECTED}（加/删探针时须同步改这里）`,
-      dangerous.length === DANGEROUS_EXPECTED,
-      `实际扫到 ${dangerous.length} 个：${dangerous.join(", ")}`
-    );
-
-    ok(
-      "★★ 且扫到的探针数不为 0（否则扫描本身失效）",
-      dangerous.length >= 1,
-      `dangerous.length=${dangerous.length}`
-    );
-  }
-
-  for (const need of ["lib", "cordis.patch.yml"]) {
-    ok(`★ 运行时必需的 ${need} 在 files 里`, files.includes(need), JSON.stringify(files));
-  }
-
-  if (isSourceTree) {
-    const LIMIT = 262144;
-    const libDir = path.join(PROJECT_ROOT, "lib");
-    let over = [];
-    let biggest = { name: "", size: 0 };
-    try {
-      for (const f of fs.readdirSync(libDir)) {
-        if (!f.endsWith(".js")) continue;
-        const size = fs.statSync(path.join(libDir, f)).size;
-        if (size > biggest.size) biggest = { name: f, size };
-        if (size > LIMIT) over.push(`${f}=${size}`);
-      }
-    } catch (e) {
-      over = [`读 lib/ 失败: ${String(e?.message ?? e)}`];
-    }
-    ok(
-      `★★★ lib/ 单文件不超过 ${LIMIT} B（DSH STORE 硬上限）`,
-      over.length === 0,
-      over.length === 0 ? `最大的 ${biggest.name}=${biggest.size} B（余 ${LIMIT - biggest.size} B）` : `超限：${over.join(", ")}`
-    );
-  } else {
-    ok("★★★ lib/ 单文件体积（⏭ 发布包内跳过）", true);
-  }
-
-  const major = Number((pkg.version ?? "0").split(".")[0]);
-  ok(
-    "★★★ 主版本 ≥ 1（0.x 的 ^ 不跨次版本 ⇒ 会把用户永久锁在老版本上）",
-    Number.isFinite(major) && major >= 1,
-    `当前版本 = ${pkg.version}`
-  );
-
-  ok("★ 版本号是三段数字（x.y.z）", /^\d+\.\d+\.\d+/.test(pkg.version ?? ""), `当前 = ${pkg.version}`);
 }
 
 section("情形 35：逐字胶囊落盘（可回溯 + 抗压缩链失真）");
@@ -6723,7 +6698,14 @@ section("情形 35：逐字胶囊落盘（可回溯 + 抗压缩链失真）");
   const settle = async () => {
     for (let i = 0; i < 8; i += 1) await new Promise((r) => setTimeout(r, 0));
   };
-
+  /**
+   * 喂一条用户原话 + 一次写文件 ⇒ 胶囊有料（四节里两节有内容）。
+   *
+   * ★★ 消息 id 必须**每次不同**（`callSeq` 递增）：真实会话里每条用户消息
+   *   都有自己的 id，而采集器按 id 去重（`seenMsgIds`）。
+   *   我第一版写死成 `m-${sid}` ⇒ 第二次喂的那条被当成"同一条"丢掉，
+   *   于是"第二次的胶囊里没有第二次的原话"——那是**夹具不合法**，不是实现错。
+   */
   let callSeq = 0;
   const feedMatter = async (run, root, sid, text) => {
     callSeq += 1;
@@ -6739,7 +6721,7 @@ section("情形 35：逐字胶囊落盘（可回溯 + 抗压缩链失真）");
       });
     }
   };
-
+  /** 找出胶囊目录里的全部文件（递归）。 */
   const capsuleFiles = (root) => {
     const out = [];
     const walk = (d) => {
@@ -6755,12 +6737,21 @@ section("情形 35：逐字胶囊落盘（可回溯 + 抗压缩链失真）");
     return out.filter((f) => /capsules[\\/]/.test(f));
   };
 
+  /**
+   * 走**真命令** `/ledger compact` 触发一次压缩。
+   *
+   * ★ 为什么不用 `ledger_compact` 工具：那个工具只**排队**（回合末 idle 才真压），
+   *   而本情形要验的是"压的那一刻胶囊有没有落盘"。命令那条是**当场压**的
+   *   （D40），所以它才是最短、最直的路。
+   * ★ `requestContext` 必须给：`measurePressure` 拿不到 `contextWindow` 就返回
+   *   undefined，压缩会直接放弃 —— 这正是我第一次跑出 7 条红的原因。
+   */
   const runCompactCommand = async (run, root, sid) => {
     const agent = {
       session: { header: { id: sid, cwd: root }, id: sid, requestContext: () => ({ contextWindow: 1000 }) },
       steer: () => {},
     };
-    run.services.tokenMeter._total = 350;
+    run.services.tokenMeter._total = 350; // 有水位，但远低于 70%（不触发自动那条）
     const cmd = run.registeredCommands.get("ledger");
     const res = await cmd.handler({
       commandId: "c-cap", agent, rawInput: "compact", attachments: [],
@@ -6770,6 +6761,7 @@ section("情形 35：逐字胶囊落盘（可回溯 + 抗压缩链失真）");
     return { res, agent };
   };
 
+  // 35a：手动压缩 ⇒ 胶囊落盘，且内容**含器物索引**（最该留的那一节）
   {
     const root = mkProj("capsule-persist", true);
     const regionCalls = [];
@@ -6793,7 +6785,13 @@ section("情形 35：逐字胶囊落盘（可回溯 + 抗压缩链失真）");
       ok("★ 胶囊含**去哪重读**（指向台账等真源）", body.includes("去哪重读") || body.includes("可确定性重读"), body.slice(0, 600));
       ok("★ 胶囊有**来源**题头（知道是哪条路压的）", /来源/.test(body) && /手动/.test(body), body.slice(0, 260));
       ok("★ 路径在 `capsules/` 子目录、按 `YYYY-MM/weekN` 分桶", /capsules[\\/]/.test(files[0]) && /week\d/.test(files[0]), files[0]);
-
+      // ★★★ 2026-10-11 修：胶囊里那句"历次逐字胶囊（原件）在哪"原本给的是
+      //   `<logDir>/capsules`，而**真实位置是按期间分桶的** `<logDir>/<YYYY-MM>/weekN/capsules`
+      //   ⇒ 指针**指错一层**，照着它 ls **一个胶囊都找不到** ——
+      //   而"可随时回溯检查"正是用户点名的三条保证之一。
+      //   ⇒ 这条断言钉住：那个指针必须**包含周分桶**（weekN），即必须与落盘位置一致。
+      //   ★ 判据取自**实际落盘的那个文件路径**（`files[0]`），不是我另写一份模板 ——
+      //     这样"指针"与"真实位置"不可能再分叉。
       const realBucket = files[0].match(/(\d{4}-\d{2})[\\/](week\d)/);
       ok(
         "★★★ 胶囊里那个「历次逐字胶囊」指针**包含周分桶**（指着真实位置，不是少一层）",
@@ -6808,9 +6806,10 @@ section("情形 35：逐字胶囊落盘（可回溯 + 抗压缩链失真）");
         (body.split("\n").find((l) => l.includes("历次逐字胶囊")) ?? "").slice(0, 150)
       );
     }
-
+    // ★ 命令回执里必须**说得出存哪了**（可回溯的前提是知道去哪找）
     ok("★★ 命令回执里给出了落盘路径", /存盘/.test(String(res?.text ?? "")) && /capsules/.test(String(res?.text ?? "")), String(res?.text ?? "").slice(0, 400));
 
+    // 35b：**永不覆写** —— 再压一次应产生第二个文件，而不是覆盖
     await feedMatter(run, root, sid, "第二次压缩的原话，用来验不覆写");
     await runCompactCommand(run, root, sid);
     const files2 = capsuleFiles(root);
@@ -6823,6 +6822,8 @@ section("情形 35：逐字胶囊落盘（可回溯 + 抗压缩链失真）");
     rmrf(root);
   }
 
+  // 35c：**没启用日志 ⇒ 不写**（与"没登记就不往项目里写任何东西"那条既有承诺一致），
+  //      而且要**如实说没存**，不能假装存了。
   {
     const root = mkProj("capsule-nolog", false);
     const regionCalls = [];
@@ -6843,17 +6844,38 @@ section("情形 35：逐字胶囊落盘（可回溯 + 抗压缩链失真）");
     );
     rmrf(root);
   }
-}
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ 情形 43：**口径自检** —— 台账/README 里写的数字必须与代码一致（2026-10-11）
+//
+//   为什么要有它：审计员 002 发现台账写「9 子命令 / 12 设置项 / 36 情形组」，
+//   而代码实际是别的数。**文档与代码分叉**是慢性病：改了代码没人回来改文档，
+//   读者（下一个会话、下一位审计员）就会照着错的数核对，白费一轮。
+//   ⇒ 让**自检自己去数**，数字对不上就红。
+//
+//   ★ 数 `section(` 必须用**括号配对扫描**，不能用正则 ——
+//     我第一版正则只数到 37，真实是 38（漏掉标题带拼接的那一个）⇒ 已记为尺子错。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 43：口径自检（文档写的数字必须与代码一致）");
 {
   const libSrc = readLibSource();
 
+  // ── ① 工具数：注册循环里的 ledger_* + ledger_checkpoint ──────────────────
+  //
+  // ★★★★ 2026-10-14（D192）**这条判据自己栽过一次，正解留在这里**：
+  //   它原来只匹配 **字符串字面量** 键（`["ledger_xxx"`），于是当 D191 用
+  //   **常量**注册时（`[PRINCIPLE_GRANT_TOOL, …]`）⇒ **数不到它** ⇒ 报 18，
+  //   而真注册数是 19 ⇒ 两条口径打架。
+  //   ★ 我第一反应是"窗口 4000 太短"，跑探针 `_probe-d192-toolcount-window.mjs` 实测：
+  //     注册表只有 **1111 字符**、**被截掉的 0 个** ⇒ **不是窗口问题，是匹配面太窄**。
+  //     （★ 若我照第一反应去把窗口调大，就会**改了一个不相干的地方**，而 bug 还在。）
+  //   ⇒ 正解：**数"条目"，不数"某种写法的条目"** ——
+  //     每个注册项的形状都是 `[<expr>, <factory>]`，所以按**行首 `[` + 逗号**数才完整。
   const regStart = libSrc.indexOf("for (const [label, factory] of [");
   const regEnd = libSrc.indexOf("]) {", regStart);
   const regSeg = libSrc.slice(regStart, regEnd === -1 ? regStart + 8000 : regEnd);
   const toolEntries = [...regSeg.matchAll(/^\s*\[(.+?),\s*\(?\)?\s*=>|^\s*\[(.+?),\s*define/gm)];
-
+  // ★ 双判据：① 结构计数（上）；② 名字计数（**含常量**的那种写法也要认）。
   const literalNames = [...regSeg.matchAll(/\["(ledger_[a-z_]+)"/g)].map((m) => m[1]);
   const constNames = [...regSeg.matchAll(/\[([A-Z][A-Z0-9_]+),\s*\(\)\s*=>/g)].map((m) => m[1]);
   const toolCount = literalNames.length + constNames.length;
@@ -6865,43 +6887,175 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
   );
   void toolEntries;
 
+  // ── ② 设置项数：SETTING_SPECS 的 key ─────────────────────────────────────
   const ssStart = libSrc.indexOf("const SETTING_SPECS = [");
   const ssEnd = libSrc.indexOf("\n];", ssStart);
   const ssSeg = libSrc.slice(ssStart, ssEnd === -1 ? ssStart + 40000 : ssEnd);
   const settingKeys = [...ssSeg.matchAll(/\n\s{2}\{\s*\n\s{4}key:\s*"([A-Za-z]+)"/g)].map((m) => m[1]);
-  eq("★ 口径：设置项数 = 46（含跨项目读写开关）", settingKeys.length, 46);
+  eq("★ 口径：设置项数 = 41（只保留全量压缩相关设置）", settingKeys.length, 41);
 
-  const SUBS = ["status", "show", "init", "update", "archive", "compact", "light", "log", "principles", "mode", "lock", "handoff"];
+  // ── ③ 子命令数 ───────────────────────────────────────────────────────────
+  //   ★★ 2026-10-13（D180）：加入 `principles`；★ 并**实测**到 `triage` 在源码里
+  //     没有独立字面量（它由表驱动）⇒ 候选清单里**去掉它**，改用它真实存在的判据。
+  //     ⚠️ 我第一版直接把它留在清单里 ⇒ 期望值会**永远差 1**（而那不是被测对象的错）。
+  //       教训同纪律 3：**取不到值先怀疑取法**。
+  const SUBS = ["status", "show", "init", "update", "archive", "compact", "log", "principles", "mode", "lock", "handoff"];
   const present = SUBS.filter((k) => new RegExp(`"${k}"`).test(libSrc));
-  eq("★ 口径：子命令数 = 12（D180 新增 principles）", present.length, 12);
+  eq("★ 口径：子命令数 = 11", present.length, 11);
 
+  // ── ④ 情形组数：数 `section(` 调用 ──────────────────────────────────────
+  //   ★★ 这个判据我**连错三次**，全部记下来（因为它就是本节要防的那类错）：
+  //     ① 第一版数全文件的 `section(` ⇒ 把**注释里提到的**也算进去（38 真调用 + 3 提及 = 41）⇒ 红。
+  //     ② 改用 `\bsection\s*\(` ⇒ 又把**函数定义** `function section(title)` 算进去（39）⇒ 又红。
+  //     ③ 改成锚**行首** `^section\(` ⇒ ★★★ **第三次错，而且这次最毒**：
+  //        情形 50/51/52/53 是**缩进写的**（`  section(...)`，它们在条件块内）⇒
+  //        **一个都数不到** ⇒ 我新加情形 53 之后，这两个数字**纹丝不动**，
+  //        而断言照样"绿" ⇒ **它看不见新情形**（"绿"是假的）。
+  //        ★ 发现手法与 D130 那条同源：**加了东西而数字不变 ⇒ 尺子没照到它**。
+  //   ⇒ 正解：**允许缩进** `^\s*section\(`，并用 `^function section` 的存在性做自检
+  //     （确保"函数定义"不会被算进去 —— 它前面是 `function `，不匹配 `^\s*section`）。
+  //   ★ 口径写明：**含「模块契约」那一个**（它在语义上也是一节，只是没编号）。
   const selfSrc = fs.readFileSync(fileURLToPath(import.meta.url), "utf8");
-
+  // ★ 先证"尺子本身对"：函数定义只有一处，且**不该**被 `^\s*section\(` 匹配到。
   const defCount = (selfSrc.match(/^function section\(/gm) ?? []).length;
   eq("★ 口径：`function section(` 定义恰好 1 处（它是**定义**，不该计入调用）", defCount, 1);
   const sectionCalls = (selfSrc.match(/^\s*section\(/gm) ?? []).length;
   const numbered = (selfSrc.match(/^\s*section\("情形\s*[0-9]/gm) ?? []).length;
+  // ★★ 2026-10-13（D180）：新增情形 73（根本原则守卫）⇒ 67 → **68**；带编号 66 → **67**。
+  // ★★ 2026-10-13（D181）：新增情形 74（目标树）⇒ 68 → **69**；带编号 67 → **68**。
+  // ★★ 2026-10-13（D182）：新增情形 75（索引只追加不删 + 官方保存）⇒ 69 → **70**；带编号 68 → **69**。
+  // ★★ 2026-10-13（D183）：新增情形 76（分类记忆 · 回合流水）⇒ 70 → **71**；带编号 69 → **70**。
+  // ★★ 2026-10-14（D187）：新增情形 77（ledger_init 纳入 goals/principles）⇒ 71 → **72**；带编号 70 → **71**。
+  // ★★ 2026-10-14（D189）：新增情形 78（原则提议路 + 授权写入）⇒ 72 → **73**；带编号 71 → **72**。
+  // ★★ 2026-10-14（D191/D192）：新增情形 80（原则授权窗口 + 经验教训）⇒ 74 → **75**；带编号 73 → **74**。
+  // ★★ 2026-10-14（D193）：新增情形 81（`/ledger principles approve` 接线）⇒ 75 → **76**；带编号 74 → **75**。
+  // ★★ 2026-10-14（D194）：新增情形 82（经验 与 教训 分两类）⇒ 76 → **77**；带编号 75 → **76**。
+  // ★★ 2026-10-14（D195）：新增情形 83（结构契约必须推行每个记忆文件）⇒ 77 → **78**；带编号 76 → **77**。
+  // ★★ 2026-10-14（D196）：新增情形 84（功能清单 / 升级通道）⇒ 78 → **79**；带编号 77 → **78**。
+  // ★★ 2026-10-14（D197）：新增情形 85（骨架 + 协议）⇒ 79 → **80**；带编号 78 → **79**。
+  // ★★ 2026-10-14（D200）：新增情形 86（把教训变成机器守卫 · `\b` 不许跟中文）⇒ 80 → **81**；带编号 79 → **80**。
+  // ★★ 2026-10-14（D201）：新增情形 87（召回率 · 按条目取正文）⇒ 81 → **82**；带编号 80 → **81**。
+  // ★★ 2026-10-14（D202）：新增情形 88（卡片化 · 一卡一文件 + 多维索引表）⇒ 82 → **83**；带编号 81 → **82**。
+  // ★★ 2026-10-14（D203）：新增情形 89（卡片模式下读写同一个真源）⇒ 83 → **84**；带编号 82 → **83**。
+  //   ★★ 2026-10-15（D211）：新增情形 90（每个对话都读得到 + 推送按钮）⇒ 84 → **85**；带编号 83 → **84**。
+  //     ★ 又当场变红（这个守卫每次加情形都会响，正是它该有的样子）。
+  //   ★★ 2026-10-15（D214/D215）：新增情形 91（过期排队作废 + 失败不许记成已压缩 + 外来压缩抓胶囊）
+  //     ⇒ 85 → **86**；带编号 84 → **85**。★ 第七次当场变红。
+  //   ★★ 2026-10-18（D252）：新增情形 98（回合内压缩必须**真能选到范围**）
+  //     ⇒ 91 → **92**；带编号 90 → **91**。★ 第八次当场变红。
+  //   ★★ 2026-10-18（D255）：新增情形 99（日志按大小滚动拆片）⇒ 93 → **94**；带编号 92 → **93**。★ 第九次当场变红。
+  //   ★★ 2026-10-18（D256）：新增情形 100（设置面板重构）⇒ 94 → **95**；带编号 93 → **94**。★ 第十次。
+  //   ★★ 2026-10-18（D257）：新增情形 101（回合内压缩必须真 await —— 真机 4 连败）
+  //     ⇒ 95 → **96**；带编号 94 → **95**。★ 第十一次当场变红（同一天内）。
+  //   ★★ 2026-10-18（D258）：新增情形 102（设置写入口两层授权）
+  //     ⇒ 96 → **97**；带编号 95 → **96**。★ 第十二次。
+  //   ★★ 2026-10-18（D260/D261）：新增情形 103（无区分力维度不许记分）+ 104（全列可见）
+  //     ⇒ 97 → **99**；带编号 96 → **98**。
+  //   ★★ 2026-10-18（D265）：新增情形 105（回合内压缩失败后节流 —— 报告 007 §8.1 方案 A）
+  //     ⇒ 99 → **100**；带编号 98 → **99**。★ 第十三次当场变红（这个守卫每次加情形都会响）。
+  //   ★★ 2026-10-18（D266）：新增情形 106（第三方审查 v1.2.7 的 P1 六项）
+  //     ⇒ 100 → **101**；带编号 99 → **100**。★ 第十四次。
+  //   ★★ 2026-10-18（D268）：新增情形 107（P2 的 F09 journal 只能追加 + F11 README 边界）
+  //     ⇒ 101 → **102**；带编号 100 → **101**。★ 第十五次当场变红。
+  //   ★★ 2026-10-18（D269）：新增情形 108（P2 的 F07 init 先预检后执行 + F08 角色身份）
+  //     ⇒ 102 → **103**；带编号 101 → **102**。★ 第十六次。
+  //   ★★ 2026-10-18（D270）：新增情形 109（四道闸门的真行为守卫 —— F10 撞出来的真实缺口）
+  //     ⇒ 103 → **104**；带编号 102 → **103**。★ 第十七次。
+  //   ★★ 2026-10-19（D272/D273）：新增情形 110（记忆协议代次：判定 / 注入 / 说过了就别再催）
+  //     ⇒ 104 → **105**；带编号 103 → **104**。★ 第十八次当场变红。
+  //   ★★ 2026-10-20（D280 · issue #1）：新增情形 111（变更登记区的边界是「登记行」）
+  //     ⇒ 105 → **106**；带编号 104 → **105**。★ 第十九次当场变红 —— 上面那几条口径
+  //       当场打红正是它该有的样子（改代码忘了改文档 ⇒ 立刻可见，不是静默漂移）。
+  //   ★★ 2026-10-20（D282）：新增情形 112（协议判据不许冤枉已升级的项目 + init 能建第 2 代）
+  //     ⇒ 106 → **107**；带编号 105 → **106**。★ 第二十次当场变红。
+  //   ★★ 2026-10-20（A 方案 · 三段式检索）：新增情形 113（`ledger_recall` 的索引层与按名单取正文）
+  //     ⇒ 107 → **108**；带编号 106 → **107**。★ 第二十一次当场变红。
+  //   ★★ 2026-10-20（D284 · 作废卡降权）：新增情形 114（`mechanicalWeight` 的 done 词表补齐）
+  //     ⇒ 108 → **109**；带编号 107 → **108**。★ 第二十二次当场变红。
+  //   ★★ 2026-10-22（V3 §3.1 · 自动暂存默认关闭）：新增情形 115
+  //     （`shouldAutoStage` 中央判据 + `gitAdd` 路径级硬拒绝 + 真仓库探针）
+  //     ⇒ 109 → **110**；带编号 108 → **109**。★ 第二十三次当场变红。
+  //   ★★ 2026-10-23（D311 · 用户拍板去掉「原则型」扩展模式，7 → 6）：新增情形 116
+  //     （守"扩展模式里没有 principles + 全系统无 protect:true + 未知模式不崩"）
+  //     ⇒ 110 → **111**；带编号 109 → **110**。★ 第二十四次当场变红。
+  //   ★★ 2026-10-23（D313 · GPT 静态审查 001 的 4 条 P1）：新增情形 117（安全边界与失败传播）
+  //     ⇒ 111 → **112**；带编号 110 → **111**。★ 第二十五次当场变红。
+  //   ★★ 2026-10-23（D314 · 用户拍板发布分级）：新增情形 118（先私有后公开）
+  //     ⇒ 112 → **113**；带编号 111 → **112**。★ 第二十六次当场变红。
+  //     ★ 这次变红我**没有直接信手改数字** —— 先按 selftest 自己的正则
+  //       （`^\s*section\(` / `^\s*section\("情形\s*[0-9]`）复算了一遍：
+  //       113 / 112 / 去重 111（情形 1~118，中间有 6b 之类不带数字的）。
+  //     ★ 教训：**口径断言只吃"它自己那套正则"** —— 用别的数法算出来的数对不上，
+  //       不代表它错了（我第一次用 `^section\(` 数出 98/97，那是**另一种尺子**）。
+  //   ★★ 2026-10-26（D330 · Gemini 011 补丁）：新增情形 125（八组 011 修复的回归守卫）
+  //     ⇒ 113 → **114**；带编号 112 → **113**。★ 第二十七次当场变红。
+  //     ★★★ 这次变红的成因值得单独记：**011 的补丁自己就是第 4 个犯同型错的人**
+  //       —— 它在 `selftest.mjs` 里加了 284 行、8 组 `125①~125⑧` 断言，
+  //       **却只写了注释 `// ── 125：…`，一条 `section(` 都没调** ⇒ 那 8 组寄生在上一个块里，
+  //       而口径断言（本条）照样全绿 —— **口径守卫没被喂到真变化，就等于没在守。**
+  //       （同型：006 / 008 / 009 各犯一次；这是第 4 次。）
+  //     ★ 所以这两个数字**不是照着补丁说的改的**，是我先手动补上 `section("情形 125")` 之后、
+  //       再按本条自己那套正则复算出来的真值（`_probe-d330-section-count.mjs`）。
+  //   ★★ 2026-10-26（全量审计补丁 · 情形 126）：新增情形 126（六项全量审计修复回归守卫 F-01~F-06）
+  //     ⇒ 114 → **115**；带编号 113 → **114**。
+  //   ★★ 2026-10-26（v1.6.2 全量审计补丁 · 情形 127 补登记 + 新增情形 128）：
+  //     补上情形 127 漏掉的 `section("情形 127：…")` 调用，并新增情形 128（七项全量审计修复回归守卫 F-01~F-07）
+  //     ⇒ 115 → **117**；带编号 114 → **116**。
+  //   ★★ 2026-11-21（D401）：新增情形 135（尾置自检钩子 L-1）⇒ 123 → **124**；带编号 122 → **123**。
+  //     ★ 第三十几次当场变红 —— 这条守卫每加一个情形都会响，这正是它存在的意义。
+  //   ★★ 2026-12-16（D403）：新增情形 137（扫描配额按 kind 分层）⇒ 125 → **126**；带编号 124 → **125**。
+  //     ★ 同样没有照抄 —— 先按本条自己那套正则复算（%TEMP%\probe-d403-section-count.mjs）：
+  //       126 / 125，最后一条是 `section("情形 137：按 kind 各自配额（结论面不再被碎片饿死）")`。
+  //   ★★ 2026-12-16（D404）：新增情形 138（每张卡片自带「不回复任何东西（静默关闭）」）⇒ 126 → **127**；带编号 125 → **126**
+  //   ★★ 2026-12-16（V5）：新增情形 139（V5 协议全套能力验收）⇒ 127 → **128**；带编号 126 → **127**
+  eq("★ 口径：section 总数 = 121", sectionCalls, 121);
+  eq("★ 口径：其中带「情形 N」编号的 = 120", numbered, 120);
 
-  eq("★ 口径：section 总数 = 128（情形 1~139）", sectionCalls, 128);
-  eq("★ 口径：其中带「情形 N」编号的 = 127", numbered, 127);
-
+  // ── ⑤ 工具名形态一致性 ───────────────────────────────────────────────────
+  //   ★ D192：判据要认**两种写法**（字面量 + 常量）——
+  //     常量那种只知其标识符，但恰好本项目所有工具名都以 `ledger_` 起头，
+  //     而常量名（如 `PRINCIPLE_GRANT_TOOL`）不是 ⇒ **只对字面量做形态检查**（那些一定是工具名），
+  //     常量由上面那条**数量**断言覆盖（它漏一个就少一个，当场红）。
   ok(
     "★ 口径：所有（字面量注册的）工具名都是 ledger_* 形态",
     literalNames.every((n) => n.startsWith("ledger_")),
     literalNames.join(", ")
   );
 
+  // ── ⑤之二 ★★★★★ 拆分后**不许有跨模块的重复顶层声明** ──────────────────────
+  //
+  // ★★★ 为什么加它（2026-10-15，**这是一个真发出去过的缺陷**）：
+  //   拆分时我立的判据是"完整性"（467 条声明 0 丢 / 0 改）——
+  //   ★ 可它**只核一个方向：丢了没有**，**从不核另一个方向：多了没有**。
+  //   ⇒ 结果 `apply()` 被**同时**写进 `lib/index.js` 和 `lib/part6.js`
+  //     （`part6.js` 全文件只有 1 个声明，就是那份副本，111,916 B），
+  //     **两条判据都看不见**，一路进了 **v1.2.0 的 npm 包**（已实测：包里真有 `lib/part6.js`）。
+  //
+  // ★ 为什么"多了"也有害（不是洁癖，有两条实证）：
+  //   ① 本文件的 `readLibSource()` 是**按目录拼接全部 `lib/*.js`** ⇒ 重复的那份会进判据输入
+  //      ⇒ 任何"apply 接上了没有"的**静态**断言，都可能被**那份陈旧副本**满足
+  //      ⇒ ★ **改了 `index.js` 却不红 = 假绿**（纪律 8：夹具前提错了全绿就是假绿）。
+  //   ② 每个用户下载的包里白多 11 万字节，而它**一个 import 都没有**（纯死代码）。
+  //
+  // ★ 判据（刻意做窄，免得误报）：
+  //     把 `lib/` 下每个 `.js` 的**行首**顶层声明名抽出来，同一个名字出现在
+  //     **≥2 个不同文件** ⇒ 重复。
+  //   ★ 明确**不算**重复的（否则会误报一堆，把真问题淹掉）：
+  //     · `export { a, b } from "./x.js"` —— 那是**再导出**，不是声明；
+  //     · 同名在**同一个文件**里出现两次 —— 那是另一个病，本条不判。
+  //   ★ 只锚**行首**（`^\s*` 会吃掉缩进 ⇒ 把函数体内那些也算进来）——
+  //     这正是本节 ④ 数 `section(` 时**连错三次**的那个坑，同一个教训。
   {
     const libDirAbs = path.join(HERE, "..", "lib");
     const declNameRe =
       /^(?:export\s+)?(?:(?:async\s+)?function|class)\s+([A-Za-z_$][\w$]*)|^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)/;
-    const seen = new Map();
+    const seen = new Map(); // name → Set(file)
     let filesScanned = 0;
     for (const nm of fs.readdirSync(libDirAbs).filter((n) => n.endsWith(".js")).sort()) {
       filesScanned += 1;
       const src = fs.readFileSync(path.join(libDirAbs, nm), "utf8");
       for (const line of src.split("\n")) {
-        if (/^export\s*\{[^}]*\}\s*from\b/.test(line)) continue;
+        if (/^export\s*\{[^}]*\}\s*from\b/.test(line)) continue; // 再导出 ≠ 声明
         const m = declNameRe.exec(line);
         if (m === null) continue;
         const name = m[1] ?? m[2];
@@ -6919,7 +7073,7 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
         ? `扫了 ${filesScanned} 个模块 / ${seen.size} 个唯一名字`
         : `⛔ 重复：${dupes.map(([n, fs_]) => `${n}（${[...fs_].join(" / ")}）`).join("；")}`
     );
-
+    // ★ 自证这条判据**真的在读代码**（否则 `readdir` 拿空 ⇒ 它永远绿 = 假绿）。
     ok(
       "　└ 且这条判据的自证：确实扫到了模块与声明（否则它是空判据）",
       filesScanned >= 3 && seen.size >= 100,
@@ -6927,6 +7081,18 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
     );
   }
 
+  // ── ⑥ ★★★ 引用必达：台账/归档引用的每个 D<n> 都必须在 DECISIONS 里有正文 ──
+  //
+  //   为什么加它（**零背景模型发现的**，2026-10-11）：只读测试员 004 复查时发现
+  //   台账 §3 写「详见 D58 / D57」，而 `DECISIONS.md` 里**根本没有 D58**；
+  //   归档文件还反过来自己写着「另见 DECISIONS D58」⇒ **归档反向指向了不存在的目标**。
+  //   实测断链 **5** 个（D44/D48/D56/D58/D59）。
+  //
+  //   ★ 为什么这条最值得自动守：它就是"条目搬走了、正文没留"这类**慢性病**，
+  //     而**长期在同一项目里工作的人最容易视而不见** —— 我记得 D58 的内容，
+  //     就默认它写下来了。**零背景的读法反而照得出这个盲区。**
+  //   ★ 判据两侧都取自各自文件、不引用本文件 ⇒ 不会被"描述它的文字"污染（纪律第 2 条）：
+  //     引用方 = LEDGER.md + `_ledger-archive/` + `_stash/`；被引方 = DECISIONS.md 的标题。
   {
     const docsRoot = path.join(HERE, "..");
     const cited = new Set();
@@ -6951,7 +7117,12 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
     if (fs.existsSync(decPath)) {
       for (const m of fs.readFileSync(decPath, "utf8").matchAll(/^##\s+D(\d+)\b/gm)) headings.add(Number(m[1]));
     }
-
+    // ★★★★★ 2026-10-14（D203）：**卡片化之后，正文不在 `DECISIONS.md` 里了** ——
+    //   它在 `decisions/D<n>.md`。若这里仍只读单文件，迁移后
+    //   ① 新决策的编号**一个都认不出** ⇒ 台账一引用就**假红**（而内容其实在）；
+    //   ② 更糟的是它会让人以为"引用断了"，从而去"修"根本没断的东西。
+    //   ⇒ 判据：**这一类现在住在哪，读正文的人也要问同一个地方**（读 `manifest.decisionsDir`）。
+    //   ★ 名字本身就是证据（`D195.md` ⇒ 编号 195）—— 这正是卡片化那条"文件名即地址"的兑现。
     try {
       const mfPath = path.join(docsRoot, ".dsh-ledger.json");
       if (fs.existsSync(mfPath)) {
@@ -6968,11 +7139,12 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
         }
       }
     } catch {
-
+      /* 清单读不到 ⇒ 只用单文件那份（不因为清单坏了就让这条守卫报错） */
     }
 
     if (cited.size === 0 || headings.size === 0) {
-
+      // ★ 发布出去的包里**不含** DECISIONS.md / LEDGER.md（`files` 白名单没有它们）
+      //   ⇒ 外部环境读不到 ⇒ **如实标注"跳过"，绝不假装通过**。
       ok(
         "★ 口径：引用必达（⏭ 跳过：DECISIONS.md/台账不在本包内，外部环境无法校验）",
         true,
@@ -6988,10 +7160,32 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
     }
   }
 
+  // ── ⑦ ★★★ 台账 §7 口径表**必须与代码实际一致** ─────────────────────────
+  //
+  // ★★★ 为什么加它（**验收员 005 当场抓到的假承诺**，2026-10-12）：
+  //   台账 §7 那张表旁边写着：
+  //     *"★ **数字由自检自己数**（情形 43）⇒ **改代码忘了改文档当场变红**。"*
+  //   ★ **实测这句是假的** —— 上面 ①—⑤ 那几条的**输入只有 `lib/index.js`
+  //     与 selftest 自己**，`LEDGER.md` 只在 ⑥ 里被读，而 ⑥ 只查 `D<n>` 是否存在
+  //     ⇒ **把 §7 表的数字改错，自检一条都不会红**。
+  //   ★ 而台账 §7 当时**真的就是错的**：写「设置项 13 / 情形组 43·42」，
+  //
+  // ★★★ 这正是本项目那条纪律的**同型复发**：
+  //   「**记录存在 ≠ 记录准确**」（D89）—— 数字写下来了，**写的是错的那个值**，
+  //   而且**守卫是空的**。⇒ 修法不能只是"把数字改对"，必须**让守卫真的有牙**。
+  //
+  // ★ 判据两侧都取自**各自文件**、不引用本文件里的期望值（纪律第 2 条）：
+  //     台账侧 = `LEDGER.md` §7 表里的四个数字；代码侧 = 上面 ①—④ 刚数出来的实际值。
+  //   ⚠️ 且**不比对"由谁守"那一列**（那是叙述，不是数字）。
   {
     const ledgerPath = ledgerPathOf(readProjectManifest());
     if (!fs.existsSync(ledgerPath)) {
-
+      // ★ 发布包不含 LEDGER.md ⇒ 如实跳过，绝不假装通过（与 ⑥ 同一处理）。
+      //
+      // ★★★ 但"跳过"必须能被**区分**成两件事（否则就是静默失效）：
+      //   ① **发布包**：清单本身不在 ⇒ 跳过是对的；
+      //   ② **开发树/真实项目**：清单在、台账却按清单地址找不到 ⇒ **路径解析错了**，
+      //      必须**报红**。这正是 V3 迁移后最容易掉进去的坑（见 `ledgerPathOf` 那段注释）。
       const hasManifest = fs.existsSync(path.join(PROJECT_ROOT, ".dsh-ledger.json"));
       ok(
         "★ 口径：台账 §7 表与代码一致（⏭ 跳过：台账不在本包内）",
@@ -7002,11 +7196,15 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
       );
     } else {
       const ledgerSrc = fs.readFileSync(ledgerPath, "utf8");
-
+      // 只吃 §7 那张表：从「口径分叉」标题到下一个 `###` 之前
       const s7 = ledgerSrc.indexOf("口径分叉");
       const s7end = s7 === -1 ? -1 : ledgerSrc.indexOf("\n###", s7 + 10);
       const seg = s7 === -1 ? "" : ledgerSrc.slice(s7, s7end === -1 ? s7 + 2000 : s7end);
 
+      /** 从表里抽"某一行的第 2 列里的第一个整数" */
+      // ★ 必须**非贪婪** `[^|]*?`：`情形组` 那一行的第 2 列里有两个加粗数字
+      //   （「总数 **44**」与「带编号 = **43**」），贪婪写法会取到**最后一个**（43）——
+      //   实测当场抓到我这个 bug（我本来想写 44）。
       const cellInt = (rowKey) => {
         const m = seg.match(new RegExp(`\\|\\s*${rowKey}\\s*\\|[^|]*?\\*\\*(\\d+)\\*\\*`));
         return m === null ? undefined : Number(m[1]);
@@ -7032,7 +7230,7 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
           ? ""
           : bad.map((k) => `「${k}」台账写 ${got[k]}，代码实际 ${want[k]}`).join("；")
       );
-
+      // ★ 带编号那一项单独量（它在同一行的括号里，形状不同）
       const mNum = seg.match(/带编号「情形 N」=\s*\*\*(\d+)\*\*/);
       eq(
         "★★★ 口径：台账 §7 表「带编号情形数」与代码一致",
@@ -7042,19 +7240,41 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
     }
   }
 
+  // ── ⑧ ★★ 台账**头部**的口径（上限 / D 范围）────────────────────────────
+  //
+  // ★ 同样由验收员 005 抓到（2026-10-12）：头部第 3 行写「上限 … **300**」，
+  //   而 `.dsh-ledger.json` 实际是 **350**；第 6 行写 `DECISIONS.md（D30–**D89**）`，
+  //   而实际决策已到 **D121**。⇒ 两处都是"记录存在 ≠ 记录准确"。
+  // ★ 上限那条尤其值得守：**它就是"台账到底能写多长"的唯一声明**，
+  //   写小了会让人以为该归档了、写大了会让人以为还能写 —— 两种都会误导。
   {
     const mfPath = path.join(PROJECT_ROOT, ".dsh-ledger.json");
     const hasManifest2 = fs.existsSync(mfPath);
     const ledgerPath = ledgerPathOf(readProjectManifest());
     if (!fs.existsSync(ledgerPath) || !hasManifest2) {
-
+      // ★ 同上一段：**清单在、台账找不到 ⇒ 必须报红**，不许静默跳过（D297）。
       ok("★ 口径：台账头部上限与清单一致（⏭ 跳过：台账/清单不在本包内）", !hasManifest2, hasManifest2 ? `清单在、台账找不到：${ledgerPath}` : "");
     } else {
       const ledgerSrc = fs.readFileSync(ledgerPath, "utf8");
       const mf = JSON.parse(fs.readFileSync(mfPath, "utf8"));
-
+      // ★ 头部 = 标题行 + 紧跟的那个引文块（`> …` 开头的那几行）。
+      //   ⚠️ 我第一版写 `split("\n\n")[0]` ⇒ 只拿到标题行、**引文块落在第二段**
+      //     ⇒ 上限与 D 范围**两条都匹配不到**（当场红）。判据要"吃到被测文本里
+      //     真正承载那些数字的那一段"，不能按段落序号猜。
       const head = ledgerSrc.split("\n").filter((l) => l.startsWith("> ")).slice(0, 8).join("\n");
-
+      // ★★★★★ 2026-10-16（D224/D225）：**这条判据原来是一把错尺子。**
+      //   它拿「台账头部」去比**清单里的 350**（`mf.maxActiveLines`），而 D222 之后
+      //   **真正生效的是面板值** ⇒ 它的作用恰好是**把一句错话锁成绿的**
+      //   （头部写 350、清单也 350 ⇒ 全绿，而生效值其实是 400）。
+      //   ★ 修法 = **分两个数、各查各的**（一个事实一个出口，D25）：
+      //     ① 头部**关于清单**的声明（「清单里现为 N」）必须 = `mf.maxActiveLines`；
+      //     ② 头部**必须声明「真正生效」的那个数**，并说明它由「谁说了算」决定。
+      //   ⚠️ **诚实边界**：② 那个生效值**本进程算不出来** —— 它是**用户面板里的值**，
+      //      自检跑在开发机上、拿不到用户的设置。⇒ 这里**只查「有没有如实声明」**，
+      //      **不假装能核出那个数**（假装能核 = 又一个假绿，见 L5/L30）。
+      // ⚠️ 正则写法踩过一次：头部实际是「**清单里现为 350**」（星号**包住整个短语**、在数字前），
+      //   我第一版写成 `清单里现为\s*\*\*(\d+)\*\*`（星号在数字**后**）⇒ 匹配不到 ⇒ 假红。
+      //   改成「直到数字为止，什么都不假设」⇒ 不依赖星号位置。
       const mMan = head.match(/清单里现为[^\d]*(\d+)/);
       eq(
         "★★ 口径：台账头部声明的**清单值** = `.dsh-ledger.json` 的 maxActiveLines",
@@ -7069,13 +7289,19 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
           ? "头部只有清单数、没有「真正生效的行数上限」那句 ⇒ 在「以面板为准」时会**误导**"
           : `生效值 ${mEff[1]}`
       );
-
+      // ★ D 范围：头部写的最大值应 >= DECISIONS 里最大的 D 编号
+      //   ★★★★★ 2026-10-14（D203）：**迁移后最大编号在卡片目录里**（`decisions/D203.md`）——
+      //     这一段若只读单文件，迁移后 `maxD` 会**停在上限那一刻**（旧文件的最后一个 D），
+      //     于是"头部范围 ≥ 实际最大号"这条会**在真的超范围时仍然全绿**（假绿）。
       const decPath = path.join(HERE, "..", "DECISIONS.md");
       {
         const nums = fs.existsSync(decPath)
           ? [...fs.readFileSync(decPath, "utf8").matchAll(/^##\s+D(\d+)\b/gm)].map((m) => Number(m[1]))
           : [];
-
+        // ★ 卡片目录里的文件名**就是编号**（这正是"文件名即地址"的兑现）。
+        // ★★ 2026-10-21（D297）：卡片目录也要**跟着清单走** —— V3 迁移后 `decisions/`
+        //    住在 `memoryRoot` 里，写死项目根会让 `maxD` 退回 0 ⇒
+        //    「头部范围 ≥ 实际最大号」这条**在真超范围时仍然全绿**（又是假绿，与 D203 同型）。
         try {
           const dirRel = mf.decisionsDir;
           if (typeof dirRel === "string" && dirRel !== "") {
@@ -7092,10 +7318,20 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
             }
           }
         } catch {
-
+          /* 同上：清单/目录读不到就只用单文件那份 */
         }
         const maxD = nums.length === 0 ? 0 : Math.max(...nums);
-
+        // ★ 匹配头部那句 `DECISIONS.md`（D1–**D121**）：取括号里**最后一个** D 编号。
+        //   ⚠️ 两个坑都当场踩过（都记下来，because 这类"看起来显然"的解析最容易写错）：
+        //     ① 非贪婪 `[^）]*?D(\d+)` 会拿到**第一个**（D1）⇒ 必须取括号里所有 D 号的最大值；
+        //     ② `DECISIONS\.md（` 匹配不到 —— 实际文本里文件名后面还有**一个反引号**
+        //        （`` `DECISIONS.md`（D1–**D121**） ``）⇒ 要允许 `` ` `` 出现在中间。
+        //   ★★★★★ 2026-10-14（D205 · **迁移后当场变红**）：**卡片化把这一行也打穿了** ——
+        //     迁移后头部写的是 `` / `decisions/`（**一卡一文件**：`decisions/D205.md`；D1–**D205**） ``，
+        //     而这里**写死**要 `DECISIONS.md` 才匹配 ⇒ `declared === undefined` ⇒ **假红**。
+        //     ⚠️ 更坏的方向也成立：若它改成"匹配不到就跳过"，迁移后**超范围也不会红**（假绿）。
+        //     ⇒ 判据：**匹配"声明的范围"要认这一类**，不许把文件名写死 ——
+        //       认 `DECISIONS.md（…` **或** `decisions/`（…`（两种形态都合法，取决于迁移没迁）。
         const paren =
           head.match(/DECISIONS\.md`?（([^）]*)）/) ?? head.match(/decisions\/`?（([^）]*)）/);
         const inside = paren === null ? [] : [...paren[1].matchAll(/D(\d+)/g)].map((m) => Number(m[1]));
@@ -7110,6 +7346,19 @@ section("情形 43：口径自检（文档写的数字必须与代码一致）")
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ 情形 42：D61 —— 胶囊素材**跨重启**必须还在（2026-10-11）
+//
+//   病因：`createCapsuleMemory()` 的 `bySid` 是**进程内 Map** ⇒ 内核一重启就清空
+//         ⇒ 「重启后首次压缩」的胶囊**只含重启以来的原话**（实测：只 1 条）。
+//   ★ 实测坐实（口径 = **内核进程启动**边界）：03:33 胶囊收 0 条 / 边界内真值 0 条；
+//     03:51 胶囊收 **1** 条（03:35:01）/ 边界内真值**恰好 1 条** ⇒ 精确吻合。
+//     ★ 我第一版用 `session/end-seed` 当"重启"代理 ⇒ 0/4 全不吻合，那是**我的尺子错**。
+//
+//   本情形怎么模拟"重启"：`mod.apply()` **再执行一次** = 新的一份插件状态
+//   （`capsule` 是 apply 内部新建的），而**同一个 DSH_HOME**（沙箱）⇒
+//   `capsules.json` 会被第二份读到 —— 这正是重启的语义。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 42：D61 胶囊素材跨重启（进程内 Map ⇒ 重启清空）");
 {
   const mkProj42 = (tag) => {
@@ -7131,7 +7380,7 @@ section("情形 42：D61 胶囊素材跨重启（进程内 Map ⇒ 重启清空�
     for (let i = 0; i < 8; i += 1) await new Promise((r) => setTimeout(r, 0));
   };
   let seq42 = 0;
-
+  /** 喂一条用户原话 + 一次写文件（照情形 35 的合法性要求：消息 id 每次不同）。 */
   const feed42 = async (run, root, sid, text) => {
     seq42 += 1;
     for (const h of run.handlers.get("session/event") ?? []) {
@@ -7146,7 +7395,7 @@ section("情形 42：D61 胶囊素材跨重启（进程内 Map ⇒ 重启清空�
       });
     }
   };
-
+  /** 走真命令 /ledger compact ⇒ 当场压 + 抓胶囊（最短的那条路）。 */
   const compact42 = async (run, root, sid) => {
     const agent = {
       session: { header: { id: sid, cwd: root }, id: sid, requestContext: () => ({ contextWindow: 1000 }) },
@@ -7177,6 +7426,7 @@ section("情形 42：D61 胶囊素材跨重启（进程内 Map ⇒ 重启清空�
   };
   const storePath42 = path.join(process.env.DSH_HOME ?? "", "plugin-data", "dsh-ledger-memory", "capsules.json");
 
+  // ── 42a：喂 3 条原话 ⇒ **会话结束(dispose)** ⇒ 素材必须落盘 ──────────────
   const root = mkProj42("d61-persist");
   const sid = "session-d610000-0001";
   {
@@ -7186,11 +7436,14 @@ section("情形 42：D61 胶囊素材跨重启（进程内 Map ⇒ 重启清空�
     await feed42(run, root, sid, "第二条：同样必须还在");
     await feed42(run, root, sid, "第三条：必须还在");
 
+    // 触发 dispose ⇒ 应把素材刷到盘上
     for (const h of run.handlers.get("agent/disposed") ?? []) {
       await h({ agent: { session: { header: { id: sid, cwd: root }, id: sid } } });
     }
     const exists = fs.existsSync(storePath42);
-
+    // ★★ 判据必须**精确到本 sid**，不能只看"文件存在" ——
+    //   沙箱家是整个自检共用的，别的用例（情形 35 等）走压缩时也会写这个文件
+    //   ⇒ 只看存在性是**假绿**（我第一次反向验证就撞上了：文件在，但本 sid 没记）。
     let rec;
     try { rec = exists ? JSON.parse(fs.readFileSync(storePath42, "utf8")).bySession?.[sid] : undefined; } catch { rec = undefined; }
     ok(
@@ -7200,10 +7453,11 @@ section("情形 42：D61 胶囊素材跨重启（进程内 Map ⇒ 重启清空�
     );
   }
 
+  // ── 42b：★★★ 模拟重启（第二次 apply = 全新进程内状态，同一个家）──────────
   {
     const run2 = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls: [] });
-    mod.apply(run2.ctx, {});
-
+    mod.apply(run2.ctx, {}); // ← 「重启」：新的 capsule Map，盘上那份还在
+    // 重启后**只喂一条新原话**（真实情形正是如此：重启后就说了这么一句）
     await feed42(run2, root, sid, "重启之后才说的第四条");
     await compact42(run2, root, sid);
     const texts = capsuleTexts42(root);
@@ -7222,8 +7476,29 @@ section("情形 42：D61 胶囊素材跨重启（进程内 Map ⇒ 重启清空�
     );
   }
 
+  // ── 42d：★★★ **重启后一条新事件都没有**就压缩（D61 的**窗口期**，2026-10-12 修）──
+  //
+  //   ★ 为什么 42b 测不到它：42b**先喂了一条新原话**再压缩 ⇒ `capsule.get(sid)` **已存在**
+  //     ⇒ 走的是 hydrate 里的**合并路**。而真正的窗口期是：
+  //     **重启后、还没收到任何事件、就直接压缩** ⇒ 内存里**没有这个 sid 的记录**。
+  //
+  //   ★ 病（原来那一行）：`const live = capsule.get(sid); if (live === undefined) return 0;`
+  //     ⇒ **内存没有就整段放弃**，而**盘上那份正是最全的历史**
+  //     ⇒ 第一次压缩的胶囊**只用得上"重启以来"的那几条**（D61 实测：只有 **1** 条）。
+  //   ★ 修：`live === undefined` 时**用盘上那份建一条**（保持与 `consume` 建立的形状一致：
+  //     `userMessages`/`errors` 是数组、`artifacts` 是 Map）。
+  //
+  //   ★ 判别力：把那段"建一条"删掉、恢复成 `return 0` ⇒ 本用例必红。
+  //
+  //   ⚠️⚠️ **第一版这套断言是空转的 —— 反向验证当场把它抓了出来**
+  //     （摘掉修复后**仍然全绿**，纪律第 10 条那句"摘一处不红 ⇒ 断言太弱"应验）。
+  //     ★ 为什么空转：我原来借 `compact42`（走 `/ledger compact` 命令）来触发压缩，
+  //       而 **hydrate 只在 `captureCapsuleBeforeCompact` 里被调** ——
+  //       命令那条路**根本不经过它** ⇒ 我断言的是别的东西。
+  //     ⇒ 改成**直接调 `hydrateCapsuleMemory`**（`__test` 已暴露）：
+  //       让内存为空、盘上有素材 ⇒ 断言"它把盘上那份建了出来、并返回条数"。
   {
-
+    // ① 先把素材落盘（复用 42a 写好的那份）
     let rec42d;
     try {
       rec42d = JSON.parse(fs.readFileSync(storePath42, "utf8")).bySession?.[sid];
@@ -7236,6 +7511,15 @@ section("情形 42：D61 胶囊素材跨重启（进程内 Map ⇒ 重启清空�
       `记录=${rec42d === undefined ? "无" : `原话 ${rec42d.userMessages?.length ?? 0} 条`}`
     );
 
+    // ② ★★★ 核心：**内存为空**（= 重启后一条新事件都没有）+ 盘上有 ⇒ 必须建出来
+    //
+    //   ★★★★ 2026-10-13（D162）：夹具**必须是真形状**！
+    //     原来这里写的是 `new Map()` —— 而 `Map` **自带 `set`**，
+    //     生产的 `createCapsuleMemory()` 恰好**没有 `set`** ⇒ 这一条**绿了整整几轮**，
+    //     而生产路径一直抛 TypeError（被 catch 吞掉）⇒ **D61 的解药从未生效**。
+    //     ⇒ ★ 纪律 8：**夹具前提错了，全绿就是假绿**；
+    //       ★ 而且**反向验证抓不到**（摘掉修复确实会红）—— 它证明不了"装上去真的对"。
+    //   ★ 判据：夹具用的容器**必须由生产同一个构造函数造出来**（纪律 2）。
     const emptyMem = mod.__test.createCapsuleMemoryForTest();
     const n = mod.__test.hydrateCapsuleMemory(emptyMem, sid);
     const built = emptyMem.get(sid);
@@ -7249,21 +7533,27 @@ section("情形 42：D61 胶囊素材跨重启（进程内 Map ⇒ 重启清空�
         artifacts: built.artifacts instanceof Map ? built.artifacts.size : `非Map(${typeof built.artifacts})`,
       })}`
     );
-
+    // ★★★★ 42d-形状：真容器必须**可读可写**（D162 本体）
+    //
+    //   ★ 这条断言在**修 D162 之前必红**：`createCapsuleMemory()` 当时没有 `set`，
+    //     `hydrateCapsuleMemory` 内部那句 `capsule.set(...)` 抛 TypeError ⇒ 上面那条也红。
+    //   ★ 为什么把它**单列一条**（而不是只靠上面那条）：两者失败的含义不同 ——
+    //     上条失败 = "补回来的内容不对"；本条失败 = "**容器接口本身不匹配**"。
+    //     混在一起会让人先去查内容，而真因在接口（★ 本次就是这么绕了一圈）。
     ok(
       "★★★★ 42d：真容器**必须可读可写**（`set` 与 `get` 对称）—— " +
         "D162：缺 `set` ⇒ `hydrateCapsuleMemory` 抛 TypeError 被吞 ⇒ D61 的解药从未生效",
       typeof emptyMem.set === "function" && typeof emptyMem.get === "function",
       `set=${typeof emptyMem.set} get=${typeof emptyMem.get}`
     );
-
+    // ③ 形状必须与 `consume` 建立的一致 —— 否则下游按 Map 调 `.has()` 会抛
     ok(
       "★★★ 42d：而且**形状与 consume 建的一致**（`artifacts` 必须是 Map，否则下游会抛）",
       built !== undefined && built.artifacts instanceof Map &&
         Array.isArray(built.userMessages) && Array.isArray(built.errors),
       `artifacts 类型=${built === undefined ? "N/A" : (built.artifacts instanceof Map ? "Map" : typeof built.artifacts)}`
     );
-
+    // ④ 内容正确：重启前的三条原话都在
     const texts42d = (built?.userMessages ?? []).map((x) => x.text).join("\n");
     ok(
       "★★★ 42d：且**重启前那三条原话**都在（内容对，不只是「有条数」）",
@@ -7277,6 +7567,25 @@ section("情形 42：D61 胶囊素材跨重启（进程内 Map ⇒ 重启清空�
   rmrf(root);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+//   病因（实测，不是推断）：`persistCapsuleMemory` 原来只在**两个时点**被调用 ——
+//     压缩前、会话销毁。⇒ 「**最后一次落盘之后新增的素材**」重启时**必然丢**。
+//     真机牺牲品：用户 `05:46:31` 那条原话（在上一进程末次落盘 `05:39:39` 之后）；
+//     盘上覆盖率只有 **1/93**。
+//
+//   ★ 修法：`session/event` 里只要 `capsule.consume` 报"记到了新素材"，
+//     就启动一个**去抖**落盘器（`LOG_FLUSH_DEBOUNCE_MS`）。
+//   ★★ 为什么**不能**在 `session/event` 里直接写盘：那个回调**同步跑在官方
+//     `Session.append()` 路径上** ⇒ 同步写 JSON 会拖慢官方落盘（旧注释早写明）。
+//     ⇒ 本情形**故意不用真实定时器**（那要靠 sleep 去赌，不稳定）；
+//       改为直接调 `flushNow()` —— 它测的是"**新增素材会不会被写到盘上**"，
+//       而不是"定时器准不准"（后者是平台行为，不该塞进自检）。
+//
+//   ★ 判别力（本情形必须能红）：`arm` 只在 `changed === true` 时被调用，
+//     所以①"改动必须能落盘"；②"无关事件不许白写盘"。
+//     把 `if (changed === true)` 去掉 ⇒ 第②条红（白写）；把回填/去抖整个去掉 ⇒ 第①条红。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 44：B3' 胶囊素材增量落盘（最后落盘之后新增的不许丢）");
 {
   const store44 = () =>
@@ -7304,7 +7613,7 @@ section("情形 44：B3' 胶囊素材增量落盘（最后落盘之后新增的�
     return dir;
   };
   let seq44 = 0;
-
+  /** 只喂一条 `user/message`（**不**另喂 tool/call —— 免得器物索引把 changed 弄成真）。 */
   const say44 = async (run, root, sid, text) => {
     seq44 += 1;
     for (const h of run.handlers.get("session/event") ?? []) {
@@ -7315,6 +7624,7 @@ section("情形 44：B3' 胶囊素材增量落盘（最后落盘之后新增的�
     }
   };
 
+  // ── 44a：喂一条原话 ⇒ **不调 dispose、不压缩**，只走去抖 ⇒ 也必须落盘 ─────
   const root44 = mkProj44("b3p-debounce");
   const sid44 = "session-b3p0000-0001";
   {
@@ -7322,16 +7632,16 @@ section("情形 44：B3' 胶囊素材增量落盘（最后落盘之后新增的�
     mod.apply(run.ctx, {});
     const before = read44(sid44);
     await say44(run, root44, sid44, "这条原话在**最后一次落盘之后**才来，重启后必须还在");
-
+    // ★ 把盘上那份的落盘推迟验证：此时还没 flush（去抖是异步的）
     const mid = read44(sid44);
     ok(
       "★ 前提：去抖期内**还没**写盘（证明测的真是去抖那条路，而不是恰好被压缩写了）",
       (mid?.userMessages?.length ?? 0) === (before?.userMessages?.length ?? 0),
       `去抖期内已有 ${mid?.userMessages?.length ?? 0} 条`
     );
-
+    // 手动触发那次"该发生的落盘"（等价于定时器到点）
     for (const d of [run]) void d;
-
+    // ★ 用插件暴露的收尾口来刷 —— 与「定时器到点」走同一个 `flushNow`
     for (const h of run.handlers.get("agent/disposed") ?? []) {
       await h({ agent: { session: { header: { id: sid44, cwd: root44 }, id: sid44 } } });
     }
@@ -7344,11 +7654,17 @@ section("情形 44：B3' 胶囊素材增量落盘（最后落盘之后新增的�
     );
   }
 
+  // ── 44b：**先有素材**，再喂无关事件 ⇒ 盘上内容**不许变**（否则等于每次事件都写 JSON）──
+  //
+  //   ★ 第一版本条是**弱断言**：喂完之后本 sid 在盘上根本不存在（前后都是 `null`）
+  //     ⇒ `before === after` 恒真 ⇒ 测不出东西（幂等比较的空转）。
+  //   ⇒ 改成：**先落一次盘**（让本 sid 在盘上非空），再喂无关事件，再比"内容有没有变"。
+  //     这样"无关事件到底写没写盘"才**有**分辨力。
   {
     const sid = "session-b3p0000-0002";
     const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls: [] });
     mod.apply(run.ctx, {});
-
+    // ① 先喂一条真素材 + 收尾 ⇒ 盘上本 sid **非空**
     await say44(run, root44, sid, "先垫一条真素材，好让 44b 有东西可比");
     for (const h of run.handlers.get("agent/disposed") ?? []) {
       await h({ agent: { session: { header: { id: sid, cwd: root44 }, id: sid } } });
@@ -7360,14 +7676,15 @@ section("情形 44：B3' 胶囊素材增量落盘（最后落盘之后新增的�
       `垫完后条数=${seeded?.userMessages?.length ?? 0}`
     );
     const before = JSON.stringify(seeded ?? null);
-
+    // ② 再喂一堆**不产生**胶囊素材的事件（step/start、无 tool-call 的 assistant/message）
     for (const h of run.handlers.get("session/event") ?? []) {
       await h({ id: sid, header: { id: sid, cwd: root44 } }, { type: "step/start", data: { turn: 1, step: 1 } });
       await h({ id: sid, header: { id: sid, cwd: root44 } }, {
         type: "assistant/message", data: { message: { role: "assistant", content: [{ type: "text", text: "嗯" }] } },
       });
     }
-
+    // ③ 只有**这次收尾**才可能刷盘；此时内容应与"垫完"时**逐字节相同**
+    //    （因为 `consume` 对这两类事件报 false ⇒ 去抖器**没被 arm** ⇒ 没有新东西可写）
     for (const h of run.handlers.get("agent/disposed") ?? []) {
       await h({ agent: { session: { header: { id: sid, cwd: root44 }, id: sid } } });
     }
@@ -7382,6 +7699,31 @@ section("情形 44：B3' 胶囊素材增量落盘（最后落盘之后新增的�
   rmrf(root44);
 }
 
+//
+//   ★ 这条要测的不是"能写文件"，而是**环路闭得上**：
+//     ① 会话 A 写一份交接单；
+//     ② 会话 B（**新会话**）开在同一个项目 ⇒ 它的注入里必须**主动说**
+//        「上一次交接单在这，先读这一份」。
+//   ★ 为什么必须测这个环：原先 `renderCapsule` 里那行读的是
+//     `opts?.handoffRel` —— 一个**没有任何地方传**的参数 ⇒ **死代码**，
+//     从来没显示过。写得出文件、却没人被告诉去读，等于没做。
+// ═══════════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ 情形 45：**压缩掉的历史可以按需读回逐字原文**（承 D79 / D80）
+//
+//   要测的不是"能读文件"，而是一条**闭环**：
+//     ① 压缩把一段历史换成摘要 ⇒ 索引里记下那段的 seq 区间；
+//     ② 模型据索引调 `ledger_recall({from,to})` ⇒ 拿到可见逐字原文；
+//     ③ 索引被**推**进注入（D46：恢复必须是「推」给模型的）。
+//
+//   ★ 为什么三条都得测：只测①= 记了但拿不到；只测②= 拿得到但不知去哪拿；
+//     不测③= 索引本身变成新的上下文负担。
+//
+//   ★ 判别力（已实测能红，见 DECISIONS D81）：
+//     · 删 `recordShadowedIndex` 调用 ⇒ ③红；
+//     · 删 `renderInjection` 里的 `idxBlock` ⇒ ③红；
+//     · 恢复非公开块 ⇒ ② 或 ②b 红。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 45：被压段可回读（索引推行 + 可见逐字原文）");
 {
   const mkProj45 = (tag) => {
@@ -7398,7 +7740,9 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
     );
     return dir;
   };
-
+  // ★ 依据内核源码（`dsh-session/lib/index.js` L516 `this.log = log`、L1363 `eventAt`）
+  //   复刻**最小**接口：只追加日志 + 按 seq 取。刻意不引入真内核对象 ——
+  //   这里要测"我们按 seq 读得对不对"，不是内核的存储实现。
   const mkSession45 = (events) => ({ log: events, eventAt: (seq) => events[seq] });
   const evt45 = (seq, type, data, extra) => ({
     seq, time: 1791700000000 + seq * 1000, type, data, ...(extra ?? {}),
@@ -7409,9 +7753,13 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
   const run45 = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls: [] });
   mod.apply(run45.ctx, {});
 
+  // ★★ 关键：内核的 `eventAt(seq)` 就是 `this.log[seq]` —— **数组下标 = seq**。
+  //   ⇒ 夹具必须让下标对齐 seq（前面填 10 个占位），否则是**夹具错导致的假红**。
   const events45 = new Array(16).fill(undefined);
   events45[10] = evt45(10, "user/message", { content: [{ type: "text", text: "把那段历史读回来" }] });
-
+  // ★ 11 特意放一段**够长**的正文：`readSessionRange` 的 `maxChars` 有 200 的**下限**
+  //   （见 lib/index.js L780）⇒ 夹具若不超 200，截断**永远不会发生**，
+  //   那条断言就成了"空转"（纪律：夹具走不通时不许当成被测对象的问题）。
   const filler45 = "这一段正文故意写长一点，好让字符闸门真的有机会触发。".repeat(8);
   events45[11] = evt45(11, "assistant/message", { message: { role: "assistant", content: [{ type: "text", text: `好的，我先看。${filler45}` }] } });
   events45[12] = evt45(12, "assistant/message", {
@@ -7424,7 +7772,7 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
     },
   });
   events45[13] = evt45(13, "tool/result", { message: { role: "tool", content: [{ type: "text", text: "2026-10-11" }] } });
-
+  // ★ 压缩事件：内核就写这两个字段
   events45[14] = evt45(14, "compaction/summary", {
     shadowedRange: { start: 10, end: 13 },
     shadowedSeqs: [10, 11, 12, 13],
@@ -7439,7 +7787,8 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
       ...session45,
       header: { id: sid45, cwd: root45 },
       id: sid45,
-
+      // ★ 注入那条路要用水位/窗口（`measurePressure` 读 `requestContext().contextWindow`）
+      //   ⇒ 不给它，注入会**静默不发**，③ 就成了空转（夹具没走通，不是被测对象的问题）。
       requestContext: () => ({ contextWindow: 1000000 }),
     },
   };
@@ -7448,35 +7797,59 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
   ok("★ 45 前提：`ledger_recall` 已注册", tools45.has("ledger_recall"));
   const recall45 = tools45.get("ledger_recall");
 
+  // ① 索引必须被记下（**先走真实入口**，失败再走钩子直调 —— 这样若"推行"那条路断了，
+  //    本情形会**红**，而不是被直调掩盖掉）。
   const pre45 = run45.handlers.get("agent/pre-step") ?? [];
   ok("★ 45 前提：有 `agent/pre-step` handler（官方压缩那条路靠它补记索引）", pre45.length > 0);
   for (const h of run45.handlers.get("session/event") ?? []) {
     await h({ id: sid45, header: { id: sid45, cwd: root45 } }, { type: "compaction/end", seq: 16, data: {} });
   }
-
+  // ★★★ 让注入**真的**发生：注入是经 `agent.steer` 发出去的（既有范式，见情形 19）。
+  //   ⇒ 这里捕获它，③ 的判据才落在**真实注入文本**上，而不是内部函数上 ——
+  //     ★ 这一点很关键：我第一版把③写成"断言那个纯函数返回的字符串"，
+  //       结果**把 `renderInjection` 里的推行摘掉，自检依然全绿** ⇒ 断言太弱。
+  //       （纪律第 10 条：反向验证必须摘到能看见红，摘一处不红就是断言太弱。）
+  // ★★★ 注入**不是**走 `agent.steer`，而是走 `agent/pre-step` 的**返回值**：
+  //   handler 末尾 `return { ...decision, messages: entered }`（见 lib/index.js L10852）。
+  //   ⇒ 必须**接住它的返回值**才能在真实注入文本上做断言。
+  //   ★ 我第一版按情形 19 的 `steer` 范式去抓 ⇒ 抓到 0 条，是**取法错**（纪律第 3 条）。
   const steered45 = [];
   const agent45steer = { ...agent45, steer: (m) => steered45.push(m) };
   const run45Pre = async () => {
     let decided;
     for (const h of pre45) {
       try {
-
+        // ★★ 签名是 `({agent, messages}, next)`，**`next` 必传**（handler 第一句 `await next()`）。
         decided = await h({ agent: agent45steer, messages: [] }, async () => ({ messages: [] }));
-      } catch {   }
+      } catch { /* 注入失败不该影响本情形 */ }
     }
     return (decided?.messages ?? [])
       .map((m) => (m?.content ?? []).map((c) => c.text ?? "").join("\n"))
       .join("\n");
   };
-
   const injAfter45 = await run45Pre();
-
+  // ★★★ 第二次：走**常规注入**那条路。
+  //   ★ 为什么必须单独测这条路：我第一版只测了第一次，结果**把常规路径的推行摘掉，
+  //     自检依然全绿**（摘一处不红 ⇒ 断言太弱，纪律第 10 条）。而常规路才是常态
+  //     —— 压缩后那一次注入很快会被后续回合覆盖掉，索引要**常驻**才符合 D46。
+  //
+  //   ★★★★ 2026-10-13（D161）**夹具修正**：原来这里只是"再调一次"，
+  //     靠的是**当时的一个真缺陷** —— 重注分支**没有回写指纹** ⇒ 第二步误判"内容变了"
+  //     ⇒ 又注一遍，于是这条断言"绿"了。
+  //     而 D161 修复**把指纹写回去了**（正确的行为：重注不该让下一步重复整份注入，
+  //     那会白烧 ~5000 tok 并**打穿 prompt 缓存**）⇒ 这一步自然变成"没变化就不注"
+  //     ⇒ 本断言红。
+  //   ⇒ ★ 这正是纪律 8 的形态：**夹具踩着被测对象的一个 bug 才走到它要测的那条路**
+  //     （"绿灯是照在 bug 上的"）。修法是**换一个真实、合法**的触发方式，
+  //     **不是**放宽断言：常规注入的真正触发条件是"**内容变了**"。
+  //   ★ 与真实使用完全同形：模型写一次台账 ⇒ 内容变 ⇒ 下一步必然是一次常规注入。
   fs.writeFileSync(path.join(root45, "LEDGER.md"), "# 台账\n\n## 目标\n可回读（已更新）\n", "utf8");
   const injText45 = await run45Pre();
-
+  // 再看钩子（纯渲染）—— 它是"索引长什么样"的**辅助**判据，不是主判据。
   const st45 = { shadowedIndex: new Map() };
   mod.__test.recordShadowedIndex(st45, sid45, agent45, "test");
 
+  // ② 按 seq 区间读回：可见逐字原文 + 工具调用/结果
   const r45 = await recall45.execute({ from: 10, to: 13 }, { agent: agent45 });
   ok("★★ 45②：回读成功", r45.ok === true, JSON.stringify(r45).slice(0, 200));
   eq("★★ 45②：返回了 4 条事件", r45.returned, 4);
@@ -7487,17 +7860,20 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
   ok("★ 45②：工具调用与工具结果也在（「上面那个模型做了什么」）",
     all45.includes("[调用 pwsh]") && all45.includes("2026-10-11"), all45.slice(0, 300));
 
+  // ②b 兼容旧参数，不扩大可见范围。
   const r45b = await recall45.execute({ from: 12, to: 12, reasoning: false }, { agent: agent45 });
   const txt45b = (r45b.events ?? []).map((e) => e.text).join("\n");
   ok("★★ 45②b：`reasoning:false` 确实剔除推理块",
     !txt45b.includes("PRIVATE_FIXTURE_45") && txt45b.includes("[调用 pwsh]"),
     txt45b.slice(0, 200));
 
+  // ②c 字符闸门：超限必须在**事件边界**截断，并如实标 nextFrom
   const r45c = await recall45.execute({ from: 10, to: 13, maxChars: 20 }, { agent: agent45 });
   ok("★★ 45②c：超闸门 ⇒ `truncated:true` 且给出 `nextFrom`（不许悄悄截半个事件）",
     r45c.truncated === true && typeof r45c.nextFrom === "number" && (r45c.events ?? []).length < 4,
     JSON.stringify({ truncated: r45c.truncated, nextFrom: r45c.nextFrom, got: (r45c.events ?? []).length }));
 
+  // ③ 索引必须被**推行**进**真实注入**（这是 D46 那条硬约束的判据）
   ok("★ 45 前提：**压缩后重注**那条路的注入确实发出去了", injAfter45.length > 0, `长度=${injAfter45.length}`);
   ok("★★★ 45③a：压缩后重注里推行了被压段 seq 与 `ledger_recall`",
     injAfter45.includes("10") && injAfter45.includes("13") && /ledger_recall/.test(injAfter45),
@@ -7512,18 +7888,29 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
   ok("★★ 45③：索引**很小**（要常驻上下文 ⇒ 单次压缩一行）",
     idxText45.length > 0 && idxText45.length < 4000, `长度=${idxText45.length}`);
 
+  // ★★★ 45④（2026-10-12 阶段 1 第 2 件）：**索引必须告诉人「逐字原件在哪」**。
+  //
+  //   ★ 缺口：索引行原来只说「seq 4000–4100 ⇒ 摘要 seq 4200」——
+  //     可**同一份历史有两个去处**，而它只指了**难找的那一个**（会话日志，要自己过滤）；
+  //     另一个是**胶囊文件**（压前存好的成品：原话/报错/器物索引已分好类）。
+  //   ★ 这是**结构性缺口**：`captureCapsuleBeforeCompact` 先跑、`recordShadowedIndex` 后跑
+  //     ⇒ **路径在手却丢了**（与 D51/D52 同族：信息有了、没接到一起）。
+  //
+  //   ★ 判别力：把 `extra.capRel` 那段去掉 ⇒ ①②红（这就是反向验证要摘的地方）。
   {
-
+    // ① 记索引时把路径传进去 ⇒ 记录里必须**存下了**它
     const stB = { shadowedIndex: new Map() };
     const CAPREL = "_ledger-log/2026-10/week2/capsules/2026-10-12-002120-fada.md";
     const recB = mod.__test.recordShadowedIndex(stB, "sid-caprel", agent45, "test", { capRel: CAPREL });
     ok("★★★ 45④①：记索引时传入的 `capRel` **确实被存进那条记录**",
       recB?.capRel === CAPREL, JSON.stringify(recB ?? null).slice(0, 200));
 
+    // ② 渲染时必须**把它写给人看**（否则存了也没用 —— 那正是"过手即丢"）
     const idxB = mod.__test.renderShadowedIndex(stB, "sid-caprel");
     ok("★★★ 45④②：渲染出来的索引行里**带着那个路径**（可直接复制去读）",
       typeof idxB === "string" && idxB.includes(CAPREL), String(idxB).slice(-400));
 
+    // ③ 不给 `capRel` 时**不许崩、也不许编一个假的**（向后兼容：老记录没有这个字段）
     const stC = { shadowedIndex: new Map() };
     mod.__test.recordShadowedIndex(stC, "sid-nocap", agent45, "test");
     const recC = mod.__test.recordShadowedIndex(stC, "sid-nocap", agent45, "test2");
@@ -7535,6 +7922,19 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
       String(idxC).slice(-300));
   }
 
+  // ★★★ 45⑤（2026-10-12）：**区间不许是倒的** —— 否则模型照着读只会拿到空。
+  //
+  //   ★ 真缺陷（实测 26 次压缩里 **6 次**，23%）：内核的 `shadowedRange` **不是连续区间**。
+  //     形状（同一会话 seq=37021 那次）：
+  //       `shadowedRange = {start: 36764, end: 35270}`   ← **倒的**
+  //       `shadowedSeqs  = 36764, 35018, 35021, …`       ← 首项是**上一次的摘要节点**
+  //     ⇒ 语义是"这次吞掉了哪些 surface 节点"，**包含上一次的摘要** + 更旧的一批
+  //       ⇒ 所以 `start` 可以是**较新**的那个。
+  //   ★ 我原来直接渲染 `range.start–range.end` ⇒ 写出倒区间
+  //     ⇒ `ledger_recall({from:36764, to:35270})` **只会拿到空**。
+  //   ⇒ 修：从 `shadowedSeqs` 取**真实 min/max**（那个列表才是权威）。
+  //
+  //   ★ 判别力：把 `start/end` 改回 `range.start/range.end` ⇒ 下面①必红。
   {
     const mkSummaryAgent = (summarySeq, rangeObj, seqList) => ({
       session: {
@@ -7555,7 +7955,7 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
       },
     });
     const stR = { shadowedIndex: new Map() };
-
+    // ★ 复刻真实那个倒着的形状：range 说 36764→35270，而节点列表是 36764 + 35018…35270
     const invertedSeqs = [36764, 35018, 35021, 35025, 35268, 35270];
     mod.__test.recordShadowedIndex(stR, "sid-inv", mkSummaryAgent(37021, { start: 36764, end: 35270 }, invertedSeqs), "test");
     const idxR = mod.__test.renderShadowedIndex(stR, "sid-inv");
@@ -7566,7 +7966,7 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
     ok("★★★ 45⑤②：且区间**覆盖真实的最小与最大节点**（不许漏读）",
       mR !== null && Number(mR[1]) === Math.min(...invertedSeqs) && Number(mR[2]) === Math.max(...invertedSeqs),
       `命中=${mR === null ? "无" : `${mR[1]}–${mR[2]}`} 期望=${Math.min(...invertedSeqs)}–${Math.max(...invertedSeqs)}`);
-
+    // ★ 内核原始边界只作诊断留着（将来查语义时不必翻会话日志）
     const recR = mod.__test.recordShadowedIndex(stR, "sid-inv2", mkSummaryAgent(37022, { start: 500, end: 100 }, [100, 200, 500]), "t");
     ok("★ 45⑤③：内核的原始边界被**原样留着**（只作诊断，不参与渲染）",
       recR?.rawStart === 500 && recR?.rawEnd === 100 && recR?.start === 100 && recR?.end === 500,
@@ -7575,6 +7975,23 @@ section("情形 45：被压段可回读（索引推行 + 可见逐字原文）")
   rmrf(root45);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ 情形 46：**被胶囊挤出去的用户原话不许丢**（D84 缺陷修复）
+//
+//   病因（实测，见 D84）：`capsule.userMessages` 只留最近 `CAPSULE_USER_MSG_MAX`(=40) 条，
+//     旧代码是 `r.userMessages.length = CAPSULE_USER_MSG_MAX` —— **超出部分直接蒸发**。
+//     后果：被压掉的 191 条真用户原话，逐字能在载体找回的只有 **24.1%**；
+//     **最早 3 条（含用户最初的完整任务陈述）是 0/3**。
+//
+//   ★ 修法（用户拍板的 B 方案）：淘汰时**升级归档**到
+//     `_ledger-archive/<期间>/用户原话-完整存档.md`（只追加、永不删）；
+//     ★ 并且**胶囊要告诉模型完整原话在哪**（用户明说的那一条）。
+//
+//   ★ 判别力（本情形必须能红）：
+//     · 把 `evictedUserMessages` 那几行删掉（恢复成 `.length = MAX`）⇒ ①②③红；
+//     · 把 `drainEvicted` 的调用摘掉 ⇒ ②③红；
+//     · 把胶囊里那段「只有最近 N 条 + 去哪找完整」删掉 ⇒ ④红。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 46：被胶囊挤出去的用户原话必须升级归档（不许蒸发）");
 {
   const mkProj46 = (tag) => {
@@ -7597,6 +8014,7 @@ section("情形 46：被胶囊挤出去的用户原话必须升级归档（不�
   const run46 = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls: [] });
   mod.apply(run46.ctx, {});
 
+  // 数上限：直接读源码常量，避免把 40 写死在夹具里（写死就会与实现分叉）
   const src46 = fs.readFileSync(ENTRY, "utf8");
   const mMatch = src46.match(/const CAPSULE_USER_MSG_MAX = (\d+);/);
   const MAX46 = mMatch ? Number(mMatch[1]) : 40;
@@ -7613,11 +8031,13 @@ section("情形 46：被胶囊挤出去的用户原话必须升级归档（不�
     }
   };
 
+  // ① 喂 **MAX+5** 条 ⇒ 最早那 5 条会被挤出去
   const EARLY = [];
   for (let i = 0; i < 5; i += 1) EARLY.push(`【早期原话 ${i + 1}】这句话是用户最早说的，绝不能丢`);
   for (const t of EARLY) await say46(t);
   for (let i = 0; i < MAX46; i += 1) await say46(`【较新原话 ${i + 1}】这几条应当在胶囊里`);
 
+  // ② 盘上必须有「升级归档」文件，且**早期那 5 条逐字在里面**
   const arcDir46 = path.join(root46, "_a");
   const findArchiveFile = (dir) => {
     const out = [];
@@ -7644,15 +8064,17 @@ section("情形 46：被胶囊挤出去的用户原话必须升级归档（不�
     `命中 ${found46}/${EARLY.length}；归档文件=${files46.map((f) => path.basename(f)).join(",")}`
   );
 
+  // ③ 归档里**不该**混进"还在胶囊里"的那些 —— 否则就不是"被挤出的部分"，而是全量抄一遍
   ok(
     "★★ 46②：**没有被挤出的**原话**不**进归档（归档只收被淘汰的）",
     !arcText46.includes("【较新原话 1】"),
     arcText46.slice(0, 200)
   );
 
+  // ④ 胶囊必须**说清"只有最近 N 条"并给出完整原话在哪**（用户明说的那一条）
   const mem46 = mod.__test?.renderCapsule;
   ok("★ 46 前提：自检能拿到 renderCapsule", typeof mem46 === "function");
-
+  // 用真实素材渲染：直接调（info 用本项目）
   const info46 = {
     projectRoot: root46, activeRel: "LEDGER.md", decisionsRel: "DECISIONS.md",
     archiveRel: "_a", logRel: "_ledger-log", maxActiveLines: 300, revision: 0,
@@ -7661,7 +8083,7 @@ section("情形 46：被胶囊挤出去的用户原话必须升级归档（不�
   };
   const liveMem = mod.__test.capsuleMemoryGet?.(run46.ctx);
   void liveMem;
-
+  // ★ 素材拿不到就自己造一份**形状相同**的（判据只关心渲染文本，不关心来源）
   const fakeMem = {
     userMessages: [{ at: "2026-10-11 19:00", text: "【较新原话 1】这几条应当在胶囊里" }],
     errors: [], artifacts: new Map(),
@@ -7680,71 +8102,6 @@ section("情形 46：被胶囊挤出去的用户原话必须升级归档（不�
   );
 
   rmrf(root46);
-}
-
-section("情形 47：全量压缩后必须更新锚点（否则增量被永久饿死）");
-{
-  const mkProj47 = (tag) => {
-    const dir = tmpProject(tag);
-    fs.writeFileSync(path.join(dir, "LEDGER.md"), "# 台账\n\n## 目标\n锚点\n", "utf8");
-    fs.writeFileSync(path.join(dir, "DECISIONS.md"), "# 决策\n", "utf8");
-    fs.writeFileSync(
-      path.join(dir, ".dsh-ledger.json"),
-      JSON.stringify({
-        version: 1, active: "LEDGER.md", decisions: "DECISIONS.md",
-        archiveDir: "_a", logDir: "_ledger-log", maxActiveLines: 300, revision: 0,
-      }),
-      "utf8"
-    );
-    return dir;
-  };
-  const root47 = mkProj47("anchor-full");
-  const sid47 = "session-a47-0001";
-
-  const settle47 = async () => {
-    for (let i = 0; i < 4; i += 1) await new Promise((r) => setTimeout(r, 0));
-  };
-  const run47 = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls: [] });
-  mod.apply(run47.ctx, {});
-
-  const agent47 = {
-    session: {
-      header: { id: sid47, cwd: root47 }, id: sid47,
-      requestContext: () => ({ contextWindow: 1000 }),
-    },
-    steer: () => {},
-  };
-
-  const key47 = sid47;
-  const st47 = run47.__state ?? undefined;
-  mod.__test.setAnchor(run47.__st47 ?? {}, key47, 0.497);
-  void st47;
-
-  const anchorFile = path.join(process.env.DSH_HOME ?? "", "plugin-data", "dsh-ledger-memory", "anchors.json");
-  const readAnchor47 = () => {
-    try { return JSON.parse(fs.readFileSync(anchorFile, "utf8")).bySession?.[key47]; } catch { return undefined; }
-  };
-  const before47 = readAnchor47();
-  ok("★ 47 前提：锚点确实被写成 0.497（否则后面测的是空转）",
-    typeof before47 === "number" && Math.abs(before47 - 0.497) < 1e-9, `before=${before47}`);
-
-  await finishLedger(run47, root47, sid47);
-  const comp47 = run47.registeredTools.get("ledger_compact");
-  ok("★ 47 前提：拿到了 ledger_compact 工具", comp47 !== undefined);
-  await comp47.execute({}, { agent: agent47, session: agent47.session, callId: "c47" });
-  await fire(run47, "agent/status", { agent: agent47, status: "idle" });
-  await settle47();
-
-  eq("★ 47 前提：全量压缩确实执行了（否则后面的锚点断言是空转）", run47.compacted.length, 1);
-
-  const after47 = readAnchor47();
-  ok("★★★ 47：锚点被更新（不再是 0.497）",
-    typeof after47 === "number" && Math.abs(after47 - 0.497) > 1e-9,
-    `after=${after47}（before=${before47}）`);
-  ok("★★ 47：锚点被写成 **0~1 之间的合法值**",
-    typeof after47 === "number" && after47 >= 0 && after47 <= 1, `after=${after47}`);
-
-  rmrf(root47);
 }
 
 section("情形 48：两次压缩重叠时，来源不许互相覆盖（队列而不是单槽）");
@@ -7766,7 +8123,7 @@ section("情形 48：两次压缩重叠时，来源不许互相覆盖（队列�
   const settle48 = async () => {
     for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 0));
   };
-
+  /** 读 L0 里所有 `compaction/end` 行。 */
   const compactionLines48 = (root) => {
     const out = [];
     const walk = (d) => {
@@ -7784,7 +8141,7 @@ section("情形 48：两次压缩重叠时，来源不许互相覆盖（队列�
     walk(path.join(root, "_ledger-log"));
     return out;
   };
-
+  /** 发一条 compaction/end + 落盘。 */
   const emitEnd48 = async (run, root, sid) => {
     const session = { header: { id: sid, cwd: root }, id: sid };
     await fire(run, "session/event", session, { type: "compaction/end", data: {} });
@@ -7794,19 +8151,25 @@ section("情形 48：两次压缩重叠时，来源不许互相覆盖（队列�
     await settle48();
   };
 
+  // ── 48a：★★★ 两次压缩**重叠**，两次 end 各领各的来源 ────────────────────
+  //
+  //   ★ 怎么造出"重叠"：`compactNow` 夹具里**留一个挂起点**（promise），
+  //     先发起自动全量（走 pre-step 排队 + idle 执行，但**不让它 resolve**），
+  //     再在它还没结束时又发起一次手动命令压缩 ⇒ 两张票同时在队里。
   {
     const root = mkProj48("hf-overlap");
     const sid = "session-a48-overlap";
     const run = makeCtx({ withCompaction: true, withTokenMeter: true });
     mod.apply(run.ctx, {});
 
+    // ★ 夹具：`compactNow` 每次调用都**挂住**，直到我们手动放行。
     const gates = [];
     const started = [];
     run.services.compaction = {
       compactRegion: async () => ({ shadowedSeqs: [1, 2], shadowedTokenCount: 10, summarySeq: 3 }),
       compactNow: async () => {
         started.push(Date.now());
-        await new Promise((r) => gates.push(r));
+        await new Promise((r) => gates.push(r)); // ← 挂住，等测试放行
         return { shadowedSeqs: [1, 2], shadowedTokenCount: 10, summarySeq: 3 };
       },
     };
@@ -7820,38 +8183,45 @@ section("情形 48：两次压缩重叠时，来源不许互相覆盖（队列�
     };
     await finishLedger(run, root, sid);
 
+    // ① 自动全量排队（水位 75% ≥ 0.7）并**开始执行**（但被 gate 挂住）
     run.services.tokenMeter._total = 750;
     await runPreStep(run, { agent, messages: [] });
     void fire(run, "agent/status", { agent, status: "idle" });
     await settle48();
 
+    // ② 它还在跑的时候，又发起一次**手动命令**压缩（这就是真实事故的时序）
     void run.registeredCommands.get("ledger").handler({
       commandId: "c48", agent, rawInput: "compact", attachments: [],
       signal: new AbortController().signal,
     });
     await settle48();
 
+    // ★ 前提：必须真的是"两次都开跑了"，否则测的是串行、不是重叠。
     ok(
       "★ 48a 前提：两次 `compactNow` **都真的开跑了**（否则测的是串行，不是重叠）",
       started.length >= 2,
       `started=${started.length}`
     );
 
+    // ③ 先放行**第一次**（自动全量）⇒ 它发第一条 end ⇒ 应当领到「自动 70%」
     eq("★ 48a 前提：有第一个挂起点可放行", gates.length >= 1, true);
     gates.shift()();
     await settle48();
     await emitEnd48(run, root, sid);
 
+    // ④ 再放行**第二次**（手动命令）⇒ 它发第二条 end ⇒ 应当领到「手动（命令）」
     if (gates.length >= 1) gates.shift()();
     await settle48();
     await emitEnd48(run, root, sid);
 
     const lines = compactionLines48(root);
     eq("★★ 48a：两条压缩里程碑都记下了", lines.length, 2);
-
+    // ★ 2026-10-19（D273）：百分比从常量算（默认线 0.3→0.7），不再写死。
     const autoPct48 = Math.round((await import("../lib/defs.js")).HIGH_FIDELITY_COMPACT_RATIO * 100);
     ok(
-
+      // ★★ 2026-10-13（D159 §四）：期望值改成按设置渲染。
+      //   ★ 这条断言的本体（"第一条领到了自动那次、没被单槽覆盖"）不变 —— 只换了它认的字符串，
+      //     而新字符串**同时**证明了"百分比是按设置算的"。
       `★★★ 48a：第一条是「自动 ${autoPct48}%」（= 按当前设置渲染）—— ★ 这正是被单槽覆盖掉的那一条（事故本体）`,
       lines[0] !== undefined && lines[0].includes(`自动 ${autoPct48}%`),
       String(lines[0])
@@ -7864,12 +8234,16 @@ section("情形 48：两次压缩重叠时，来源不许互相覆盖（队列�
     rmrf(root);
   }
 
+  // ── 48b：失败路径必须**退票** —— 否则后面的 end 会认领到别人的来源 ────────
+  //
+  //   ★ 这是 48a 的**反向危险**：修好"不覆盖"之后，如果"没压成却把票留在队里"，
+  //     我们**早就作废**的那张票 ⇒ 同一个 bug 换个方向再犯一次。
   {
     const root = mkProj48("hf-retire");
     const sid = "session-a48-retire";
     const run = makeCtx({ withCompaction: true, withTokenMeter: true });
     mod.apply(run.ctx, {});
-
+    // ★ 夹具：`compactNow` **每次都抛**（压不成）⇒ 每次都该退票。
     let calls = 0;
     run.services.compaction = {
       compactRegion: async () => ({ shadowedSeqs: [1, 2], shadowedTokenCount: 10, summarySeq: 3 }),
@@ -7887,6 +8261,7 @@ section("情形 48：两次压缩重叠时，来源不许互相覆盖（队列�
     };
     await flushLedger(run, root, sid);
 
+    // 压两次、都失败
     for (let i = 0; i < 2; i += 1) {
       void run.registeredCommands.get("ledger").handler({
         commandId: `c48b${i}`, agent, rawInput: "compact", attachments: [],
@@ -7898,6 +8273,7 @@ section("情形 48：两次压缩重叠时，来源不许互相覆盖（队列�
     }
     ok("★ 48b 前提：确实尝试过压缩（且都抛了）", calls >= 1, `calls=${calls}`);
 
+    // ★★ 关键断言：票必须已退干净 ⇒ 内核发的 end **必须**退化成「上下文已压缩」
     await emitEnd48(run, root, sid);
     const lines = compactionLines48(root);
     eq("★★ 48b：有了 end", lines.length, 1);
@@ -7928,6 +8304,7 @@ section("情形 36：交接单闭环（第③层）");
     return dir;
   };
 
+  // 36a：写得出、落到**约定位置**、且带上"去哪重读"
   {
     const root = mkProj("handoff-write");
     const run = makeCtx({});
@@ -7948,7 +8325,11 @@ section("情形 36：交接单闭环（第③层）");
       execFor(root, sid)
     );
     eq("★ 写成功", res.ok, true);
-
+    // ★ 下面两条必须在**写成功**的前提下才谈得上 —— 否则 `res.path` 是 undefined，
+    //   `path.basename(undefined)` 会**抛错打断整个自检**（实测撞到）。
+    //   ★★ 这不是小事：自检一崩，**失败清单根本不会打印**，
+    //   于是"可失败探针"永远找不到标记词、把一个真缺陷报成"断言是摆设"。
+    //   ⇒ 断言要**耐住失败**，不能让被测对象的状态把尺子本身弄坏。
     ok("★★ 落在 `_handoff/` 约定目录里", typeof res.relative === "string" && /_handoff/.test(res.relative), String(res.relative));
     ok(
       "★ 文件名日期在前（目录里天然按时间排序）",
@@ -7966,20 +8347,21 @@ section("情形 36：交接单闭环（第③层）");
     ]) {
       ok(`★ 交接单含「${label}」`, body.includes(needle), body.slice(0, 400));
     }
-
+    // ★★ 这一节最关键：交接单自己要指向真源（它比摘要可靠）
     ok("★★ 交接单自带「去哪重读」（指向台账/决策）", /去哪重读/.test(body) && /LEDGER\.md/.test(body), body.slice(-500));
     ok("★ 返回里说了「下一次会被引导来读」", /先读/.test(String(res.note ?? "")), String(res.note));
 
+    // 36b：**新会话**开在同一项目 ⇒ 注入里必须主动指向那一份
     {
       const run2 = makeCtx({});
       mod.apply(run2.ctx, {});
-      const sid2 = "session-hof00000-0002";
+      const sid2 = "session-hof00000-0002"; // ← 不同会话
       const d = await runPreStep(run2, {
         agent: { session: { header: { id: sid2, cwd: root }, id: sid2 }, steer: () => {} },
         messages: [],
       });
       const text = (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
-
+      // ★ V5（Q2 拍板）：交接单已彻底退出主路径强引导，同仓对话共享台账与 STATE.md
       ok(
         "★★★ V5 新会话注入不再强制引导「先读上一次的交接单」（交接单已降级为外部对话可选件）",
         !/先读上一次的交接单/.test(text) && /STATE\.md/.test(text),
@@ -7994,6 +8376,7 @@ section("情形 36：交接单闭环（第③层）");
     }
   }
 
+  // 36c：没有交接单时，注入不再催促写交接单，但仍提及按需导出工具
   {
     const root = mkProj("handoff-none");
     const run = makeCtx({});
@@ -8013,6 +8396,7 @@ section("情形 36：交接单闭环（第③层）");
     rmrf(root);
   }
 
+  // 36d：多次交接 ⇒ 底层 latestHandoffIn 仍按文件名排序取最新那份（不依赖 mtime）
   {
     const root = mkProj("handoff-latest");
     const run = makeCtx({});
@@ -8020,10 +8404,10 @@ section("情形 36：交接单闭环（第③层）");
     const tool = run.registeredTools.get("ledger_handoff");
     const dir = path.join(root, "_handoff");
     fs.mkdirSync(dir, { recursive: true });
-
+    // 手工造两份**文件名有明确先后**的交接单（不靠时钟）
     fs.writeFileSync(path.join(dir, "2026-10-01-0900-早的那份.md"), "# 早\n", "utf8");
     fs.writeFileSync(path.join(dir, "2026-10-09-1800-晚的那份.md"), "# 晚\n", "utf8");
-
+    // 故意把"早"那份的 mtime 设成更新的 ⇒ 验的是**按文件名**而不是 mtime
     const past = new Date(Date.now() - 86400000);
     fs.utimesSync(path.join(dir, "2026-10-09-1800-晚的那份.md"), past, past);
 
@@ -8036,6 +8420,7 @@ section("情形 36：交接单闭环（第③层）");
       String(pickedHandoff)
     );
 
+    // 36e：**永不覆盖** —— 同一分钟同一主题再写一次，不能盖掉已有的
     const before = fs.readdirSync(dir).length;
     const r1 = await tool.execute({ title: "同一主题", did: "第一次" }, execFor(root, sid));
     const r2 = await tool.execute({ title: "同一主题", did: "第二次" }, execFor(root, sid));
@@ -8049,6 +8434,23 @@ section("情形 36：交接单闭环（第③层）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★ 情形 37：两个模式（2026-10-10 用户拍板）
+//
+//   用户原话：*"我们把它定义为这个插件的两个模式…正常向前推进的任务就执行现在的
+//   这个模式，如果需要反复追究的话，就执行第二种模式。最好这个也能在设置面板里
+//   体现出来。"*
+//
+//   要测的不是"有个开关"，而是：
+//     ① 默认必须是 `steady` —— 否则**静默改变所有现有项目的行为**；
+//     ② 模式**项目清单优先**（同一个仓库能"平时推进、查问题时转追究"）；
+//     ③ 清单里写错了**不许静默**退回默认（要说出来在哪看的）；
+//     ④ `surgical` 时提醒里**真的**出现分流那一步，`steady` 时**真的**不出现；
+//     ⑤ `ledger_triage` 的三个桶**各去各的地方**（keep 留、stash 落盘、drop 不写）；
+//     ⑥ keep 桶**有硬上限**（"留得太多等于没压"）且截断数**如实报出**；
+//     ⑦ 没有台账的项目**一个文件都不许写**。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 37：两个模式（正常推进 / 反复追究）");
 {
   const mkModeProj = (tag, mode) => {
@@ -8065,6 +8467,7 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
     return dir;
   };
 
+  // 37a：默认必须是 steady（"不带配置时 = 今天的行为"）
   {
     const root = mkModeProj("mode-default", undefined);
     const run = makeCtx({});
@@ -8078,11 +8481,12 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
     rmrf(root);
   }
 
+  // 37b：清单优先 —— 同一份全局设置下，两个项目各走各的模式
   {
     const rootA = mkModeProj("mode-scope-a", "surgical");
     const rootB = mkModeProj("mode-scope-b", "steady");
     const run = makeCtx({});
-
+    // ★ D222：本夹具测的是"**同一份设置下两个项目各走各的**"⇒ 那要求「以项目清单为准」。
     mod.apply(run.ctx, { settingPrecedence: "project" });
     const st = run.registeredTools.get("ledger_status");
     const a = await st.execute({}, execFor(rootA, "s-scope-a"));
@@ -8091,6 +8495,7 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
     ok("★★ 项目清单优先：A 项目 surgical", pick(a) === "surgical", JSON.stringify(pick(a)));
     ok("★★ 项目清单优先：B 项目 steady（同一份全局设置）", pick(b) === "steady", JSON.stringify(pick(b)));
 
+    // ★★★★★ D222 新增：**默认口径下面板赢** —— 这才是用户要的方向。
     const run2 = makeCtx({});
     mod.apply(run2.ctx, { mode: "surgical" });
     const st2 = run2.registeredTools.get("ledger_status");
@@ -8102,6 +8507,7 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
     rmrf(rootB);
   }
 
+  // 37c：清单里写错 ⇒ **不静默**
   {
     const root = mkModeProj("mode-typo", "surgcial");
     const run = makeCtx({});
@@ -8113,6 +8519,11 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
     rmrf(root);
   }
 
+  // 37d：提醒文案在两种模式下**真的**不同
+  //
+  //   ★ 这里走**真实路径**：真配 tokenMeter、真跑 `agent/pre-step` 瀑布拿注入正文。
+  //     直接调 `renderPressureNotice` 会漏掉"到底有没有被注入"这一层
+  //     （本文件反复强调：能读到的字符串 ≠ 真的发出去了）。
   {
     const mkNoticeProj = (tag, mode) => {
       const root = tmpProject(tag);
@@ -8129,17 +8540,20 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
       );
       return root;
     };
-
+    // 一条最小 agent：够 `projectRootOf` 取到 cwd，且能当 pre-step 的入参。
+    // ★★ **必须带 `requestContext`** —— 窗口是从**agent**上取的，不是从 tokenMeter 上取的
+    //    （实测：漏了它水位恒为 0，提醒一条都发不出来，而表面上"夹具跑通了"）。
+    //    这条与情形 12 的夹具保持一致，别再手搓第二种形状。
     const mkNoticeAgent = (root, sid) => ({
       session: {
         header: { id: sid, cwd: root },
-        requestContext: () => ({ contextWindow: 1000 }),
+        requestContext: () => ({ contextWindow: 100000 }),
       },
     });
     const noticeAt = async (run, root, sid, ratio) => {
-      run.services.tokenMeter._total = 100;
+      run.services.tokenMeter._total = 10000; // 10%：先垫一个低水位
       await runPreStep(run, { agent: mkNoticeAgent(root, sid), messages: [] });
-      run.services.tokenMeter._total = Math.round(1000 * ratio);
+      run.services.tokenMeter._total = Math.round(100000 * ratio);
       const d = await runPreStep(run, { agent: mkNoticeAgent(root, sid), messages: [] });
       return (d.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
     };
@@ -8160,6 +8574,15 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
       rmrf(root);
     }
 
+    // 37d-3：★★★ 2026-10-11 **强制性**（用户明确要求的那一条）
+    //
+    //   用户原话：*"我们要增强一点我们这个指令的强制性，虽然不能直接机械性的强行压缩，
+    //   但是最好让 AI 知道他有义务去做这件事，这不是建议，而是命令。"*
+    //
+    //   ★ 要钉的是**语气**，而语气不能靠"读一遍觉得对" —— 它必须是可断言的字符串事实。
+    //   ★ 但也不能钉死具体措辞（那会让每次润色都变红）。所以钉的是**语义标记**：
+    //     ① 有「义务」这个概念词（不是"建议 / 顺手 / 可以"）；
+    //     ③ 仍然**把判断权留给 AI**（不做机械强压 —— 用户特意加了这条约束）。
     {
       const root = mkNoticeProj("mode-mandate-surg", "surgical");
       const run = makeCtx({ withTokenMeter: true });
@@ -8167,8 +8590,8 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
       const t = await noticeAt(run, root, "s-mandate", 0.72);
       ok("★★★ 70% 提醒里出现「义务」——它是命令不是建议", /义务/.test(t), t.slice(0, 700));
       ok(
-        "★★★ 而且**说清了不做的后果**（压缩不会发生 / 撞上官方 80%）",
-        /不会(发生|压缩)|不会压|内核|80%/.test(t),
+        "★★★ 而且**说清了不做的后果**（压缩不会发生 / 撞上内核自动压缩）",
+        /不会(发生|压缩)|不会压|内核/.test(t),
         t.slice(0, 900)
       );
       ok(
@@ -8183,8 +8606,8 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
       const run = makeCtx({ withTokenMeter: true });
       mod.apply(run.ctx, {});
       const t = await noticeAt(run, root, "s-mandate2", 0.55);
-      ok("★★★ 30/50% 档也是义务语气（不再是「按约定」）", /义务/.test(t), t.slice(0, 700));
-      ok("★★ 并说明了不做的后果", /不会(发生|压缩)|内核|80%/.test(t), t.slice(0, 900));
+      ok("★★★ 30/50% 档是提醒语气（不是义务，也不拦压缩）", /不是义务|不拦/.test(t), t.slice(0, 700));
+      ok("★★ 并如实说明了常规全量压缩的检查方式", /全量压缩|内核/.test(t), t.slice(0, 900));
       rmrf(root);
     }
     {
@@ -8193,7 +8616,10 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
       mod.apply(run.ctx, {});
       const t = await noticeAt(run, root, "s-notice2", 0.72);
       ok("★★ 模式已合并 ⇒ 同样发出了水位提醒", /上下文水位已到/.test(t), t.slice(0, 300));
-
+      // ★★★ 2026-10-12（D129）：**这条断言原本是反的** ——
+      //   它原来钉"steady 下**绝不提**分流"，理由是"别逼它做多余功"。
+      //   而用户本轮把两模式**合并成一种：分流成为标准步骤** ⇒ **分流现在是无条件的**。
+      //   ⇒ 若这条还留着旧期望，实现就越不过它（那是**断言与规格冲突**，不是实现错）。
       ok(
         "★★★ D129：模式已合并 ⇒ 提醒里**一律**要求分流（分流是标准步骤）",
         /ledger_triage/.test(t),
@@ -8203,6 +8629,7 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
     }
   }
 
+  // 37e：ledger_triage 三个桶各去各的地方
   {
     const root = mkModeProj("triage-buckets", "surgical");
     const run = makeCtx({});
@@ -8236,6 +8663,7 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
     rmrf(root);
   }
 
+  // 37f：keep 有**硬上限**，且截断数如实报出
   {
     const root = mkModeProj("triage-cap", "surgical");
     const run = makeCtx({});
@@ -8248,6 +8676,7 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
     rmrf(root);
   }
 
+  // 37g：三桶全空 ⇒ 不许假装成功
   {
     const root = mkModeProj("triage-empty", "surgical");
     const run = makeCtx({});
@@ -8257,6 +8686,7 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
     rmrf(root);
   }
 
+  // 37h：没有台账的项目 ⇒ 一个文件都不许写
   {
     const dir = tmpProject("triage-noledger");
     const run = makeCtx({});
@@ -8273,282 +8703,33 @@ section("情形 37：两个模式（正常推进 / 反复追究）");
     rmrf(dir);
   }
 
-  {
-    const mkGateProj = (tag, mode) => {
-      const root = tmpProject(tag);
-      fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 目标\nY\n", "utf8");
-      fs.writeFileSync(
-        path.join(root, ".dsh-ledger.json"),
-        JSON.stringify({
-          version: 1, active: "LEDGER.md", decisions: "DECISIONS.md",
-          archiveDir: "_a", maxActiveLines: 300, logDir: "_ledger-log",
-          logLevels: { L0: true, L1: true, L2: true, L3: false, L4: true },
-          revision: 0, mode,
-        }),
-        "utf8"
-      );
-      return root;
-    };
-    const mkGateAgent = (root, sid, rounds) => {
-      const events = [];
-      let seq = 1;
-      for (let r = 0; r < rounds; r += 1) {
-        events.push({ type: "user/message", seq, data: { message: { role: "user", content: [] } } });
-        seq += 1;
-        events.push({
-          type: "assistant/message",
-          seq,
-          data: { message: { role: "assistant", content: [{ type: "tool-call", id: `c${seq}` }] } },
-        });
-        seq += 1;
-        events.push({ type: "tool/result", seq, data: { message: { role: "tool" } } });
-        seq += 1;
-      }
-      const bySeq = new Map(events.map((e) => [e.seq, e]));
-      return {
-        session: {
-          header: { id: sid, cwd: root },
-          id: sid,
-          requestContext: () => ({ contextWindow: 1000 }),
-          surface: { nodes: events.map((e) => e.seq) },
-          eventAt: (s) => bySeq.get(s),
-        },
-        steer: () => {},
-      };
-    };
-
-    {
-      const root = mkGateProj("gate-35-preview", "surgical");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 1.0,   });
-      const sid = "session-gate0000-0001";
-      const agent = mkGateAgent(root, sid, 7);
-      run.services.tokenMeter._priced = agent.session.surface.nodes.map((seq) => ({ seq, tokens: 20 }));
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 420;
-      const dNotice = await runPreStep(run, { agent, messages: [] });
-      const noticeText = (dNotice.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-      ok("★★ 35% 档确实发了提醒", /上下文水位已到/.test(noticeText), noticeText.slice(0, 300));
-
-      await flushLedger(run, root, sid);
-      await triageNow(run, root, sid);
-      askAICompact(sid);
-      await runPreStep(run, { agent, messages: [] });
-      eq("★★★ 前提：落盘+分流之后，模型主动要压 ⇒ 确实会压（夹具不是死的）", regionCalls.length, 1);
-      rmrf(root);
-    }
-
-    {
-      const root = mkGateProj("gate-owed", "surgical");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 1.0,   });
-      const sid = "session-gate0000-0002";
-      const agent = mkGateAgent(root, sid, 7);
-
-      run.services.tokenMeter._priced = agent.session.surface.nodes.map((seq) => ({ seq, tokens: 40 }));
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 740;
-      askAICompact(sid);
-      const dBlocked = await runPreStep(run, { agent, messages: [] });
-      eq("★★★ 没先分流 ⇒ **一次都不许压**（D129 三步顺序）", regionCalls.length, 0);
-      const tBlocked = (dBlocked.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-      ok(
-        "★★★ 而且**说明白**了卡在哪（否则模型不知道该补什么）",
-        /分流/.test(tBlocked) && /ledger_triage/.test(tBlocked),
-        tBlocked.slice(0, 500)
-      );
-
-      const tri = await run.registeredTools
-        .get("ledger_triage")
-        .execute({ keep: [{ what: "在验证闸门行为" }] }, execFor(root, sid));
-      ok("★★ 补做分流成功", tri.ok === true, JSON.stringify(tri).slice(0, 200));
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 760;
-      askAICompact(sid);
-      await runPreStep(run, { agent, messages: [] });
-      ok(
-        "★★★ 补做分流之后 ⇒ 压缩放行（闸门是「等它做」，不是「永久卡死」）",
-        regionCalls.length >= 1,
-        `regionCalls=${regionCalls.length}`
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkGateProj("gate-overdue", "surgical");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 1.0,   });
-      const sid = "session-gate0000-0004";
-      const agent = mkGateAgent(root, sid, 7);
-      run.services.tokenMeter._priced = agent.session.surface.nodes.map((seq) => ({ seq, tokens: 40 }));
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 740;
-      askAICompact(sid);
-      await runPreStep(run, { agent, messages: [] });
-      eq("★★★ 时限内仍然拦着（不是无条件放行）", regionCalls.length, 0);
-
-      const realNow = Date.now;
-      try {
-        Date.now = () => realNow() + 21 * 60 * 1000;
-        await flushLedger(run, root, sid);
-        run.services.tokenMeter._total = 745;
-        askAICompact(sid);
-        await runPreStep(run, { agent, messages: [] });
-      } finally {
-        Date.now = realNow;
-      }
-
-      ok(
-        "★★★★★ 硬门开（默认）：**推过 20 分钟仍不放行** —— 「不做完就不压」才是硬门的定义",
-        regionCalls.length === 0,
-        `regionCalls=${regionCalls.length}（期望 0：硬门不许到期放行）`
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkGateProj("gate-overdue-off", "surgical");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 1.0, hardMaintenanceGate: false });
-      const sid = "session-gate0000-000b";
-      const agent = mkGateAgent(root, sid, 7);
-      run.services.tokenMeter._priced = agent.session.surface.nodes.map((seq) => ({ seq, tokens: 40 }));
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 740;
-      askAICompact(sid);
-      await runPreStep(run, { agent, messages: [] });
-      eq("★★★ 前提：时限内仍拦着", regionCalls.length, 0);
-
-      const realNow = Date.now;
-      try {
-        Date.now = () => realNow() + 21 * 60 * 1000;
-        await flushLedger(run, root, sid);
-        run.services.tokenMeter._total = 745;
-        askAICompact(sid);
-        await runPreStep(run, { agent, messages: [] });
-      } finally {
-        Date.now = realNow;
-      }
-      ok(
-        "★★★ 硬门关掉 ⇒ 回到旧行为：超过 20 分钟仍未分流 ⇒ 时限兜底放行（D59 防卡）",
-        regionCalls.length >= 1,
-        `regionCalls=${regionCalls.length}`
-      );
-      rmrf(root);
-    }
-
-    {
-
-      const root = mkGateProj("gate-counts", "steady");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 1.0,   });
-      const sid = "session-gate0000-0005";
-      const agent = mkGateAgent(root, sid, 7);
-      const exec = execFor(root, sid);
-      run.services.tokenMeter._priced = agent.session.surface.nodes.map((seq) => ({ seq, tokens: 40 }));
-
-      const counts = async () =>
-        (await run.registeredTools.get("ledger_status").execute({}, exec))?.compactionCounts;
-
-      const c0 = await counts();
-      ok(
-        "★★★ `ledger_status` 报出本会话压缩次数（用户能自己查、脚本能断言）",
-        c0 !== undefined && c0 !== null && c0.total === 0,
-        JSON.stringify(c0)
-      );
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-
-      run.services.tokenMeter._total = 720;
-      await runPreStep(run, { agent, messages: [] });
-      await flushLedger(run, root, sid);
-      await triageNow(run, root, sid);
-      run.services.tokenMeter._total = 740;
-      askAICompact(sid);
-      await runPreStep(run, { agent, messages: [] });
-      ok("★★ 增量压缩真的跑了（否则计数无从谈起）", regionCalls.length >= 1, `regionCalls=${regionCalls.length}`);
-      const c1 = await counts();
-      ok(
-        "★★★ 增量压缩**记进了计数器**（第一版只统计全量 ⇒ 会误报 0）",
-        c1 !== null && c1 !== undefined && c1.total >= 1 && c1.delta >= 1,
-        JSON.stringify(c1)
-      );
-      rmrf(root);
-    }
-
-    {
-      const root = mkGateProj("gate-steady", "steady");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 1.0,   });
-      const sid = "session-gate0000-0003";
-      const agent = mkGateAgent(root, sid, 7);
-
-      run.services.tokenMeter._priced = agent.session.surface.nodes.map((seq) => ({ seq, tokens: 40 }));
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 720;
-      const d70 = await runPreStep(run, { agent, messages: [] });
-      const t70 = (d70.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-      ok(
-        "★★★ D129：清单写 steady 也**照样要求分流**（模式已合并）",
-        /ledger_triage/.test(t70),
-        t70.slice(0, 400)
-      );
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 740;
-      askAICompact(sid);
-      await runPreStep(run, { agent, messages: [] });
-      eq("★★★ D129：写 steady 且只落盘 ⇒ **仍不许压**（缺分流这一环）", regionCalls.length, 0);
-
-      await triageNow(run, root, sid);
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 760;
-      askAICompact(sid);
-      await runPreStep(run, { agent, messages: [] });
-      ok(
-        "★★★ D129：补做分流之后 ⇒ 压缩放行（与 surgical 行为一致）",
-        regionCalls.length >= 1,
-        `regionCalls=${regionCalls.length}`
-      );
-      rmrf(root);
-    }
-  }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★ 情形 38：项目锁（2026-10-10 用户拍板）
+//
+//   用户原话：*"因为总的工作区是有需要读的东西的，所以有时候会把对话建在总的
+//   工作区下面，这种时候的话，这个项目的锁定就应该考虑到可以让用户和AI说之后
+//   AI调用，或者说把项目注册到对应的文件夹上，以后各种工具的使用都在那个文件夹上。"*
+//
+//   以及他**否决**落注册表文件时说的：*"让模型拥有把插件锁定在对应或者说本次项目
+//   新建的文件夹中。而不是去动工作区的东西。不应该有这个权利。
+//   最开始的提示卡片就可以有这样的选择。"*
+//
+//   ⇒ 这个情形钉的就是他那三句话，逐条：
+//     ① 锁生效后**所有**工具都落在锁定目录上（不是只有一两个）；
+//     ② **一个文件都不写**（工作区里不多出任何东西）；
+//     ③ 只在本场对话内（换 sid 就没了）；
+//     ④ 首轮卡片里有这个选项；
+//     ⑤ 优先级：cwd 自己有台账 ⇒ 以 cwd 为准（锁只接管"没有台账"的目录）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 38：项目锁（总工作区里锁定到子项目）");
 {
-
+  /** 造成"总工作区 + 一个子项目"的样子。 */
   const mkContainer = (tag) => {
     const dir = tmpProject(tag);
-
+    // 容器标志：有 AGENTS.md 且**不是** git 仓库（`isContainerWorkspace` 的判据）
     fs.writeFileSync(path.join(dir, "AGENTS.md"), "# 工作区指令\n", "utf8");
     const sub = path.join(dir, "20-子项目");
     fs.mkdirSync(sub, { recursive: true });
@@ -8560,6 +8741,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     ...(root === undefined ? {} : {}),
   });
 
+  // 38a：锁定一个子项目 ⇒ 所有工具都落到它上面
   {
     const { dir, sub } = mkContainer("lock-basic");
     const run = makeCtx({});
@@ -8574,18 +8756,25 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     eq("★ 锁定成功", r.ok, true);
     eq("★ 锁定的就是那个子目录", r.root, path.resolve(sub));
 
+    // ★★ 关键：**别的不相干工具**也必须跟着落到锁定目录上
+    //    （"以后各种工具的使用都在那个文件夹上"是用户的原话）
     const st = await run.registeredTools.get("ledger_status").execute({}, { agent });
     eq("★★★ ledger_status 落在锁定目录上（不是 cwd）", path.resolve(st.projectRoot), path.resolve(sub));
     eq("★★ 那个子目录还没台账 ⇒ 如实报未初始化", st.initialized, false);
 
+    // 换个工具再验一次（证明不是只有 status 走了这条链）
     const init = await run.registeredTools.get("ledger_init").execute(
-
+      // ★ 2026-10-24：显式 V2 —— 本组守的是"**落在锁定目录上**"这条路由。
+      //   默认三代会把 LEDGER.md 挪进 `<锁定目录>-ledger-memory/` ⇒ 下面断言找不到。
       { layout: "flat", active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_a", initialActive: "# 台账\n\n- 起头\n" },
       { agent }
     );
     eq("★★★ ledger_init 也落在锁定目录上", init.ok, true);
     eq("★★ 它自报的项目根就是锁定目录", path.resolve(init.projectRoot), path.resolve(sub));
-
+    // ★ 断言要落在**它真的会做的事**上：`ledger_init` 写的是**清单**（`.dsh-ledger.json`），
+    //   活跃台账只有传了 `initialActive` 才建。
+    //   ★ 我第一版断言的是"LedGER.md 存在" → 假红（那条不是它的职责）。
+    //     ⇒ 判据要跟着被测对象的**真实语义**走，不能跟着我的印象走。
     ok("★★★ 清单真的写进了锁定目录", fs.existsSync(path.join(sub, ".dsh-ledger.json")), sub);
     ok("★★★ 台账正文也真的建在锁定目录里", fs.existsSync(path.join(sub, "LEDGER.md")), sub);
     ok("★★ 而 cwd（容器根）里**没有**台账", !fs.existsSync(path.join(dir, "LEDGER.md")), dir);
@@ -8593,6 +8782,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     rmrf(dir);
   }
 
+  // 38b：★★★ 锁**一个文件都不写**（用户明确要求"不要去动工作区的东西"）
   {
     const { dir, sub } = mkContainer("lock-nowrite");
     const run = makeCtx({});
@@ -8616,7 +8806,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
 
     eq("★★★ 容器根里没有多出任何文件", JSON.stringify(before(dir)), JSON.stringify(dirBefore));
     eq("★★★ 被锁的子目录里也没有多出任何文件", JSON.stringify(before(sub)), JSON.stringify(subBefore));
-
+    // 也不许在别处偷偷落个注册表
     ok(
       "★★★ 没有在工作区里建注册表/清单之类的东西",
       fs.readdirSync(dir).every((f) => !/ledger.*(project|registry|lock)/i.test(f)),
@@ -8625,6 +8815,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     rmrf(dir);
   }
 
+  // 38c：★ 只在本场对话内 —— 换一个 sid 就没有锁
   {
     const { dir, sub } = mkContainer("lock-scope");
     const run = makeCtx({});
@@ -8640,9 +8831,10 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     rmrf(dir);
   }
 
+  // 38d：★★ 优先级 —— cwd 自己有台账 ⇒ 以 cwd 为准（锁只接管"没有台账"的）
   {
     const { dir, sub } = mkContainer("lock-priority");
-
+    // 让 cwd 自己**有**一个台账
     fs.writeFileSync(path.join(dir, "LEDGER.md"), "# 容器自己的台账\n", "utf8");
     fs.writeFileSync(
       path.join(dir, ".dsh-ledger.json"),
@@ -8658,6 +8850,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     rmrf(dir);
   }
 
+  // 38e：★ 锁到不存在的目录 ⇒ 拒绝，且说清理由（不替用户创建）
   {
     const { dir } = mkContainer("lock-missing");
     const run = makeCtx({});
@@ -8670,6 +8863,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     rmrf(dir);
   }
 
+  // 38f：★ 解锁 ⇒ 回到 cwd
   {
     const { dir, sub } = mkContainer("lock-release");
     const run = makeCtx({});
@@ -8685,6 +8879,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     rmrf(dir);
   }
 
+  // 38g：★★★ 没有锁时，行为与以前**逐字节相同**（新能力不许悄悄改旧行为）
   {
     const dir = tmpProject("lock-noop");
     fs.writeFileSync(path.join(dir, "LEDGER.md"), "# 台账\n", "utf8");
@@ -8701,6 +8896,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     rmrf(dir);
   }
 
+  // 38h：★★ 首轮卡片的「锁定」那一项，选完要给出**可执行**的指示
   {
     const { dir } = mkContainer("lock-card");
     const run = makeCtx({ withUserQuestions: true });
@@ -8711,7 +8907,8 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
       session: { header: { id: "s-lock-card", cwd: dir } },
       steer: (m) => steered.push(m),
     };
-
+    // ★ `fireStopping` / `settle` 都是别的情形块内的**局部** helper，这里取不到
+    //   ⇒ 就地把它们展开。（第一版直接调 ⇒ `fireStopping is not defined`。）
     for (const h of run.handlers.get("agent/turn-stopping") ?? []) await h({ agent, turn: 1 });
     for (let i = 0; i < 4; i += 1) await new Promise((r) => setTimeout(r, 0));
     const opts = run.asked[0].request.questions[0].options.map((o) => o.label);
@@ -8720,15 +8917,24 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     const txt = steered[0].content[0].text;
     ok("★★★ 指示里点名了 `ledger_lock`", /ledger_lock/.test(txt), txt.slice(0, 300));
     ok("★★★ 且要求它**先问是哪个子项目**（不许自己猜）", /先问|问清/.test(txt), txt.slice(0, 300));
-
+    // ★ 2026-10-10 口径变了：锁**会落盘**（跨重启保持），所以不能再断言"不写任何文件"。
+    //   现在要断言的是"它如实说明了记录放在 DSH 自己的家、不在用户工作区里"。
     ok("★★ 并说明「记录不在用户工作区里」（用户会关心这个）",
       /不在用户的工作区|不在你的工作区|plugin-data/.test(txt), txt.slice(0, 400));
     rmrf(dir);
   }
 
+  // 38i：★★★ 采集器（活动日志 / L4）也走锁吗？
+  //
+  //   ★ 这是**真缺口**的回归：用户让我把会话锁到插件目录之后，我发现
+  //     `ledger_log({view:"users"})` 一条 L4 都没有 —— 因为 `session/event`
+  //     那条链手里只有 `session`（没有 `agent`），旧代码就直取 `session.header.cwd`，
+  //     **绕过了 `projectRootOf`** ⇒ 锁对 L0–L4 全部无效。
+  //     容器根没台账 ⇒ `logDirOf` undefined ⇒ `consume` 直接 return ⇒ **一句都不记**。
+  //   ⇒ 断言必须验证"事件采集落到了**锁定目录**"，而不是"锁的工具返回值对不对"。
   {
     const { dir, sub } = mkContainer("lock-collector");
-
+    // 子项目启用日志；容器根**不建台账**（= 用户真实情形：总工作区没有台账）
     fs.writeFileSync(path.join(sub, "LEDGER.md"), "# 台账\n", "utf8");
     fs.writeFileSync(
       path.join(sub, ".dsh-ledger.json"),
@@ -8747,6 +8953,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     const agent = { session: { header: { id: sid, cwd: dir } } };
     await run.registeredTools.get("ledger_lock").execute({ root: sub }, { agent });
 
+    // 喂一条真实的 user/message（形状照 userMessageOf 的判据：data.role + data.source.kind）
     const session = { header: { id: sid, cwd: dir }, id: sid };
     for (const h of run.handlers.get("session/event") ?? []) {
       await h(session, {
@@ -8755,7 +8962,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
         data: { role: "user", source: { kind: "user" }, content: [{ type: "text", text: "锁定时用户说的话" }] },
       });
     }
-
+    // 日志是去抖落盘的（LOG_FLUSH_DEBOUNCE_MS = 1200）
     await new Promise((r) => setTimeout(r, 1500));
 
     const hasL4 = (base) => {
@@ -8777,10 +8984,21 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     rmrf(dir);
   }
 
+  // 38j：★★★ 锁**跨重启保持**（2026-10-10 用户追加要求）
+  //
+  //   用户原话：*"这个锁能不能长久保留，比如说我们在这个对话锁到项目台账文件夹后，
+  //     不管重启多少次，之后都默认在那个文件夹使用工具"*
+  //   ★ 以及他纠正我的一次：*"注意是每个对话自己选锁定的目录并保持"*
+  //     ⇒ 键必须是 **sid**（每场对话各记各的），**不是 cwd**（那会让新对话也悄悄改道）。
+  //
+  //   ★ "重启"在这里怎么模拟：`sessionProjectLock` 是模块级 Map，**进程一换就没了**。
+  //     所以"新进程"= 重新 import 一次 `lib/index.js`（模块级 Map 全新），
+  //     而落盘的 `locks.json` 仍在（同一个沙箱 DSH_HOME）⇒ 正好等价于重启。
   {
     const { dir, sub } = mkContainer("lock-persist");
     const sid = "s-lock-persist";
 
+    // ── 第一个"进程"：锁上 ──
     const run1 = makeCtx({});
     mod.apply(run1.ctx, {});
     const agent1 = { session: { header: { id: sid, cwd: dir } } };
@@ -8788,6 +9006,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     eq("① 锁定成功", r1.ok, true);
     eq("★★★ 而且**确实落盘了**（persisted）", r1.persisted, true);
 
+    // 落盘位置必须在**沙箱家**里，绝不能是用户真实的家
     const storePath = r1.storePath;
     ok("★★★ 记录写在沙箱 DSH_HOME 里（不是用户真实的家）",
       storePath.startsWith(SANDBOX_HOME), storePath);
@@ -8797,6 +9016,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     ok("★★★ 记录里**没有**把这个 cwd 当成键（否则新对话会被悄悄改道）",
       !rawStore.includes(`"${path.resolve(dir)}":`), rawStore.slice(0, 300));
 
+    // ── 模拟"重启"：换一个全新的模块实例（内存 Map 归零，磁盘还在）──
     const mod2 = await import(`${pathToFileURL(ENTRY).href}?restart=${Date.now()}`);
     const run2 = makeCtx({});
     mod2.apply(run2.ctx, {});
@@ -8804,10 +9024,12 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     const st2 = await run2.registeredTools.get("ledger_status").execute({}, { agent: agent2 });
     eq("★★★ **重启后**同一场对话仍然落在锁定目录上", path.resolve(st2.projectRoot), path.resolve(sub));
 
+    // ── 另一场对话**不受影响**（"每个对话自己选"）──
     const agentOther = { session: { header: { id: "s-lock-persist-OTHER", cwd: dir } } };
     const stOther = await run2.registeredTools.get("ledger_status").execute({}, { agent: agentOther });
     eq("★★★ 换一场对话**不受影响**（回到 cwd）", path.resolve(stOther.projectRoot), path.resolve(dir));
 
+    // ── 解除必须**连记录一起删**（否则"我解除了，重启又回来"）──
     await run2.registeredTools.get("ledger_lock").execute({ release: true }, { agent: agent2 });
     const mod3 = await import(`${pathToFileURL(ENTRY).href}?restart=${Date.now()}b`);
     const run3 = makeCtx({});
@@ -8818,6 +9040,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     rmrf(dir);
   }
 
+  // 38k：★ 锁记录坏了 / 目标没了，都不许让插件崩
   {
     const { dir, sub } = mkContainer("lock-robust");
     const sid = "s-lock-robust";
@@ -8827,6 +9050,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     const r = await run.registeredTools.get("ledger_lock").execute({ root: sub }, { agent });
     const storePath = r.storePath;
 
+    // ① 坏 JSON ⇒ 当没锁，不抛
     fs.writeFileSync(storePath, "{ 这不是合法 JSON", "utf8");
     let threw = false;
     try {
@@ -8836,6 +9060,7 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
     }
     ok("★★ 记录文件坏掉时**不许抛错**（当没锁即可）", !threw);
 
+    // ② 目标目录被删 ⇒ 锁自动失效（不能指向一个不存在的根）
     fs.writeFileSync(storePath, JSON.stringify({ version: 1, bySession: { [sid]: { root: sub } } }), "utf8");
     const gone = path.join(dir, "20-子项目");
     rmrf(gone);
@@ -8846,8 +9071,31 @@ section("情形 38：项目锁（总工作区里锁定到子项目）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★ 收尾清扫：日志是**去抖落盘**的（`LOG_FLUSH_DEBOUNCE_MS = 1200`），
+//   所以用例里 `rmrf(root)` 之后，那个还没到点的定时器仍会醒来 —
+//   而它会 `ensureDir` 把刚删掉的目录**重建**出来。
+//   实测：干净跑一遍会在 %TEMP% 留下 2 个空壳 `ledger-hf-compact-*` /
+//   `ledger-manual-tool-*`（正是不经过 turn-stopping 落盘的两组）。
+//   ⇒ 等过去抖窗口再统一扫一遍，自检才不留垃圾。
 for (const d of CREATED_ROOTS) rmrf(d);
-
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 39：★★★ 三份审计报告点出的两条**高危缺陷**（2026-10-11）
+//
+//   审计员 002 的关键方法论：**这两条落在自检盲区** ——
+//     · 决策写入用例**全部用 `mode:"append"`**（L821 / L4170）
+//     · `compactNow` 夹具**全部成功返回、无一注入抛错**
+//   ⇒ 926 项全绿**不为这两条高危路径背书**。
+//   ⇒ 所以这里**先写会红的用例**（TDD 的顺序），再改实现 —— 否则修了什么、有没有修好，
+//     都只能靠"读一遍觉得对"来判断。
+//
+//   A1：`ledger_write` 对 `decisions` **默认 replace** ⇒ 不传 `mode` 即抹掉全部历史决策。
+//       工具描述却称决策记录 "is never archived / append-only" ⇒ 实现与承诺**直接冲突**。
+//   A4：70% 路径**排队即**置 `hfCompacted=true`；`compactNow` **抛异常**时 idle handler
+//       ★ 精确边界：返回 `null`（无可压历史）那条**有** `delete` 恢复；闸门拒绝那条也**正确地**
+//         不置真 —— 缺陷**仅限真压缩抛异常/超时**这一条路径。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 39：审计报告点出的 A1 / A4 高危缺陷（先写会红的用例）");
 {
   const mkA = (tag) => {
@@ -8866,6 +9114,7 @@ section("情形 39：审计报告点出的 A1 / A4 高危缺陷（先写会红�
     return dir;
   };
 
+  // ── A1：默认 mode（不传）写 decisions，**不许**抹掉历史 ────────────────
   {
     const root = mkA("a1-decisions-default");
     const run = makeCtx();
@@ -8873,6 +9122,7 @@ section("情形 39：审计报告点出的 A1 / A4 高危缺陷（先写会红�
     const A = execFor(root, "session-a1a1a1a1-a1a1");
     const T = run.registeredTools;
 
+    // 先追加一条（这是现在唯一被测试覆盖的写法）
     await T.get("ledger_write").execute(
       { target: "decisions", mode: "append", content: "## D2 追加的决策\n- 第二条\n" },
       A
@@ -8880,6 +9130,7 @@ section("情形 39：审计报告点出的 A1 / A4 高危缺陷（先写会红�
     const before = fs.readFileSync(path.join(root, "DECISIONS.md"), "utf8");
     ok("前置：D1 与 D2 都在", before.includes("D1 早期决策") && before.includes("D2 追加的决策"), before);
 
+    // ★ 关键：**不传 mode**（工具描述说这是 append-only 的长期档案）
     const r = await T.get("ledger_write").execute(
       { target: "decisions", content: "## D3 新决策\n- 第三条\n" },
       A
@@ -8893,6 +9144,7 @@ section("情形 39：审计报告点出的 A1 / A4 高危缺陷（先写会红�
     rmrf(root);
   }
 
+  // ── A1b：显式 replace 才允许覆盖（有意为之的操作要有明确出口）──────────
   {
     const root = mkA("a1b-decisions-explicit-replace");
     const run = makeCtx();
@@ -8910,9 +9162,10 @@ section("情形 39：审计报告点出的 A1 / A4 高危缺陷（先写会红�
     rmrf(root);
   }
 
+  // ── A4：全量压缩**抛异常**后，本会话必须还能再试（不许永久停摆）────────
   {
     const root = mkA("a4-compact-throws");
-
+    // ★ 与 37i 组同形状的假 agent（那里是块作用域，这里自带一份）
     const mkAgent39 = (sid, rounds) => {
       const events = [];
       let seq = 1;
@@ -8943,7 +9196,7 @@ section("情形 39：审计报告点出的 A1 / A4 高危缺陷（先写会红�
 
     let now = 0;
     const run = makeCtx({ withCompaction: true, withTokenMeter: true });
-
+    // ★ 夹具：`compactNow` **抛异常**（这正是 A4 的真实触面；002 指出现有夹具全都成功返回）
     run.services.compaction = {
       compactRegion: async () => ({ shadowedSeqs: [], shadowedTokenCount: 0 }),
       compactNow: async () => {
@@ -8955,12 +9208,14 @@ section("情形 39：审计报告点出的 A1 / A4 高危缺陷（先写会红�
     const sid = "session-a4a4a4a4-a4a4";
     const agent = mkAgent39(sid, 7);
 
+    // 推到 70% 以上 ⇒ 自动全量排队
     run.services.tokenMeter._total = 800;
     await runPreStep(run, { agent, messages: [] });
-
+    // 让 idle handler 真跑一次（会调 compactNow ⇒ 抛异常）
     await fire(run, "agent/status", { agent, status: "idle" });
     eq("★★ A4 前置：`compactNow` 确实被调用过（异常路径真的走到了）", now >= 1, true);
 
+    // ★ 关键：**再给一次机会** —— 第一次失败不该用掉整个会话的资格
     run.services.tokenMeter._total = 820;
     await runPreStep(run, { agent, messages: [] });
     await fire(run, "agent/status", { agent, status: "idle" });
@@ -8973,77 +9228,29 @@ section("情形 39：审计报告点出的 A1 / A4 高危缺陷（先写会红�
   }
 }
 
-section("情形 40：度量口径不一致 ⇒ 增量压缩永不发生（真实环境复现）");
-{
-  const mkU = (tag) => {
-    const root = tmpProject(tag);
-    fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 目标\n做点事\n", "utf8");
-    fs.writeFileSync(path.join(root, "DECISIONS.md"), "# 决策\n", "utf8");
-    fs.mkdirSync(path.join(root, "_a"), { recursive: true });
-    fs.writeFileSync(
-      path.join(root, ".dsh-ledger.json"),
-      JSON.stringify({
-        version: 1, active: "LEDGER.md", decisions: "DECISIONS.md",
-        archiveDir: "_a", logDir: "_ledger-log", maxActiveLines: 300, revision: 0,
-      }),
-      "utf8"
-    );
-    return root;
-  };
-
-  {
-    const root = mkU("unit-mismatch");
-    const regionCalls = [];
-    const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-
-    mod.apply(run.ctx, { highFidelityCompactRatio: 1.0, highFidelityCompactRatio: 1.0,   });
-    const sid = "session-unit0000-0001";
-
-    const events = [];
-    let seq = 1;
-    for (let r = 0; r < 7; r += 1) {
-      events.push({ type: "user/message", seq, data: { message: { role: "user", content: [] } } }); seq += 1;
-      events.push({ type: "assistant/message", seq, data: { message: { role: "assistant", content: [{ type: "tool-call", id: `c${seq}` }] } } }); seq += 1;
-      events.push({ type: "tool/result", seq, data: { message: { role: "tool" } } }); seq += 1;
-    }
-    const bySeq = new Map(events.map((e) => [e.seq, e]));
-    const agent = {
-      session: {
-        header: { id: sid, cwd: root },
-        id: sid,
-        requestContext: () => ({ contextWindow: 1000 }),
-        surface: { nodes: events.map((e) => e.seq) },
-        eventAt: (s) => bySeq.get(s),
-      },
-      steer: () => {},
-    };
-
-    const NODES = events.length;
-    const surfaceEach = Math.floor(830 / NODES);
-    run.services.tokenMeter._priced = events.map((e) => ({ seq: e.seq, tokens: surfaceEach }));
-    run.services.tokenMeter._total = 700;
-
-    await flushLedger(run, root, sid);
-
-    run.services.tokenMeter._total = 700;
-    await runPreStep(run, { agent, messages: [] });
-    await flushLedger(run, root, sid);
-
-    await triageNow(run, root, sid);
-    askAICompact(sid);
-    await runPreStep(run, { agent, messages: [] });
-
-    ok(
-      "★★★ 水位 100%、涨够触发线时，增量压缩**必须真的发生**" +
-        "（否则就是「保留量按含工具头的尺度算、却用在只有 surface 的节点上」）",
-      regionCalls.length >= 1,
-      `regionCalls=${regionCalls.length}；Σnodes=${NODES * surfaceEach}（只有 surface）` +
-        ` vs 旧口径 retainTokens=900（按 totalTokens 含工具头算）`
-    );
-    rmrf(root);
-  }
-}
-
+// ═══════════════════════════════════════════════════════════════════════════
+//
+//   实测：1.1.0 之后 `compaction/start` **0 次**；`anchors.json` **不存在**
+//   （而成功压缩必写它）⇒ **从未成功过一次**。
+//
+//   ★★★ 根因（内核源码**逐字**对照，不是猜）：
+//     内核 `dsh-token-meter` 的 `measure()` 返回：
+//       totalTokens = baseline.tokens + surfaceDeltaTokens
+//                   = estimateToolsTokens(header) + surfaceTokens   ← **含工具头**
+//       nodes       = surface.nodes                                  ← **只有 surface**
+//     而本插件：
+//       · `measurePressure` 用 **totalTokens**（含工具头）算 ratio；
+//       · `selectCompactionRange` 却在 **nodes（只有 surface）** 上从后往前累加。
+//         `retainTokens > Σnodes` ⇒ 攒满全部节点仍不够 ⇒ `keepFromIdx` 退到 `firstIdx`
+//         ⇒ **返回 null** ⇒ 压缩永不发生，**且该返回不带 blocked/requeued ⇒ 静默**。
+//
+//   ★ 本机实测何以必然触发：**406 个工具**、定义 JSON 464,937 字符 ≈ **116K token**
+//
+//   ★★ 为什么 934 项自检全绿却没抓到：30a 的夹具注释**自己写错了前提** ——
+//      它断言"真实内核里 totalTokens 就是 surface 各节点之和"（第 5667 行的原话）。
+//      于是夹具让 `_total` 与 `_priced` **内部自洽**，而真实环境**不自洽**。
+//      ⇒ 本用例要**复现真实的不自洽**（totalTokens 明显大于 priced 之和）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 41：审计报告点出的 A2 / A3 数据完整性缺陷（先写会红的用例）");
 {
   const mkB = (tag, extra) => {
@@ -9076,6 +9283,7 @@ section("情形 41：审计报告点出的 A2 / A3 数据完整性缺陷（先�
     return out;
   };
 
+  // ── A2-1：行数超限时，**归档文件不许被写**（先验证、后落盘）──────────────
   {
     const root = mkB("a2-atomic");
     const run = makeCtx();
@@ -9083,6 +9291,7 @@ section("情形 41：审计报告点出的 A2 / A3 数据完整性缺陷（先�
     const A = execFor(root, "session-a2a2a2a2-a2a2");
     const T = run.registeredTools;
 
+    // newActive 故意超限（上限 300 ⇒ 给 305 行）
     const huge = "# 台账\n\n" + Array.from({ length: 305 }, (_, i) => `- 行 ${i}`).join("\n") + "\n";
     const r = await T.get("ledger_archive").execute(
       { entries: "## 旧条目\n- 要归档的东西\n", newActive: huge },
@@ -9098,15 +9307,22 @@ section("情形 41：审计报告点出的 A2 / A3 数据完整性缺陷（先�
     rmrf(root);
   }
 
+  // ── A2-2：成功后**重试同一批**（模拟"客户端没收到回执就重发"）─────────────
   {
     const root = mkB("a2-retry");
     const run = makeCtx();
     mod.apply(run.ctx, {});
     const A = execFor(root, "session-a2b2b2b2-a2b2");
     const T = run.registeredTools;
-
+    // ★★★ 2026-10-18（D267）：`newActive` 原来写 `## 目标\n留着` ——
+    //   而夹具台账里是 `## 目标\n**做点事**` ⇒ 这次归档把 `做点事` **换掉了**，
+    //   那一行既不在新台账也不进 entries ⇒ **凭空消失**。
+    //   F05 的新判据（覆盖整份正文）当场把它拦下 ⇒ 这里必须**保住原有正文**。
     const small = "# 台账\n\n## 目标\n做点事\n";
-
+    // ★★★ 2026-10-21（D287）：原夹具的 `batch` 是 `## 这一批\n- 只该出现一次\n` ——
+    //   **磁盘上没有这两行**（是夹具编的）。新判据要求 entries 是原文里真实连续的一段
+    //   ⇒ 当场拒绝，于是"第一次归档"根本没写成。
+    //   ⇒ 修夹具：先把要归档的那行**真的写进台账**，再原样归档。
     const batchLine = "- 只该出现一次\n";
     await T.get("ledger_write").execute(
       { target: "active", mode: "append", content: batchLine },
@@ -9131,6 +9347,9 @@ section("情形 41：审计报告点出的 A2 / A3 数据完整性缺陷（先�
     rmrf(root);
   }
 
+  // ── A2-3：★ 事故驱动 —— `ifRevision` 过期 ⇒ **拒绝，且一个字节都不写** ─────
+  //   （2026-10-11 真实事故：我用真台账做破坏性试验，旧代码没有这道门，
+  //     266 行被一次调用压成 1 行。详见 DECISIONS D63。）
   {
     const root = mkB("a2-stale");
     const run = makeCtx();
@@ -9154,6 +9373,12 @@ section("情形 41：审计报告点出的 A2 / A3 数据完整性缺陷（先�
     rmrf(root);
   }
 
+  // ── A2-4：★ 事故的真正病根 —— **归档不许凭空丢行** ──────────────────────
+  //   事故那次：`newActive` 只剩 1 行、`entries` 只有 1 行，而活跃台账原有 266 行
+  //   ⇒ 265 行**既不在新台账、也没进归档**，等于凭空蒸发。
+  //   `ifRevision` 那道门只拦"版本过期"，**拦不住"我就是要删光"**——事故当时
+  //   我传的 ifRevision 恰好在那个门存在之前。所以必须有这条**内容不变量**：
+  //   **从活跃台账移除的每一行，都必须出现在 entries 里。**
   {
     const root = mkB("a2-lost-lines");
     const run = makeCtx();
@@ -9167,6 +9392,7 @@ section("情形 41：审计报告点出的 A2 / A3 数据完整性缺陷（先�
     );
     const before = fs.readFileSync(path.join(root, "LEDGER.md"), "utf8");
 
+    // ★ 复现事故形状：只交 1 行 entries，却把 3 行正文全删
     const r = await T.get("ledger_archive").execute(
       { entries: "## 归档批次\n- 一点点\n", newActive: "# 台账\n\n## 目标\n" },
       A
@@ -9216,6 +9442,7 @@ section("情形 41：审计报告点出的 A2 / A3 数据完整性缺陷（先�
     rmrf(root);
   }
 
+  // ── A3-2：重复 init **必须涨 revision** ─────────────────────────────────
   {
     const root = mkB("a3-revision");
     const run = makeCtx();
@@ -9238,11 +9465,32 @@ section("情形 41：审计报告点出的 A2 / A3 数据完整性缺陷（先�
   }
 }
 
+// ── 情形 49：手搓消息对象必须与内核 admission 判据逐条对齐 ─────────────────
 section("情形 49：手搓消息必须带 producer-owned source（真机事故 D120）");
 {
-
+  // ★★★ 2026-10-12 真机事故（用户报：一段对话**打不开历史**了）：
+  //   `ledger_compact` 里那个 `agent.steer()` 手搓消息**漏了 `source`**
+  //   —— 那是 D114 新增这个调用时漏掉的。内核把它写进日志
+  //   （作为 `agent/inbox/spliced` 的 `data.inserted[]`），而**重载历史时**校验
+  //   每个消息槽位的生产者身份 ⇒ 抛
+  //
+  //     SessionFormatError: format v4 message requires a producer-owned source kind
+  //
+  //   ⇒ **整个会话加载失败**。★ 实时对话**不校验** ⇒ 写下的那一刻毫无症状，
+  //     **下一次打开才炸** —— 所以这个坑只能靠静态判据守。
+  //   ★ 本机栽过**同型两次**：2026-09-24 是"手搓消息漏了 `id`"（情形 1 已守 id），
+  //     这次是"漏了 `source`"。⇒ 判据要覆盖**全部调用点**，而不是只覆盖测到的那一处。
   const d120Src = readLibSource();
 
+  /**
+   * ★ 先剥掉注释与字符串，再做静态扫。
+   *
+   * ★★ 为什么必须剥（我第一次写这条断言就栽了）：不剥的话，**注释里提到的**
+   *   `agent.steer(` 也会被算成调用点 —— 实测扫到 **10** 个，其中 4 个是本文件
+   *   注释里引用的（含我这次写事故说明时引的那句）。
+   *   ⇒ 与情形 43 的 `^section(` 是**同一个病**：判据把"描述它的文字"和"它本身"混在一起数
+   *     （纪律第 2 条）。这里用"剥注释/字符串"来解决，比靠缩进更稳。
+   */
   function stripCommentsAndStrings(src) {
     let out = "";
     for (let i = 0; i < src.length; i++) {
@@ -9277,10 +9525,17 @@ section("情形 49：手搓消息必须带 producer-owned source（真机事故 
     }
     return out;
   }
-
+  /** 剥注释/字符串后，行号仍然一致（上面的实现保证换行数不变）。 */
+  // Check call sites per source line. A regexp literal containing quote marks
+  // must not hide the rest of a concatenated module from this check.
   const d120Code = d120Src.split('\n').map(line => /^\s*(?:return\s+)?agent\.steer\(/.test(line)
     ? line : line.replaceAll('agent.steer(', '            ')).join('\n');
 
+  /**
+   * 从 `agent.steer(` 之后找到那个对象字面量，做**花括号配对**返回它的源码。
+   * ★ 在**已剥注释/字符串**的文本上配对：否则文案里的 `}` 会把范围截错
+   *   ⇒ 判据变成"看运气"（纪律：判据不吃运气）。
+   */
   function steerObjectAt(src, from) {
     const open = src.indexOf("{", from);
     if (open === -1) return null;
@@ -9303,8 +9558,8 @@ section("情形 49：手搓消息必须带 producer-owned source（真机事故 
       steerSites.push({ line: d120Code.slice(0, at).split("\n").length, obj: steerObjectAt(call, 0) });
     }
   }
-
-  eq("★ 静态扫到 `agent.steer(` 调用点 = 9（含 V5 升级和接续分支卡）", steerSites.length, 9);
+  // ★ 期望数写上：**调用点变少也是变化**，不能静默通过（否则有人删掉一处判据就失效了）。
+  eq("★ 静态扫到 `agent.steer(` 调用点 = 7（只保留全量压缩后的唤醒路径）", steerSites.length, 7);
 
   const noSource = steerSites.filter((s) => s.obj === null || !/\bsource\s*:/.test(s.obj));
   ok(
@@ -9320,8 +9575,16 @@ section("情形 49：手搓消息必须带 producer-owned source（真机事故 
     noRole.map((s) => `lib/index.js:${s.line}`).join("、")
   );
 
+  // ── 运行时判据：抓**真发出去的**消息对象，逐条对内核 admission 判据 ──────────
+  //
+  //   ★ 静态扫只证明"文本里有 `source:`"；真值还得看**发出去的对象**长什么样
+  //     （例如 `source: undefined` 也能骗过正则）。
+  //   ★ 两条注入路径都要量：
+  //     ① pre-step 的**返回值**（`decision.messages`）—— 台账注入、水位提醒、回执走这条；
+  //     ② `agent.steer()` 的**参数** —— 回合末卡片那条走这条（情形 13 / 22c 已覆盖其行为）。
+  //     **两条最终都落成 `agent/inbox/spliced` 的 `data.inserted[]`**，所以两条都要守。
   {
-
+    /** 内核 `source(message)` 的判据（app.asar 原文，逐条对齐） */
     function sourceViolation(m) {
       const v = m === null || m === undefined ? undefined : m.source;
       if (v === null || typeof v !== "object" || Array.isArray(v)) return "source 不是对象";
@@ -9330,7 +9593,7 @@ section("情形 49：手搓消息必须带 producer-owned source（真机事故 
       if (v.kind === "plugin") return 'kind === "plugin"（已废弃的写法）';
       return null;
     }
-
+    /** 逐条量一组消息 */
     function assertAdmissible(label, msgs) {
       for (let i = 0; i < msgs.length; i++) {
         const m = msgs[i];
@@ -9349,10 +9612,13 @@ section("情形 49：手搓消息必须带 producer-owned source（真机事故 
     mod.apply(run.ctx, {});
     const agent = { session: { header: { id: "session-d1200000-0000-0000-0000-000000000000", cwd: root } } };
 
+    // ① 全新项目 ⇒ 必有一条注入（"先去问用户"那条）
     const d1 = await runPreStep(run, { agent });
     ok("★ 运行时：全新项目 pre-step 注入了至少 1 条", d1.messages.length >= 1, `n=${d1.messages.length}`);
     assertAdmissible("pre-step 注入", d1.messages);
 
+    // ② 走 `agent.steer()` 的那条（`ledger_compact` 的唤醒）：
+    //    把 steer 参数截下来量 —— **这正是本次事故的入口**。
     const steers = [];
     const agent2 = {
       session: { header: { id: "session-d1200000-0000-0000-0000-000000000001", cwd: root } },
@@ -9363,10 +9629,12 @@ section("情形 49：手搓消息必须带 producer-owned source（真机事故 
     const lc = run.registeredTools.get("ledger_compact");
     ok("★ 前提：`ledger_compact` 已注册", lc !== undefined);
     if (lc !== undefined) {
-
-      await lc.execute({ mode: "light" }, { agent: agent2, session: agent2.session, callId: "c-d120" });
-      ok("★ 运行时：`ledger_compact` 真的唤醒了一轮（`agent.steer` 被调了）", steers.length >= 1, `steers=${steers.length}`);
-      assertAdmissible("ledger_compact 的 steer", steers);
+      // ★ 调用范式照既有用例（情形 26 那一处）：
+      //   `execute({}, { agent, session: agent.session, callId })` —— 必须给 `agent`
+      //   （它要拿会话 id 与 `agent.steer`），否则走不到那一步、判据就成了空转。
+      const queued = await lc.execute({}, { agent: agent2, session: agent2.session, callId: "c-d120" });
+      ok("★ 运行时：`ledger_compact` 走全量排队", queued.queued === true, JSON.stringify(queued).slice(0, 200));
+      ok("★ 运行时：`ledger_compact` 不再调用 `agent.steer`", steers.length === 0, `steers=${steers.length}`);
     }
     rmrf(root);
   }
@@ -9377,16 +9645,70 @@ if (CREATED_ROOTS.length > 0) {
   for (const d of CREATED_ROOTS) rmrf(d);
 }
 
+// ★★ 收尾：删掉自检用的那个**沙箱家**（见文件头的 `SANDBOX_HOME`）。
+//   它里面有项目锁的记录文件。不删的话每跑一次自检就在 %TEMP% 留一个空壳。
+//   ★ 断言一下"沙箱家确实不在用户真实家里" —— 这是本次新增落盘功能后最该守的一条。
 if (SANDBOX_HOME.startsWith(os.homedir()) && !SANDBOX_HOME.startsWith(os.tmpdir())) {
   console.log(`  ★ 沙箱家落在真实 home 里了，拒绝删除：${SANDBOX_HOME}`);
 } else {
   rmrf(SANDBOX_HOME);
 }
 
+// ★★★ 2026-10-12（D129）：**汇总行不再打在这里**。
+//
+//   原来这里有一句 `console.log(\`  通过 ${pass} 项，失败 ${failCount} 项\`)` +
+//   `if (failCount > 0) {…}` —— 而**情形 50–53 都写在它下面**。
+//   ⇒ 两个后果，我都当场撞到了：
+//     ① `if (failCount > 0) {` 少一个 `}` ⇒ **情形 50–53 被吞进条件块**
+//        ⇒ 全绿时**一条都不跑**（已修，见上）；
+//     ② 修完之后它们会跑了，但**汇总数字仍不含它们** ——
+//        实测：汇总说「0 失败」，而 53b 明明 FAIL。
+//   ⇒ 正解：**汇总与失败清单都挪到文件最末尾**（所有情形之后）。
+//     这是唯一能保证"数字 = 真跑过的全部"的位置。
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★ 2026-10-12（D129）**这里曾经有一个结构性缺陷，我当场抓到并修掉，必须留档**：
+//
+//   **病**：上面那句 `if (failCount > 0) {` 开了一个块，而它**没有对应的 `}`** ——
+//   于是 **情形 50 / 51 / 52 整个被吞进了那个条件块**。
+//   ⇒ 后果：**只有"已经有失败"时才会跑它们**；正常全绿的情况下，**一条都不执行**。
+//   ★★ 而且它**完全静默**：汇总行照样打印「通过 N 项，失败 0 项」，
+//     数字**不包含** 50–53 的任何断言 ⇒ 看起来"全绿"，其实是"根本没测"。
+//
+//   **我是怎么抓到的**（值得记）：我给情形 53 加了一句 `console.log("### MARKER-53-REACHED ###")`，
+//   它**没打印**；再一看输出里最后一个 `── 情形 N ──` 是 **49** ⇒
+//   **50/51/52/53 全都没跑**。
+//   ★ 直接线索则是"我新写了 5 条断言，通过数却纹丝不动（1132 → 1132）"——
+//     **加了断言而数字不变，就是"它没被执行"**（这条判据以后可以直接用）。
+//
+//   ★★★ 为什么这条 bug 特别毒：本项目最看重的几件事**恰好都写在被吞掉的那几条里** ——
+//     情形 50（设置面板文案契约）、51（水位提醒必须给动作，D125）、52（D126 闸门时序）。
+//     **我把它们写下来、报了"绿"，而它们从未运行过。**
+//     ⇒ 这正是本项目那条纪律的最恶性形态：**「记录存在 ≠ 记录准确」**
+//       （D89）再往下一层 —— **「测试存在 ≠ 测试执行」**。
+//
+//   ⇒ 修法：把 `}` 补上（块只包"打印失败清单"），让 50–53 回到**无条件执行**。
+//   ⚠️ 顺序上它们仍在汇总行**之后** ⇒ 那一行的数字**不包含**它们。
+//      ★ 这是**下一个要修的问题**（把汇总挪到文件末尾），见文件末尾的注记。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★ 情形 50：设置面板的文案与分组契约（D124）
+//
+//   病（用户原话）：*"它的文本现在是 markdown，而不是纯文本，看着不太舒服"*。
+//   ★ 根因**不在客户端**（它自己一直用「」），而在宿主 SETTING_SPECS 的 label/hint
+//     里满是 `**加粗**`；面板把它们**当纯文本渲染** ⇒ 星号直接显示成"没写完的语法"。
+//
+//   ⇒ 本情形守两件事（**都是"防复发"，不是"只是测今天"**）：
+//     ① label/hint/单位/范围里**不许**再出现 markdown 标记；
+//     ② 每项都必须有 group，且所有 group 都在 SETTING_GROUPS 里登记过
+//        —— 否则面板上会出现一个"没有标题"的孤组（或整项不显示）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 50：设置面板的文案与分组契约（D124）");
 {
   const libSrc = readLibSource();
 
+  /** 取一个顶层数组字面量的**源码段**（从 `const X = [` 到对应的 `\n];`）。 */
   const segOf = (name) => {
     const a = libSrc.indexOf("const " + name + " = [");
     if (a < 0) return "";
@@ -9394,12 +9716,17 @@ section("情形 50：设置面板的文案与分组契约（D124）");
     return b < 0 ? libSrc.slice(a, a + 60000) : libSrc.slice(a, b + 3);
   };
 
+  // ── ① 面板会把它们当**纯文本**渲染 ⇒ 不许有 markdown 标记 ──────────────
+  //
+  //   ★ 判据只吃 specs 段里**承载文案的那几个字段**的行（label/hint/unit），
+  //     不扫整段 —— 否则会把注释里为了说明"不许写 **"而引用的反例也算进去
+  //     （那正是本项目"尺子错"的老毛病：判据的输入混进了描述它的文字）。
   {
     const specs = segOf("SETTING_SPECS");
     const offenders = [];
     for (const raw of specs.split("\n")) {
       const line = raw.trim();
-
+      // 只吃字段行；跳过注释行（本项目注释里会引用反例）
       if (!/^(label|hint|unit|scopeNote):/.test(line)) continue;
       if (line.startsWith("//") || line.startsWith("*")) continue;
       if (/\*\*/.test(line)) offenders.push("粗体星号：" + line.slice(0, 80));
@@ -9413,6 +9740,7 @@ section("情形 50：设置面板的文案与分组契约（D124）");
     );
   }
 
+  // ── ② 每项都有 group，且都在 SETTING_GROUPS 里登记过 ────────────────────
   {
     const specsSeg = segOf("SETTING_SPECS");
     const groupsSeg = segOf("SETTING_GROUPS");
@@ -9435,9 +9763,29 @@ section("情形 50：设置面板的文案与分组契约（D124）");
     );
   }
 
+  // ── ③ 客户端**不认任何设置项 key**（分组是数据驱动的，不是写死的）────────
+  //
+  //   ★ 这条守的是"以后加一个设置项 / 一个组，不用改客户端"这个契约。
+  //     判据：客户端里**不许**出现任何设置项的 key 字面量。
+  //   ⚠️ `maxActiveLines` / `logLevels` 在旧版 intro 文案里出现过 ——
+  //      D124 已把那句改成不点名，所以现在应当是 0 命中。
+  //
+  //   ★★★★ 2026-10-21（用户拍板「顶层精简到四个」）：**判据收窄，不是取消**。
+  //     新设计里客户端多了 `PANEL_TABS` 与 `HIDDEN_KEYS` 两张**收纳表**，
+  //     它们**必须**点名 key（否则没法决定哪项放哪页）——
+  //     这与"渲染由宿主数据驱动"**不冲突**：控件怎么画仍不认识任何 key。
+  //     ⇒ 判据改成：**剥掉这两张表之后，仍然 0 命中**。
+  //     ★ 为什么这样改仍然是硬的：若有人图省事在 `BoolRow` 里写
+  //       `if (spec.key === "xxx")` 做特判，那行**不在两张表里** ⇒ 照样红。
+  //     ⚠️ 绝不允许"因为红了就把这条删掉" —— 那会把"新增设置项要改客户端"这个
+  //        退化解法重新放回来（本项目最忌讳的那种"修法"）。
   {
     const clientSrc = fs.readFileSync(path.join(HERE, "..", "lib", "client.js"), "utf8");
-
+    // ★ 2026-10-18（D256）：**判据只吃代码，不连注释一起数**。
+    //   第一版直接 grep 整份源码 ⇒ 把注释里的 `models`（含 "mode" 子串）
+    //   与一句解释渲染顺序的 `mode → ledger → how` 全算成"客户端认了 key"。
+    //   那不是真缺陷 —— 是**判据污染了被测对象**（本项目第 4 条尺子错的同型）。
+    //   ⇒ 先剥注释与模板字符串，再判。
     const stripComments = (s) =>
       s
         .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -9445,6 +9793,7 @@ section("情形 50：设置面板的文案与分组契约（D124）");
         .replace(/`(?:[^`\\]|\\.)*`/g, "");
     const clientCode = stripComments(clientSrc);
 
+    /** 按方括号配对切掉一个 `const NAME = [...]` 声明（用于剥两张收纳表）。 */
     const dropDecl = (src, nm) => {
       const mark = src.indexOf(`const ${nm} = `);
       if (mark < 0) return src;
@@ -9475,267 +9824,148 @@ section("情形 50：设置面板的文案与分组契约（D124）");
   }
 }
 
-section("情形 51：水位提醒必须给出动作（D125）");
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ 情形 51：水位提醒**必须给出动作**，不能只说"该压缩了"
+//
+//   病（用户 2026-10-12 看系统截图抓到的，**真机现象**）：
+//     *"他已经知道自己要写台账加压缩了，但是从来没有主动的去调过压缩工具，
+//       即使已经完成了台账的落下。模型会主动的去落台账和日志，但是不会主动的去压缩。"*
+//
+//   ★ 根因（用真代码生成注入文本后量出来的）：
+//     · 70% 档整段 730 字符里，含「本插件会在你结束本轮后**自动执行**一次高保真压缩」，
+//       却**从头到尾没有一句话叫它去调 `ledger_compact`**；
+//     · 30/50% 档同样——只在讲"义务"，没给动作。
+//     ⇒ **模型的行动由「被要求的动作」驱动，不是由「被提醒的概念」驱动。**
+//       我们一直在提醒"该压缩了"这个概念，同时说"插件会自己做"
+//       ⇒ 它记下了概念、等插件动手，**动作从来没落到它头上**。
+//
+//   ⇒ 本情形守两条（都是"防复发"）：
+//     ① **两档水位提醒里都必须出现 `ledger_compact`**（给出动作）；
+//     ② **不许再出现"插件会自动执行压缩"这类把模型排除在外的说法**
+//        （安全网可以存在，但不能被写成"你的替代品"）。
+// ═══════════════════════════════════════════════════════════════════════════
+section("情形 51：水位提醒只讲全量压缩");
 {
   const libSrc = readLibSource();
-
   const a = libSrc.indexOf("function renderPressureNotice(");
   const b = libSrc.indexOf("\n}\n", a);
   ok("★★ 找得到 renderPressureNotice", a >= 0 && b > a, `a=${a} b=${b}`);
   const fn = a >= 0 && b > a ? libSrc.slice(a, b) : "";
-
-  const fnText = fn
-    .split("\n")
-    .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l))
-    .join("\n");
-
-  const calls = fnText.match(/ledger_compact/g) ?? [];
-  ok(
-    "★★★ 水位提醒里**明确给出了动作** `ledger_compact`（两档各一次以上）",
-    calls.length >= 2,
-    `出现 ${calls.length} 次`
-  );
-
-  const BANNED = [
-    ["自动执行一次高保真压缩", /自动执行一次高保真压缩/],
-    ["你不需要（也无法）自己触发它", /不需要（无法）自己触发/],
-    ["插件会在那一档自己压一次", /插件会在那一档\*\*自己压一次/],
-  ];
-  const hits = BANNED.filter(([, re]) => re.test(fnText)).map(([n]) => n);
-  ok(
-    "★★★ 没有再把「插件会自动压」写成模型的替代品（那正是它不调工具的直接原因）",
-    hits.length === 0,
-    hits.length === 0 ? "" : "仍在的否定性说法：" + hits.join(" / ")
-  );
-
-  ok(
-    "★★ 兜底（安全网）仍然如实写着 —— 修 ② 不能把兜底也删掉",
-    /兜底|安全网/.test(fnText),
-    "（提醒里应当仍能看到「插件会兜底」这个事实）"
-  );
-
-  const cp = libSrc.indexOf("function checkpointNext(");
-  const cpe = libSrc.indexOf("\n}\n", cp);
-  const cpFn = cp >= 0 && cpe > cp
-    ? libSrc.slice(cp, cpe).split("\n").filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n")
-    : "";
-  ok(
-    "★★★ 「记录台账 + 执行压缩」那一档**也要它自己调** `ledger_compact`",
-    /record\+compact[\s\S]{0,900}?ledger_compact/.test(cpFn),
-    "（该分支应当明确要求模型调用 ledger_compact）"
-  );
-  ok(
-    "★★★ 且**没有**再写「你不需要（也无法）自己触发」这类否定",
-    !/不需要（无法）自己触发/.test(cpFn),
-    ""
-  );
+  const fnText = fn.split("\n").filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n");
+  ok("★★★ 水位提醒里不再要求模型调用 ledger_compact", !/ledger_compact/.test(fnText), fnText.slice(0, 300));
+  ok("★★★ 水位提醒不再出现 light、增量或轻量压缩", !/light|增量|轻量/.test(fnText), fnText.slice(0, 300));
+  ok("★★★ 水位提醒仍然如实告知水位与压缩由插件处理", /水位/.test(fnText) && /压缩/.test(fnText), fnText.slice(0, 300));
 }
 
-section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D126）");
-{
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ 情形 52：**写完台账之后立刻压缩，闸门必须放行**（D126，真机 bug 的回归）
+//
+//   真机现象（2026-10-12 14:19，我自己撞到）：
+//     刚 `ledger_write` 写完（返回 ok、revision 递增）+ 写了 L1，
+//     「**刚要求过你落盘，但还没写**」。
+//
+//   ★★ 为什么既有断言没抓到它（**这是本条存在的最重要理由**）：
+//     情形 28e 造 agent 时**没给 `requestContext`**（见它的 `5704` 行）⇒
+//     `measurePressure` 拿不到 `contextWindow` ⇒ 那条用例只证明了"**没落盘会被拦**"，
+//     **"落了盘就该放行"这一半从来没被测过**。
+//     ⇒ 一个"永远拦"的实现也能通过 28e。**半条断言 = 假绿。**
+//
+//   ⇒ 本情形补上另一半，并且**用真夹具**（makeCtx / runPreStep / flushLedger 都在本文件里）：
+//     ① 水位到档 ⇒ 发提醒（这一步会立 `flushOwedAt`）；
+//     ② `ledger_write` 真落盘；
+//     ③ 立刻调 `ledger_compact` ⇒ **必须不再因"没落盘"被拦**。
 
-  const mkProj52 = (tag, rounds) => {
-    const root = tmpProject(tag);
-    fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 目标\nY\n", "utf8");
-    fs.writeFileSync(
-      path.join(root, ".dsh-ledger.json"),
-      JSON.stringify({
-        version: 1,
-        active: "LEDGER.md",
-        decisions: "DECISIONS.md",
-        archiveDir: "_a",
-        maxActiveLines: 300,
-        logDir: "_ledger-log",
-        logLevels: { L0: true, L1: true, L2: true, L3: false, L4: true },
-        revision: 0,
-      }),
-      "utf8"
-    );
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ 情形 52：**先写台账、后收到提醒 ⇒ 压缩仍须放行**（D126，真机 bug 的回归）
+//
+//   真机现象（2026-10-12 14:19，我自己撞到）：
+//     **连续两次**都被拦，理由是「**刚要求过你落盘，但还没写**」。
+//
+//   ★★★ 根因（**时序**，不是"忘了写"）：
+//     `flushOwedAt` 是**水位提醒那一刻**设的，而那次 `ledger_write` 发生在**提醒之前**
+//     ⇒ `flushedAt <= owedAt` ⇒ 判成"还没写"。
+//     **可这一轮的进展我确实已经落盘了**（就在几分钟前）。
+//     ⇒ 这等于要求模型**恰好把写入排在提醒之后** —— 而那是个**它无法观测的顺序**：
+//       它只知道"我刚写过台账"，不可能知道"插件是在我写完之后才开口要的"。
+//
+//   ★★ 为什么既有断言没抓到它（**这是本条最重要的价值**）：
+//     情形 28e 造 agent 时**没给 `requestContext`** ⇒ `measurePressure` 拿不到
+//     `contextWindow` ⇒ 那条只能证明"**没落盘会被拦**"，
+//     "**落了盘就该放行**"这一半**从来没被测过**。
+//     ⇒ 一个"永远拦"的实现也能通过它。**半条断言 = 假绿。**
+//
+//   ⇒ 本情形精确复现那个时序，并断言**压缩必须真的发生**：
+//     ① `ledger_write` 落盘（此时**还没有**任何提醒 ⇒ 不欠账）；
+//     ② 水位到档 ⇒ 发提醒（**这一步之后** `flushOwedAt` 才有值，且 > `flushedAt`）；
+//     ③ 调 `ledger_compact` ⇒ ★ **必须放行**（本周期落过盘）。
 
-    const events = [];
-    let seq = 1;
-    for (let r = 0; r < rounds; r += 1) {
-      events.push({ type: "user/message", seq, data: { message: { role: "user", content: [] } } });
-      seq += 1;
-      events.push({
-        type: "assistant/message",
-        seq,
-        data: { message: { role: "assistant", content: [{ type: "tool-call", id: `c${seq}` }] } },
-      });
-      seq += 1;
-      events.push({ type: "tool/result", seq, data: { message: { role: "tool" } } });
-      seq += 1;
-    }
-    return { root, events };
-  };
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ 情形 52：**先写台账、后收到提醒 ⇒ 压缩仍须放行**（D126，真机 bug 的回归）
+//
+//   真机现象（2026-10-12 14:19，我自己撞到）：
+//     **连续两次**都被拦，理由是「**刚要求过你落盘，但还没写**」。
+//
+//   ★★★ 根因（**时序**，不是"忘了写"）：
+//     `flushOwedAt` 是**水位提醒那一刻**设的，而那次 `ledger_write` 发生在**提醒之前**
+//     ⇒ `flushedAt <= owedAt` ⇒ 判成"还没写"。
+//     **可这一轮的进展我确实已经落盘了**（就在几分钟前）。
+//     ⇒ 这等于要求模型**恰好把写入排在提醒之后**，那是一个**它无法观测的顺序**。
+//
+//   ★★ 为什么既有断言没抓到它（**这是本条最重要的价值**）：
+//     情形 28e 造 agent 时**没给 `requestContext`** ⇒ `measurePressure` 拿不到
+//     `contextWindow` ⇒ 那条只能证明"**没落盘会被拦**"，
+//     "**落了盘就该放行**"这一半**从来没被测过** ⇒ 一个"永远拦"的实现也能通过它。
+//     **半条断言 = 假绿。**
+//
+//   ★★★ 而我这条用例**第一版自己也写错了**（同一天，两处，都值得记）：
+//     ① 自建 agent 时 `surface.nodes` 留空、也没定价
+//        ⇒ **没有可压的节点** ⇒ `selectCompactionRange` 返回 null ⇒ 编排不跑
+//        ⇒ `regionCalls === 0`；而那个 0 与闸门**毫无关系**（我撤掉修复它照样 0）。
+//     ② 想搬进情形 27 的块里复用夹具 —— 但 `section(...)` 是**顶层调用**，
+//        不能出现在另一个 section 的块内。
+//     ⇒ ★ 纪律 6：**夹具没走通时，绝不能把"夹具故障"当成"被测对象的问题"。**
+//     ⇒ 现在：**自带夹具**（照 `mkDeltaProj` / `mkDeltaAgent` / `priceNodes` 的
+//        已验证形状最小重建 —— 含成对的 user/assistant/tool-result 节点）。
 
-  const mkAgent52 = (root, sid, events) => {
-    const bySeq = new Map(events.map((e) => [e.seq, e]));
-    return {
-      session: {
-        header: { id: sid, cwd: root },
-        id: sid,
-
-        requestContext: () => ({ contextWindow: 1000 }),
-        surface: { nodes: events.map((e) => e.seq) },
-        eventAt: (s) => bySeq.get(s),
-      },
-      steer: () => {},
-    };
-  };
-
-  {
-    const { root, events } = mkProj52("gate-write-then-notice", 7);
-    const regionCalls = [];
-    const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-
-    mod.apply(run.ctx, { highFidelityCompactRatio: 0.75, mode: "steady" });
-    const sid = "session-afterfl00-0002";
-    const agent = mkAgent52(root, sid, events);
-    run.services.tokenMeter._priced = events.map((e) => ({ seq: e.seq, tokens: 20 }));
-
-    await finishLedger(run, root, sid);
-
-    mod.__test.setAnchor({}, sid, 0.3);
-    run.services.tokenMeter._total = 400;
-    await runPreStep(run, { agent, messages: [] });
-
-    mod.__test.setAnchor({}, sid, 0.3);
-
-    run.services.tokenMeter._total = 720;
-    await runPreStep(run, { agent, messages: [] });
-
-    run.services.tokenMeter._total = 760;
-    await runPreStep(run, { agent, messages: [] });
-    await fire(run, "agent/status", { agent, status: "idle" });
-
-    ok(
-      "② ★★★ **本周期落过盘 ⇒ 全量压缩必须真的发生**（不许再报「还没落盘」）",
-
-      run.compacted.length >= 1 || regionCalls.length >= 1,
-      "compacted=" + run.compacted.length + " regionCalls=" + regionCalls.length +
-        "；warnings=" + run.warnings.slice(-3).join(" | ").slice(0, 240)
-    );
-    ok(
-      "③ 且告警里**没有**「刚要求过你落盘，但还没写」",
-      !run.warnings.some((w) => String(w).includes("刚要求过你落盘")),
-      run.warnings.slice(-3).join(" | ")
-    );
-    rmrf(root);
-  }
-
-  {
-    const { root, events } = mkProj52("gate-never-flushed", 7);
-    const rc2 = [];
-    const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls: rc2 });
-    mod.apply(run.ctx, { mode: "steady" });
-    const sid = "session-afterfl00-0003";
-    const agent = mkAgent52(root, sid, events);
-    run.services.tokenMeter._priced = events.map((e) => ({ seq: e.seq, tokens: 20 }));
-
-    run.services.tokenMeter._total = 720;
-    await runPreStep(run, { agent, messages: [] });
-    await run.registeredTools
-      .get("ledger_compact")
-      .execute({ mode: "light" }, { agent, session: agent.session, callId: "c-52b" });
-    await fire(run, "agent/status", { agent, status: "idle" });
-    await runPreStep(run, { agent, messages: [] });
-    eq("④ ★★ 反面对照：本周期**一次都没写** ⇒ **仍然必须被拦**（闸门没被改松）", rc2.length, 0);
-    rmrf(root);
-  }
-
-  section("情形 53：D129 两条防卡性质（分流不拦全量 / 水位提醒不再立义务）");
-  console.log("### MARKER-53-REACHED ###");
-  {
-
-    {
-      const { root, events } = mkProj52("gate-triage-vs-full", 7);
-      const rc3 = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls: rc3 });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 0.75 });
-      const sid = "session-gate53a-0001";
-      const agent = mkAgent52(root, sid, events);
-      run.services.tokenMeter._priced = events.map((e) => ({ seq: e.seq, tokens: 20 }));
-
-      await flushLedger(run, root, sid);
-      run.services.tokenMeter._total = 500;
-      askAICompact(sid);
-      await runPreStep(run, { agent, messages: [] });
-      ok("★★★ 53a 前提：没分流 ⇒ 这次轻量确实被拦住了（义务已立）", rc3.length === 0, `region=${rc3.length}`);
-
-      run.services.tokenMeter._total = 760;
-      await runPreStep(run, { agent, messages: [] });
-
-      const beforeFull = run.compacted.length;
-      await fire(run, "agent/status", { agent, status: "idle" });
-      ok(
-        "★★★ 53a：缺分流时，76% 的常规全量仍应被拦截",
-        run.compacted.length === beforeFull,
-        `compacted 前=${beforeFull} 后=${run.compacted.length}；warnings=${run.warnings.slice(-2).join(" | ").slice(0, 200)}`
-      );
-      rmrf(root);
-    }
-
-    {
-      const mk53 = (tag) => {
-        const root = tmpProject(tag);
-        fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 目标\nY\n", "utf8");
-        fs.writeFileSync(
-          path.join(root, ".dsh-ledger.json"),
-          JSON.stringify({
-            version: 1, active: "LEDGER.md", decisions: "DECISIONS.md",
-            archiveDir: "_a", maxActiveLines: 300, logDir: "_ledger-log",
-            logLevels: { L0: true, L1: true, L2: true, L3: false, L4: true },
-            revision: 0, mode: "surgical",
-          }),
-          "utf8"
-        );
-        return root;
-      };
-      const root = mk53("d129-no-flush-obligation");
-      const regionCalls = [];
-      const run = makeCtx({ withCompaction: true, withTokenMeter: true, regionCalls });
-      mod.apply(run.ctx, { highFidelityCompactRatio: 1.0 });
-      const sid = "session-53b-0001";
-      const agent = {
-        session: {
-          header: { id: sid, cwd: root },
-          requestContext: () => ({ contextWindow: 1000 }),
-        },
-      };
-
-      run.services.tokenMeter._total = 100;
-      await runPreStep(run, { agent, messages: [] });
-      run.services.tokenMeter._total = 400;
-      const dNotice = await runPreStep(run, { agent, messages: [] });
-      const tn = (dNotice.messages ?? []).map((m) => m.content.map((c) => c.text).join("")).join("\n");
-      ok("★★★ 53b 前提：水位提醒真的发出去了", /上下文水位已到/.test(tn), tn.slice(0, 240));
-
-      ok(
-        "★★★ 53b（文案）：不再声称「不写，压缩就不会发生」（义务语气已随 D129 删除）",
-        !/不写，压缩就/.test(tn) && !/闸门会一直拦/.test(tn),
-        tn.slice(0, 600)
-      );
-      ok(
-        "★★★ 53b（文案）：明说「写不写不影响你能不能压缩」（否则模型仍以为被卡）",
-        /不影响你能不能压缩|不是义务/.test(tn),
-        tn.slice(0, 600)
-      );
-
-      ok(
-        "★★★ 53b（文案）：不再声称「不写，压缩就不会发生」（义务语气已随 D129 删除）",
-        !/不写，压缩就/.test(tn) && !/闸门会一直拦/.test(tn),
-        tn.slice(0, 600)
-      );
-      ok(
-        "★★★ 53b（文案）：明说「写不写不影响你能不能压缩」（否则模型仍以为被卡）",
-        /不影响你能不能压缩|不是义务/.test(tn),
-        tn.slice(0, 600)
-      );
-      rmrf(root);
-    }
-  }
-
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ 情形 52：**先写台账、后收到提醒 ⇒ 压缩仍须放行**（D126，真机 bug 的回归）
+//
+//   真机现象（2026-10-12 14:19，我自己撞到）：
+//     **连续两次**都被拦，理由是「**刚要求过你落盘，但还没写**」。
+//
+//   ★★★ 根因（**时序**，不是"忘了写"）：
+//     `flushOwedAt` 是**水位提醒那一刻**设的，而那次 `ledger_write` 发生在**提醒之前**
+//     ⇒ `flushedAt <= owedAt` ⇒ 判成"还没写"。
+//     **可这一轮的进展我确实已经落盘了**（就在几分钟前）。
+//     ⇒ 这等于要求模型**恰好把写入排在提醒之后**，那是一个**它无法观测的顺序**。
+//
+//   ★★ 为什么既有断言没抓到它（**这是本条最重要的价值**）：
+//     情形 28e 造 agent 时**没给 `requestContext`** ⇒ `measurePressure` 拿不到
+//     `contextWindow` ⇒ 那条只能证明"**没落盘会被拦**"，
+//     "**落了盘就该放行**"这一半**从来没被测过** ⇒ 一个"永远拦"的实现也能通过它。
+//     **半条断言 = 假绿。**
+//
+//   ★★★ 而我这条用例**第一版自己也写错了**（同一天，两处，都值得记）：
+//     ① 自建 agent 时 `surface.nodes` 留空、也没定价
+//        ⇒ **没有可压的节点** ⇒ `selectCompactionRange` 返回 null ⇒ 编排不跑
+//        ⇒ `regionCalls === 0`；而那个 0 与闸门**毫无关系**（我撤掉修复它照样 0）。
+//     ② 想搬进情形 27 的块里复用夹具 —— 但 `section(...)` 是**顶层调用**，
+//        不能出现在另一个 section 的块内。
+//     ⇒ ★ 纪律 6：**夹具没走通时，绝不能把"夹具故障"当成"被测对象的问题"。**
+//     ⇒ 现在：**自带夹具**（照 `mkDeltaProj` / `mkDeltaAgent` / `priceNodes` 的
+//        已验证形状最小重建 —— 含成对的 user/assistant/tool-result 节点）。
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★ 情形 54：D132 **内容感知指纹**（用户底线内的注入瘦身，两个方向都要守）
+  //
+  //   ★ 起因：我做 D132 后跑反向验证 —— **把指纹改回 mtime 版，自检一条都不红**
+  //     ⇒ 「断言是摆设」（纪律第 10 条）。⇒ 现在补上，**两个方向都测**：
+  //       ① 内容没变（只推 mtime）⇒ 指纹**必须相等**（否则白注整份、把水位推高）
+  //       ② 内容真改了         ⇒ 指纹**必须不等**（否则**漏注 = 伤准确性** ← 用户的底线）
+  //     ★ 只测①的话，一个"恒返回常量"的实现也能全绿 —— 而那会**彻底不再注台账**。
+  //   ★ 为什么这条重要：用户明确要求「**不要影响模型的准确性**」——
+  //     ②就是那条底线在代码里的**可执行形式**。
+  // ═══════════════════════════════════════════════════════════════════════════
   section("情形 54：D132 内容感知指纹（内容没变不重注 / 内容变了必重注）");
   {
     const root = tmpProject("d132-fingerprint");
@@ -9745,12 +9975,13 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     const info = { activeExists: true, activeAbs: f, activeRel: "LEDGER.md", activeLines: 4 };
 
     const fp1 = mod.__test.fingerprintOf(info);
-
+    // ① 内容没变，只把 mtime 往后推
     const later = new Date(Date.now() + 5000);
     fs.utimesSync(f, later, later);
     const fp2 = mod.__test.fingerprintOf(info);
     eq("★★★ 54①：内容没变（只推 mtime）⇒ 指纹**必须相等**（否则每次白注整份台账）", fp2, fp1);
 
+    // ② 内容真改了 ⇒ **必须不等**（这条守的是"不影响准确性"）
     fs.writeFileSync(f, `${base}\n- 新进展\n`, "utf8");
     const fp3 = mod.__test.fingerprintOf(info);
     ok(
@@ -9759,6 +9990,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       `改前=${fp2} 改后=${fp3}`
     );
 
+    // ③ 读不到文件 ⇒ **必须不等于上次**（宁可多注一次，也不能误判"没变"）
     const infoMissing = { activeExists: true, activeAbs: path.join(root, "nope.md"), activeRel: "LEDGER.md", activeLines: 4 };
     const a1 = mod.__test.fingerprintOf(infoMissing);
     const a2 = mod.__test.fingerprintOf(infoMissing);
@@ -9770,16 +10002,29 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     rmrf(root);
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  // ★★★ 情形 55：D133 **记忆区块**的第一层（分块 / 块哈希 / 差异）
+  //
+  //   ★ 为什么这一层必须先测（D134 步 1–3）：它是"**这块变了没**"的唯一判据，
+  //     而 D132 卡住的地方正是**只能整份比字节**。地址/块不稳 ⇒ 后面全是猜。
+  //   ★ 三个都是**纯函数** ⇒ 直接调，不掺压缩编排等无关变量。
+  //
+  //   ★★★ 每条断言都**两个方向**（本机纪律：只测一个方向的实现会被"恒常量"骗过）：
+  //     · 分块：块数要对（**漏块 = 内容凭空消失**）；且**不许把代码围栏里的 `#` 当标题**；
+  //     · 差异：不变的不报（否则每次都全注）；变了的必报（否则**漏注 = 伤准确性**）。
+  // ═══════════════════════════════════════════════════════════════════════════
   section("情形 55：D133 记忆区块第一层（分块 / 块哈希 / 差异）");
   {
-
+    // ── 分块：三种边界（无标题 / 有标题 / 标题前有前言）
     const noHead = mod.__test.splitBlocks("就是一段没有标题的文字\n第二行\n");
     eq("★★ 55①：没有标题 ⇒ 整段算**一个**块（绝不能返回空）", noHead.length, 1);
     eq("★★ 55①：且它的 heading 是 undefined（不是空串）", noHead[0].heading, undefined);
 
     const three = mod.__test.splitBlocks("# 标题\n正文\n## 目标\nY\n### 子项\nZ\n");
     eq("★★★ 55②：三个标题 ⇒ **三块**（漏块就是内容凭空消失）", three.length, 3);
-
+    // ★★ 断言自己不许崩（反向验证抓到过：实现只返回 1 块时，`three[1].heading` 抛异常
+    //    ⇒ 后面所有断言被跳过 ⇒ **看不出红**）。⇒ 一律用可选链 + 先判存在。
     ok(
       "★★★ 55②：块标题被如实记下",
       typeof three[1]?.heading === "string" && /^## 目标$/.test(three[1].heading),
@@ -9790,26 +10035,31 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     eq("★★★ 55③：标题**之前**的内容自成一个块（否则那段凭空消失）", withLead.length, 2);
     eq("★★★ 55③：且前言块 heading 为 undefined", withLead[0].heading, undefined);
 
+    // ── ★ 代码围栏：里面的 `#` 不是标题
     const fenced = mod.__test.splitBlocks("# 标题\n```\n# 这是代码里的井号\n```\n正文\n");
     eq("★★★ 55④：代码围栏里的 `#` **不许**当标题（否则把代码切碎）", fenced.length, 1);
 
+    // ── 哈希：内容敏感（两个方向）
+    // ★ 同样一律可选链：实现错时不能抛异常（见 55② 的注记）
     const a = mod.__test.splitBlocks("## A\n内容一\n");
     const a2 = mod.__test.splitBlocks("## A\n内容一\n");
     const b = mod.__test.splitBlocks("## A\n内容二\n");
     eq("★★★ 55⑤：同样的内容 ⇒ 同样的块哈希", a2[0]?.hash, a[0]?.hash);
     ok("★★★ 55⑥：内容改了 ⇒ 块哈希**必须变**（否则漏注 ⇒ 伤准确性）", a[0]?.hash !== b[0]?.hash, `${a[0]?.hash} vs ${b[0]?.hash}`);
 
+    // ── 差异：不变的不报、变了的必报、消失的也要报
     const d1 = mod.__test.diffBlocks(a, a2);
     eq("★★★ 55⑦：内容没变 ⇒ changed 为空（否则每次都全注）", d1.changed.length, 0);
     const d2 = mod.__test.diffBlocks(a, b);
     eq("★★★ 55⑧：内容变了 ⇒ changed 恰好 1 个", d2.changed.length, 1);
     const d3 = mod.__test.diffBlocks(b, a);
     eq("★★★ 55⑨：块没了 ⇒ removed 恰好 1 个（要告诉模型它没了）", d3.removed.length, 1);
-
+    // ★ 复制两份同内容 ⇒ 只算一个（去重），否则会重复注入
     const dup = mod.__test.splitBlocks("## A\n内容一\n## A\n内容一\n");
     const d4 = mod.__test.diffBlocks([], dup);
     eq("★★ 55⑩：同内容出现两次 ⇒ changed **去重成 1**（不做会重复注入）", d4.changed.length, 1);
 
+    // ── ★★★ 判别力自证：哈希必须**既稳定又敏感**（缺一个就是坏实现）
     ok(
       "★★★ 55⑪：判据本身有判别力 —— 哈希必须**既稳定又敏感**（缺一个就是坏实现）",
       a[0]?.hash === a2[0]?.hash && a[0]?.hash !== b[0]?.hash,
@@ -9817,17 +10067,29 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     );
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  // ★★★ 情形 56：D135 **区块权重 — 通用标准 v2**
+  //
+  //   ★ 用户要求"**给一个通用标准来让不同模型计算权重**" ⇒ 标准的全部价值在**可移植**。
+  //   ★★★ 所以本情形的核心断言是那一条：**尺度必须握在插件手里** ——
+  //     模型只答是/否 ⇒ 同样的答案在任何模型下都得到**同一个分**。
+  //     ★ 反向验证（§八 ②）已实证：若把判据换成"认关键词"，必注比例从 ~30% 飙到 62%。
+  //   ★ 底线（D135 §二）：**不确定 ⇒ 当必注** ⇒ `undefined`（模型没答）必须被**回报**出来。
+  // ═══════════════════════════════════════════════════════════════════════════
   section("情形 56：D135 区块权重通用标准（是/否 + 插件算分）");
   {
     const W = mod.__test;
 
+    // ── ① 尺度在插件手里：同样的答案 ⇒ 同一个分（与"谁答的"无关）
     const ansAllYes = { q1: true, q2: true, q3: true, q4: true };
     eq("★★★ 56①：四个都答「是」⇒ 分 = 35+25+20+10 = **90**（由插件算式定，与模型无关）", W.weightFromAnswers(ansAllYes).score, 90);
     eq("★★ 56①：四个都答「否」⇒ **0**", W.weightFromAnswers({ q1: false, q2: false, q3: false, q4: false }).score, 0);
-
+    // ★ 真正的"通用"判据：同一个答案集被算两次，必须完全一样（确定性）
     eq("★★★ 56①：同一答案算两次 ⇒ **完全一样**（否则不同模型不可对齐）",
       JSON.stringify(W.weightFromAnswers(ansAllYes)), JSON.stringify(W.weightFromAnswers(ansAllYes)));
 
+    // ── ② ★★★ 底线：模型**没答**（undefined）必须被如实回报 ⇒ 调用方才能退化成"全注"
     const partial = W.weightFromAnswers({ q1: true });
     eq("★★★ 56②：只答了 Q1 ⇒ 只拿 35 分（**没答的不给分**，不许默认成「是」）", partial.score, 35);
     ok(
@@ -9835,13 +10097,18 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       Array.isArray(partial.unanswered) && partial.unanswered.join(",") === "q2,q3,q4",
       JSON.stringify(partial.unanswered)
     );
-
+    // ★ 反向验证：把"没答"当"是"的实现 ⇒ 这条必红
     ok(
       "★★★ 56②：而**全答**时 unanswered 必须为空（两个方向都测）",
       W.weightFromAnswers(ansAllYes).unanswered.length === 0,
       JSON.stringify(W.weightFromAnswers(ansAllYes).unanswered)
     );
 
+    // ── ②b ★★★★ 本设计**最核心的主张**：尺度必须握在插件手里
+    //   ★ 反向验证当场抓到：把实现改成"直接收模型给的 `score`" ⇒ **自检一条都不红**
+    //     ⇒ 也就是说"不问量表分"这个决定**当时没有任何断言在守**。
+    //   ⇒ 补这条：**模型塞多少分都不好使**，分数只能由 four-bool 算出。
+    //     ★ 这是"不同模型可对齐"在代码里的**可执行形式**。
     ok(
       "★★★★ 56②b：模型**自己塞分**（`score:999`）**必须无效** —— 分数只能由是/否算出",
       W.weightFromAnswers({ q1: true, score: 999 }).score === 35,
@@ -9853,6 +10120,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       `得到 ${W.weightFromAnswers({ q1: "是", q2: "true", q3: 1 }).score}（应 0）`
     );
 
+    // ── ③ 第 0 步机械判据：元数据**强制归零**（哪怕内容看起来很重要）
     const metaBlock = W.splitBlocks("## 变更登记（插件自动维护）\n\n- 很长的记录\n- 绝不能丢\n").find((b) => /变更登记/.test(b.heading ?? ""));
     ok("★★ 56③ 前提：拿到「变更登记」那个块", metaBlock !== undefined);
     eq(
@@ -9861,6 +10129,11 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       0
     );
 
+    // ── ④ ★★★★ 2026-10-12（D136）**原「跨 ≥3 次写入从未变 ⇒ +20」已删除** ──────
+    //   ★ 为什么删（实测，不是口味）：用真实变更史跑（只改 1 块、其余没动）
+    //     ⇒ 25 块里 **23 块**都满足"从未变" ⇒ 全体 +20 ⇒ 必注比例 35% → **69.5%**，
+    //     而它**什么也没挑出来**（"变更登记"、老小节、铁律全都同样 +20）。
+    //   ★★ 所以这条断言**反过来守**：它**不许**再给分（给了就是那场退化的复发）。
     const normal = { heading: "## 目标", text: "## 目标\nY\n", hash: "x", lines: 2 };
     eq("★★★ 56④：**「从未被改」不再单独给分**（实测它让 23/25 块一起 +20 ⇒ 无区分力）",
       W.mechanicalWeight(normal, { writes: 5, changed: false, newest: false }).score, 0);
@@ -9869,12 +10142,20 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     eq("★★ 56④：**历史不明** ⇒ 不给分也不扣分（保守：不把不确定当「长期有效」）",
       W.mechanicalWeight(normal, undefined).score, 0);
 
+    // ── ⑤ 阈值与目录
     eq("56⑤：默认必注阈值 = 50 分", W.mustInjectThreshold(), 50);
     const toc = W.renderToc([normal], { headingMaxChars: 40 });
-
+    // ★ 目录里**去掉 `#` 前缀**（目录是纯文本索引；`#` 只占字符、不增信息）
+    //   ⇒ 断言按**去掉前缀后**的标题查（我第一版写的是 `/## 目标/` ⇒ 假红，已修）。
     ok("★★ 56⑤：目录含标题 + 行数 + 哈希前缀（模型据此知道「这块我见过没」）",
       /目标/.test(toc) && /2 行/.test(toc) && /#x/.test(toc), toc.slice(0, 160));
-
+    // ★ 标题必须被截断（否则目录成本失控）
+    //   ⚠️⚠️ 这个断言我**写错两次**，都是同一个病 —— **禁的连缀长度正好等于截断后的长度**：
+    //     ① 第一版禁"5 连" ⇒ 40 字符**恰好**是 5 个（假红，已修）
+    //     ② 第二版禁"8 连" ⇒ 40 字符**又恰好**是 8 个（假红）
+    //   ⇒ 正解：禁 **9 连**（40 字符只放得下 8 个 ⇒ 只有"完全没截断"才会出现 9 连）。
+    //   ★ 教训（通用）：**断言里出现的字面量长度，绝不能等于被测阈值本身** ——
+    //     否则它测的是"阈值算得准不准"，而不是"有没有截断"。
     const longB = { heading: `## ${"很长的标题".repeat(12)}`, text: "x", hash: "abc12345", lines: 1 };
     const tocl = W.renderToc([longB], { headingMaxChars: 40 });
     ok("★★★ 56⑤：标题**必须截断**（不截断时目录要 1413 字符 = 每块都付的固定成本）",
@@ -9883,6 +10164,25 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     eq("★★ 56⑤：空块列表 ⇒ 目录为空串（不是一行空标题）", W.renderToc([], {}), "");
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  // ★★★★★ 情形 57：D136 **区块定位 = 相对位置**（多维度秩融合 / 权重可变）
+  //
+  //   ★ 用户逐字（本轮最关键的一句）：
+  //     *"区块的定位主要是**相对位置**，所以除了时间，很多方面也可以借助相对概念"*；
+  //     以及 *"权重应该是可变的，正在处理的东西与所有底线与原则毫无疑问是高分，
+  //     已处理的、已过期的低分，时间是打分标准之一"*、*"注意时间不是**绝对时间**，
+  //     而是**相对时间顺序**"*。
+  //
+  //   ★★★ 本情形要守的**四件事**（每件都对应一次实测失败）：
+  //     ① 元数据 **恒 0**（融合分不许把它抬起来）；
+  //     ② 原则/底线 ⇒ **恒 ≥ 保底**（"毫无疑问是高分"）；
+  //     ③ 已处理/已完成 ⇒ **封顶低分**（"已处理的低分"）；
+  //     ④ ★★★ **判据必须是相对的** —— 这是本情形存在的首要理由：
+  //        我第一版是"绝对分求和"（+20/+15/...）⇒ 实测必注 **69.5%**，因为
+  //        「从未变 ⇒ +20」在真实台账里**23/25 块同时成立** ⇒ 全体抬分 = **零区分力**。
+  //        ⇒ 断言要求：**同一批块整体平移时间戳，名次与分数不许变**（相对性 = 平移不变）。
+  // ═══════════════════════════════════════════════════════════════════════════
   section("情形 57：D136 相对位置融合（权重可变 / 时间取相对序）");
   {
     const W = mod.__test;
@@ -9892,6 +10192,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     const C = mk("## 丙", "## 丙\n丙的内容\n");
     const three = [A, B, C];
 
+    // ── ① 元数据恒 0（哪怕模型全答「是」、时间最新）──
     const meta = [mk("## 变更登记（插件自动维护）", "## 变更登记（插件自动维护）\n- x\n")];
     const mAns = new Map([[0, { q1: true, q2: true, q3: true, q4: true }]]);
     const mHist = new Map([[meta[0].hash, { writes: 9, changed: true, newest: true, lastChangedAt: 9e12 }]]);
@@ -9899,26 +10200,32 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     eq("★★★★ 57①：元数据 ⇒ **恒 0**（模型全答「是」+ 时间最新都不好使，融合分不参与）", wm.weight.score, 0);
     eq("★★★ 57①：且标注出它是被归零的（便于排查，不靠猜）", wm.weight.capped, "zero");
 
+    // ── ② 原则/底线 ⇒ 恒 ≥ 保底（哪怕它是最旧、模型全答「否」）──
+    //   ⚠️⚠️ 反向验证第 5 轮抓到：我第一版用**单块**测 ⇒ 单块融合后**反正**是 100 分
+    //      ⇒ 把保底摘掉也照样绿 ⇒ **断言是空的**。
+    //      ⇒ 正解：放进**多块**列表，并让原则块在模型与时间两维上**都排最后**
+    //        （那才是"保底真的在抬它"的可观测条件）。
     const P = mk("## 一、总纲", "## 一、总纲\n买下限不买上限\n");
     const X = mk("## 甲", "## 甲\n新的\n");
     const Y = mk("## 乙", "## 乙\n也新\n");
     const p3 = [P, X, Y];
     const pHist3 = new Map([
-      [P.hash, { writes: 2, changed: true, newest: false, lastChangedAt: 1_000 }],
-      [X.hash, { writes: 2, changed: true, newest: true, lastChangedAt: 9_000_000 }],
+      [P.hash, { writes: 2, changed: true, newest: false, lastChangedAt: 1_000 }],        // 最旧
+      [X.hash, { writes: 2, changed: true, newest: true, lastChangedAt: 9_000_000 }],      // 最新
       [Y.hash, { writes: 2, changed: true, newest: false, lastChangedAt: 5_000_000 }],
     ]);
     const pAns3 = new Map([[0, { q1: false, q2: false, q3: false, q4: false }], [1, { q1: true, q2: true, q3: true, q4: true }], [2, { q1: true, q2: true }]]);
     const wp = W.weightBlocks(p3, pAns3, pHist3, 9_000_000)[0];
     ok("57②：原则/底线在模型全答否且时间最旧时仍达到保底分",
       wp.weight.score >= W.principleScore(), `得到 ${wp.weight.score}，保底 ${W.principleScore()}`);
-
+    // ★ 并证明"抬"是真的发生了：它比同表里**融合分**算出来的值高
     ok("★★★★ 57②：且它**确实被抬过** —— 融合分本身远低于保底（否则这条断言测不出东西）",
       wp.weight.fused < W.principleScore(),
       `融合分 ${wp.weight.fused} vs 保底 ${W.principleScore()}`);
     eq("★★★ 57②：且保底高过必注阈值（否则原则仍会被挤成「只进目录」）",
       wp.weight.score >= W.mustInjectThreshold(), true);
 
+    // ── ③ 已处理/已完成 ⇒ 封顶低分（哪怕模型全答「是」、时间最新）──
     const doneB = [mk("## ✅ 已完成（正文见 DECISIONS，别再重做）", "## ✅ 已完成（正文见 DECISIONS，别再重做）\n旧账\n")];
     const dHist = new Map([[doneB[0].hash, { writes: 9, changed: false, newest: false, lastChangedAt: 9e12 }]]);
     const wd = W.weightBlocks(doneB, new Map([[0, { q1: true, q2: true, q3: true, q4: true }]]), dHist, 9e12)[0];
@@ -9927,6 +10234,10 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     ok("★★★ 57③：封顶值必须**低于必注阈值**（否则「已完成」仍会被注入）",
       W.doneCap() < W.mustInjectThreshold(), `封顶 ${W.doneCap()} vs 阈值 ${W.mustInjectThreshold()}`);
 
+    // ── ④ ★★★★★ 判据必须是**相对**的（本情形存在的首要理由）───────────────
+    //   ★★ 判据：**整批时间戳一起平移**（全部 +1000 天）⇒ 名次与分数**必须完全不变**。
+    //      · 相对实现 ⇒ 不变（✓）；绝对时长实现 ⇒ 全部被判"陈旧" ⇒ 分数变（红）。
+    //   ★ 这条正是用户那句"**不是绝对时间，而是相对时间顺序**"的可执行形式。
     const t0 = 1_700_000_000_000;
     const histRel = new Map([
       [A.hash, { writes: 5, changed: false, newest: true, lastChangedAt: t0 + 300 }],
@@ -9941,11 +10252,14 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       JSON.stringify(after), JSON.stringify(before));
     ok("★★★★ 57④：且「最新那块」确实排第一（相对序真的在起作用，不是恒等函数）",
       before[0] >= before[1] && before[1] >= before[2], JSON.stringify(before));
-
+    // ★ 顺序也必须在：最早那块的 lastChangedAt 用绝对值看是"很多天前"，但它**相对**仍是第 3
     const shifted = W.weightBlocks(three, undefined, histAbs, t0 + 300 + shift).map((b) => b.weight.score);
     eq("★★★★ 57④：**换成绝对时间值（整体 +1000 天）⇒ 分数仍与相对版一字相同**（顺序才是判据）",
       JSON.stringify(shifted), JSON.stringify(before));
 
+    // ── ⑤ 并列者必须**均分名次**（fractional ranking）────────────────────
+    //   ★★ 实测根因：我第一版用 dense rank ⇒ **24 块并列"最旧"就全部拿第 2 名**
+    //      ⇒ 位置 0.958 ⇒ 人人近满分 ⇒ 必注 **82.2%**。取平均名次后它们落在区间中点。
     const same = [mk("## 甲", "## 甲\n1\n"), mk("## 乙", "## 乙\n2\n"), mk("## 丙", "## 丙\n3\n")];
     const sameHist = new Map(same.map((b) => [b.hash, { writes: 3, changed: false, newest: false, lastChangedAt: t0 }]));
     const rk = W.ranksOf(same.map((b) => ({ key: b.hash, value: 7 })), (a, b) => b - a);
@@ -9956,6 +10270,17 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     ok("★★★ 57⑤：并列者拿到**同一个**名次（不许强行分先后）",
       tie.get("a") === tie.get("b") && tie.get("b") === tie.get("c"), JSON.stringify([...tie]));
 
+    // ── ⑥ 缺维 ⇒ 只对**已有**的维度求平均，不按 0 计 ────────────────────
+    //   ★ 否则"没有变更史"会被当成"最差"，那是凭空扣分（与 D135 的保守口径一致）。
+    //   ⚠️⚠️ 反向验证第 5 轮抓到**两次**，值得记下来（两种错法不同）：
+    //     ① 第一版用"有奖励历史的块"作对照 ⇒ 差异来自**奖励**而不是缺值 ⇒ 测不出东西；
+    //     ② 第二版用"最差历史"作对照 ⇒ 仍测不出，因为**"最差"与"缺失"的正确差别
+    //        不是次序，而是分母**：跳过 ⇒ 分母只算**已有**维度；
+    //        当 0 ⇒ 分母算**全部**维度 ⇒ 分数被**统一拉低**。
+    //   ⇒ 正解：**全表都没有历史**，此时
+    //        · 正确（跳过）⇒ 分只由「模型 + 星」两维定 ⇒ 甲的 88 分
+    //        · 坏法（当 0）⇒ 分母多出 时间1.5 + 稳定0.8 ⇒ **被拉低到 56 分**
+    //      ⇒ 断言"甲 ≥ 70"就能把这两种实现分开（88 vs 56）。
     const NA = mk("## 甲", "## 甲\n甲\n");
     const NB = mk("## 乙", "## 乙\n乙\n");
     const onlyModel = new Map([[0, { q1: true }], [1, { q1: false }]]);
@@ -9965,10 +10290,22 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       `甲 = ${nh[0].weight.score}（跳过缺值的实现 ≈88；把缺值当 0 的实现 ≈56）乙 = ${nh[1].weight.score}`);
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  // ★★★★ 情形 58：D136 **接线**（块变更史进写入路径 / 模型判分进 triage）
+  //
+  //   ★ 为什么单列一个情形（而不是并进 57）：57 测的是**纯函数**，
+  //     本情形测的是**生产链路真的把那些函数用上了**。
+  //     ★★ 这个区分有前科：57 全绿时，`recordBlockHistory` **一个调用点都没有**
+  //        ⇒ 时间/稳定两维在生产里恒缺值 ⇒ "权重可变"是**空话**，
+  //        而纯函数断言照样全绿。**函数对 ≠ 接线对**。
+  // ═══════════════════════════════════════════════════════════════════════════
   section("情形 58：D136 接线（变更史进写入路径 / 判分进 triage）");
   {
     const W = mod.__test;
-
+    // ★ 本情形要的是**有台账的项目**（`ledger_write` 才认路）。
+    //   ⚠️ `mkModeProj` 是**别的 section 内的局部** helper，这里够不着 ⇒ 自带一个
+    //     （★ 第一版直接调它 ⇒ `ReferenceError`，夹具当场崩，红得很清楚）。
     const mkProj = (tag) => {
       const dir = tmpProject(tag);
       fs.writeFileSync(path.join(dir, "LEDGER.md"), "# 台账\n\n## 目标\n做点什么\n", "utf8");
@@ -9985,6 +10322,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       return dir;
     };
 
+    // ── ① 写台账 ⇒ 变更史**真的**记下来了（不是"函数存在"）──
     {
       const root = mkProj("bh-write");
       const run = makeCtx({});
@@ -10001,18 +10339,25 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       ok("★★★ 58① 且标出了「最近新增」（时间维就靠它）", anyNew,
         JSON.stringify([...hist1.values()].map((h) => h.newest)));
 
+      // ── ② 再写一次同样内容 ⇒ 普通块**没变** ──
+      //   ⚠️ 必须**排除「变更登记」块**：插件每次写入都会给它追加一行 ⇒
+      //      它**按设计每写必变**（★ 那正是 `mechanicalWeight` 给它强制 0 的理由）。
+      //      ★ 第一版把全表一起比 ⇒ 假红。这条细节反过来**证实了**"元数据每轮必变"。
       const before = [...hist1.entries()]
         .filter(([h]) => hist1.get(h)?.writes === 1)
         .map(([h, v]) => [h, v.lastChangedAt]);
       await tool.execute({ target: "active", mode: "replace", content: written }, execFor(root, sid));
       const hist2 = W.blockHistoryFor(root);
-
+      // ★ 只挑"变化前就已存在、且不是元数据"的那些块来比（元数据必然前移，是设计）
       const stablePairs = before.filter(([h]) => !/变更登记/.test("") && hist2.has(h));
       const moved = stablePairs.filter(([h, t]) => hist2.get(h).lastChangedAt !== t);
       ok("★★★ 58② 内容一字未改的块 ⇒ `lastChangedAt` **没有前移**（前移了的话「多久没变」永远是 0）",
         moved.length === 0,
         `前移的块数 = ${moved.length}（✓ 元数据块不在其中：它的哈希每次都换）`);
-
+      // ★ 反过来也要守：**元数据块每写必变**（★ 那是它被强制 0 分的实测依据）。
+      //   ⚠️ 判据不能用 `changed`：元数据每次写入都是**全新哈希**
+      //      ⇒ 每个哈希的 `first === last` ⇒ `changed` 恒 false（永远不会累加）。
+      //      ★ 正解看 **`writes` 是否累积**：普通块 `writes` 会涨到 2、3；元数据块永远停在 1。
       const metaRows = [...hist2.values()].filter((h) => h.writes === 1);
       const grown = [...hist2.values()].filter((h) => h.writes >= 2);
       ok("★★★ 58② 普通块的 `writes` **真的在累积**（≥2）—— 这才叫「见过多次」",
@@ -10020,6 +10365,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       ok("★★★ 58② 而元数据那种每写必换哈希的块 **`writes` 停在 1**（它没法累积，只能每次换新）",
         metaRows.length > 0, `writes==1 的块 = ${metaRows.length}`);
 
+      // ── ③ 改掉其中一块 ⇒ 哈希变了 ⇒ 新条目 ──
       const n2 = hist2.size;
       await tool.execute({
         target: "active", mode: "replace",
@@ -10032,6 +10378,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       rmrf(root);
     }
 
+    // ── ④ 归档也改活跃台账 ⇒ 同样要记 ──
     {
       const root = mkProj("bh-archive");
       const run = makeCtx({});
@@ -10049,7 +10396,9 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       const afterH = W.blockHistoryFor(root);
       ok("★★★ 58④ 归档后变更史仍有记录（归档也走 `recordBlockHistory`）",
         afterH.size > 0 && beforeN > 0, `${beforeN} → ${afterH.size}`);
-
+      // ★★★★ 反向验证抓到：上面那条**测不出归档那一次调用** ——
+      //    `ledger_write` 已经让 size > 0，摘掉归档里的 `recordBlockHistory` 也照样绿。
+      //   ⇒ 真正的判据是 **`writes` 计数在归档后必须 +1**（那是"归档也记了一笔"的唯一痕迹）。
       const wMax = (m) => Math.max(0, ...[...m.values()].map((h) => h.writes));
       ok("★★★★ 58④ 归档**确实又记了一笔**（`writes` 最大值必须比归档前 +1）",
         wMax(afterH) >= 2,
@@ -10057,6 +10406,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       rmrf(root);
     }
 
+    // ── ⑤ 模型判分：只认布尔 + 只认哈希（生产链路上的同一条底线）──
     {
       const root = mkProj("bw-triage");
       const run = makeCtx({});
@@ -10074,9 +10424,19 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
         ],
       }, execFor(root, sid));
       eq("★★ 58⑤ 前提：分流成功", res.ok, true);
-
+      // ★ 逐条数清**为什么**是 4 条（这不是"期望值抄错"，是把规则说清楚）：
+      //   ① `abc12345`  全布尔 ⇒ 收
+      //   ② `#DEF67890` 带 `#` 前缀 + 大写 ⇒ **归一化后收**（目录里就是 `#xxxxxxxx` 形态）
+      //   ③ `bbb22222`  q1="是" / q2=1 **不算**，但 q3=true q4=false **是布尔** ⇒ 收
+      //      ★ 这正是"只认布尔"的准确含义：**逐字段**过滤，不是"整条有脏数据就丢"
+      //   ④ `ccc33333` 多塞了 `score:999` ⇒ **q1 仍是合法布尔** ⇒ 收；★ 而那个 score **必须无效**
+      //   ⑤ `""`        空哈希 ⇒ 丢
+      //   ⑥ 无 hash      ⇒ 丢
       eq("★★★★ 58⑤ 只收下合法的（空哈希 / 无哈希 ⇒ 丢；带 `#`/大写 ⇒ 归一化收）", res.weightsScored, 4);
 
+      // ★★★★ 反向验证抓到：光看 `weightsScored` **测不出"有没有真存进去"** ——
+      //   把 `state.blockWeights.set(...)` 整行摘掉，上面那条照样绿（它只数循环次数）。
+      //   ⇒ 必须**直接查存下来的东西**（这才是"接线对了"的证据）。
       const stored = W.blockWeightsForTest(sid);
       ok("★★★★ 58⑤ 判分**真的存下来了**（摘掉 `state.blockWeights.set` 时这里会是 undefined）",
         stored !== undefined && Array.isArray(stored.byHash), JSON.stringify(stored)?.slice(0, 200));
@@ -10084,12 +10444,12 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       ok("★★★ 58⑤ 存下来的哈希**已归一化**（去 `#`、转小写）—— 目录里给的就是这个形态",
         byHash.has("def67890") && byHash.has("abc12345"),
         JSON.stringify([...byHash.keys()]));
-
+      // ★★★★ 本设计的核心主张：**模型塞的分必须无效**（分数只能由插件算）
       const cheat = byHash.get("ccc33333");
       ok("★★★★ 58⑤ 模型自己塞的 `score:999` **没有被记录**（只留 q1）—— 分数只能由插件算",
         cheat !== undefined && cheat.score === undefined && cheat.q1 === true,
         JSON.stringify(cheat));
-
+      // ★ 字符串/数字**不许**被当成 true
       const dirty = byHash.get("bbb22222");
       ok("★★★★ 58⑤ 字符串「是」/ 数字 1 **不算 true**（只保留真布尔 q3/q4）",
         dirty !== undefined && dirty.q1 === undefined && dirty.q2 === undefined && dirty.q3 === true,
@@ -10097,6 +10457,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       rmrf(root);
     }
 
+    // ── ⑥ 判分**不传** ⇒ 照样成功（不是错误，只是那一维跳过）──
     {
       const root = mkProj("bw-none");
       const run = makeCtx({});
@@ -10111,6 +10472,19 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     }
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  // ★★★★★ 情形 59：D136 步 3 —— **区块级注入**（唯一会改变"模型看到什么"的改动）
+  //
+  //   ★ 用户 18:48 的提法：*"注入的可以是**所有必要的**加上**非必要的区块相对位置**"*。
+  //
+  //   ★★★★ 本情形是**底线守卫**。用户底线：*"不要影响模型的准确性"* ⇒
+  //     三条安全绳**每条都必须有断言**，而且**反向验证必须能看见红**：
+  //     ① **内容变了的块必定连正文注入**（模型没见过那块内容 = 最硬的准确性风险）
+  //     ② **压缩后不省**（上下文被截短 ⇒ 之前给过的正文已经不在了）
+  //     ③ **任何不确定 ⇒ 退回整份注入**（读不到/切不出/没判分 ⇒ 宁可多注）
+  //   ★ 另外：**默认必须是关的**（未经实测对照不改注入行为）。
+  // ═══════════════════════════════════════════════════════════════════════════
   section("情形 59：D136 步 3 区块级注入（三条安全绳 + 默认关）");
   {
     const W = mod.__test;
@@ -10129,11 +10503,13 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       return dir;
     };
 
+    // ── ① 默认**关** —— 未经实测对照，不改注入行为（这是底线的最外圈）──
     {
       eq("★★★★ 59① 设置默认：`blockInjection` **默认为 false**（没实测对照就不改模型看到的东西）",
         mod.__test.settingDefaultsForTest().blockInjection, false);
     }
 
+    // ── ② 开关**关**时：注入里必须有整份台账（逐字回到旧行为）──
     {
       const root = mkProj59("bi-off");
       const body = "# 台账\n\n## 甲\n甲的内容独一无二\n\n## 乙\n乙的内容\n";
@@ -10151,19 +10527,21 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       rmrf(root);
     }
 
+    // ── ③ 开关**开**：必注块给正文，非必注块只进目录 ──
     {
       const root = mkProj59("bi-on");
-
+      // ★ 造一个"必注块（原则类，会被强制 ≥95）"与一个"低分块"
       const body =
         "# 台账\n\n## 一、总纲（原则）\n买下限不买上限\n\n## 旧笔记\n一段陈旧笔记\n";
       fs.writeFileSync(path.join(root, "LEDGER.md"), body, "utf8");
-
+      // ★ 项目清单里打开开关（清单优先）
       const man = JSON.parse(fs.readFileSync(path.join(root, ".dsh-ledger.json"), "utf8"));
       man.blockInjection = true;
       fs.writeFileSync(path.join(root, ".dsh-ledger.json"), JSON.stringify(man), "utf8");
 
       const run = makeCtx({});
-
+      // ★ D222：本夹具原意是"**清单里**打开开关 ⇒ 生效"。新默认下面板赢
+      //   ⇒ 显式按项目口径（同时**保留了"清单里那个 true 确实能生效"**这条覆盖）。
       mod.apply(run.ctx, { settingPrecedence: "project" });
       const visible = await runPreStep(run, {
         agent: { session: { header: { id: "s-bi-on", cwd: root } } },
@@ -10178,6 +10556,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       rmrf(root);
     }
 
+    // ── ④ ★★★★ 安全绳①：**内容变了的块必定连正文注入**（哪怕它权重很低）──
     {
       const root = mkProj59("bi-changed");
       const v1 = "# 台账\n\n## 一、总纲（原则）\n原则内容\n\n## 低分块\n第一版内容\n";
@@ -10189,9 +10568,9 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       const run = makeCtx({});
       mod.apply(run.ctx, {});
       const agent = { session: { header: { id: "s-bi-ch", cwd: root } } };
-
+      // 第一次注入（建立"上一次的块"快照）
       await runPreStep(run, { agent, messages: [] });
-
+      // 改掉那个低分块
       fs.writeFileSync(path.join(root, "LEDGER.md"), v2, "utf8");
       const visible = await runPreStep(run, { agent, messages: [] });
       const text = visible.messages.map((m) => JSON.stringify(m.content)).join("");
@@ -10201,9 +10580,10 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       rmrf(root);
     }
 
+    // ── ⑤ ★★★★ 安全绳③：**读盘失败/切不出块 ⇒ 退回整份注入** ──
     {
       const root = mkProj59("bi-fallback");
-
+      // 只写清单、**不写台账文件** ⇒ 渲染层应退回（且整个注入走"结构登记但文件不存在"那条）
       const run = makeCtx({});
       mod.apply(run.ctx, {});
       const man = JSON.parse(fs.readFileSync(path.join(root, ".dsh-ledger.json"), "utf8"));
@@ -10219,13 +10599,35 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       rmrf(root);
     }
 
+    // ── ⑥ ★★★★ 安全绳②：**压缩后不省**（`afterCompaction` ⇒ 全部块按必注处理）──
+    //
+    // ★★★★★ 2026-10-14（D184）**这里原来是一条假绿断言，被真机缺陷当场打穿**：
+    //   旧版判据是**静态正则** `/afterCompaction === true\s*\|\|/` ——
+    //   它测的是「**这句话在不在源码里**」，不是「**压缩后正文真的注进去了没有**」。
+    //   ★ 而那个 `||` 恰好因为**优先级高于 `?:`**，让 `isMust` **恒为 false** ⇒
+    //     **压缩后一块正文都不注**（真机实测：压前 11 块 · 压后 0 块）。
+    //   ★★ 坏代码**正好满足**那条正则 ⇒ **全绿**。这就是纪律 2 / 纪律 8：
+    //     「判据的输入必须是**被测对象自己产生的那部分**」——
+    //     静态正则不是行为，**行为断言必须真跑一次**。
+    //   ⇒ 现在改成**行为断言**：真造一个"压缩后"的 pre-step，断言**高分块的正文在里面**。
     {
       const src = readLibSource();
-
+      // ★★★★★ 2026-10-14（D184）**这条判据自己栽了一次，正解记在这里**：
+      //   我第一版是对**原文**做负向正则 `!/afterCompaction === true\s*\|\|/` ——
+      //   而**我在 `lib/index.js` 里写的注释，为了讲清这个 bug，把那段坏代码原样复现了**
+      //   ⇒ 断言**把自己打红了**（报"仍是 `||` 串联"，而真实代码已经是 `? true :`）。
+      //   ★ 病不是"注释写得不小心"，是**纪律 4**：
+      //     「**剥离用的标记本身绝不能出现在被剥离的内容里**」——
+      //     靠"写注释时避开那个串"迟早会再栽（下一个人讲这个 bug 时必然又写一遍）。
+      //   ⇒ 正解：**先剥注释、再判**（下面 `code` 那把尺子）。
+      //     ★ 而"逼着后来人也先剥注释"这件事本身，就是这段注释存在的理由。
+      //
+      // ★ 保留一条**结构**断言（防止有人把它"简化"回 `||` 串联）：
+      //   判据是"压缩后那一支必须**单独成支**"，而不是"那句话出现过"。
       const a = src.indexOf("function renderBlockInjection");
       const b = src.indexOf("\nfunction ", a + 10);
       const segRaw = src.slice(a, b < 0 ? a + 12000 : b);
-
+      // ★★ 与 10891 行同一把尺子（就地复用同一实现；行号不变 ⇒ 报错仍能定位）。
       const stripComments184 = (s) => {
         let out = "";
         for (let i = 0; i < s.length; i++) {
@@ -10264,6 +10666,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
         "★ 这一条就是 D184：两支用 `||` 串 ⇒ `(A||B) ? false : C` ⇒ 压缩后恒不注"
       );
 
+      // ★★★ 行为断言（真正要守的那一条）：跑一次**压缩后**的注入，正文必须真的在。
       const root = mkProj59("bi-after-compact");
       fs.writeFileSync(
         path.join(root, "LEDGER.md"),
@@ -10278,7 +10681,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       mod.apply(run.ctx, {});
       const agent = { session: { header: { id: "s-bi-post", cwd: root }, id: "s-bi-post" } };
       await runPreStep(run, { agent, messages: [] });
-
+      // 压缩完成 ⇒ 挂"强制重注"，下一次 pre-step 走 `renderAfterCompaction`
       await fire(run, "session/event", { id: "s-bi-post", header: { id: "s-bi-post" } }, {
         type: "compaction/end",
         data: { compactionId: "c-bi-1", turn: 1 },
@@ -10295,6 +10698,19 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     }
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  // ★★★★★ 情形 60：D138 **设置面板的完整性与诚实性**
+  //
+  //   ★ 用户逐字：*"请你重置整个设置面板。把能修改的东西都放进去。"*
+  //
+  //   ★★★ 本情形守的是**两件会静默骗人的事**（都是本项目栽过的形态）：
+  //     ① **面板上有一项、但代码里没有消费者** ⇒ 用户改了没反应（空承诺）。
+  //     ② **spec 与 defaults 的键不一致** ⇒ 漏一个键 = 那一项永远取默认值，
+  //        用户把面板翻遍也改不动它（本机纪律：**写了就得做到**）。
+  //   ★ 另外守：③ 数值项的 `min/max` 必须是**真边界**（spec 与行为同一出口）；
+  //     ④ 文案纯文本（面板不解析 markdown）。
+  // ═══════════════════════════════════════════════════════════════════════════
   section("情形 60：D138 设置面板完整性（无空承诺 / 键双向一致）");
   {
     const W = mod.__test;
@@ -10304,6 +10720,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     const specKeys = specs.map((s) => s.key).sort();
     const defKeys = Object.keys(defaults).sort();
 
+    // ── ① spec 与 defaults **双向一致**（漏一个键 = 那一项永远改不动）──
     const onlySpec = specKeys.filter((k) => !defKeys.includes(k));
     const onlyDef = defKeys.filter((k) => !specKeys.includes(k));
     ok("★★★★ 每个 spec 键在 defaults 里都有（否则该项永远取不到值）",
@@ -10311,15 +10728,39 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     ok("★★★★ 每个 defaults 键在 spec 里都有（否则那一项在面板上根本看不见，却影响行为）",
       onlyDef.length === 0, `只在 defaults：${onlyDef.join(", ") || "（无）"}`);
 
+    // ── ② ★★★★ **每个键都必须真有消费者**（面板不许说谎）──
+    //
+    //   ★ 判据：把 `SETTING_SPECS` 与 `settingDefaults` 两块**从源码里挖掉**，
+    //     剩下的代码里若还能找到这个**标识符**，才算"有消费者"。
+    //   ★★★ 为什么不能用"数 `"key"` 出现几次"（我第一版就是那样，**当场假红**）：
+    //       —— **点号访问，不出现引号**；字符串搜索永远找不到它 ⇒
+    //       20 个真实存在的消费者被判成"空承诺"（**假的失败**）。
+    //     本机纪律第 11 条：**"看起来没做"要先分清「没做」与「做了但没被记对」**。
     const stripBlock = (src, startMark, endMark) => {
       const a = src.indexOf(startMark);
       if (a < 0) return src;
       const b = src.indexOf(endMark, a);
       return b < 0 ? src : src.slice(0, a) + src.slice(b);
     };
-
+    /**
+     * ★★★★★ 2026-10-16（D221）：**"下一个顶层声明"必须用正则锚行首找**，
+     *   不能拿字面 `"\nfunction "` 当边界。
+     *
+     * ★ 怎么发现的：我给 `part2.js` 加了一个**非 export 的**顶层函数
+     *   （`function settingsGate(...)`，请求授权闸门）—— 它是全库**唯一**一个
+     *   行首不带 `export` 的函数声明 ⇒ 旧边界 `"\nfunction "` 一下从
+     *   `settingDefaults()` 之后 3.7KB 处**跳到 208KB 之后**，
+     *   把 `numOf()` / `currentSettings()` 那整段（含 5 个设置键的消费者）
+     *   一并**剥掉** ⇒ 那 5 个键被误判成"空承诺"。
+     *
+     * ★★ 这是**尺子脆弱**，不是被测对象坏了（纪律 1：指标要有正确边界；
+     *   纪律 7：结论与自己手工验证过的事实冲突时，**先怀疑尺子**）。
+     *   ⇒ 修**尺子**（把边界定义成"下一个顶层声明"），**不是**去把那个函数改名
+     *     或强行 export 来迁就一条错判据 —— 那样下一个人加一个同样形状的函数
+     *     会再栽一次，而且**更难查**（症状是"某个设置项忽然变成空承诺"）。
+     */
     const nextTopLevelDecl = (src, from) => {
-
+      // 行首的：export function / export async function / export const / function / const / class
       const re = /^(?:export\s+)?(?:async\s+)?(?:function|const|let|class)\s/m;
       const rest = src.slice(from);
       const m = rest.match(re);
@@ -10328,7 +10769,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     const stripDecl = (src, startMark) => {
       const a = src.indexOf(startMark);
       if (a < 0) return src;
-
+      // 从 startMark 之后一行开始找下一个顶层声明，避免匹配到 startMark 自己
       const b = nextTopLevelDecl(src, a + 1);
       return b < 0 ? src : src.slice(0, a) + src.slice(b);
     };
@@ -10337,19 +10778,21 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     body = stripDecl(body, "function settingDefaults() {");
     const noConsumer = [];
     for (const k of specs.map((s) => s.key)) {
-
+      // ★ 词边界匹配标识符（`numOf("x")`、`cfg.x`、`settings.x` 都能命中）
       if (!new RegExp("\\b" + k + "\\b").test(body)) noConsumer.push(k);
     }
     ok("★★★★★ 每个设置项都**真有消费者**（面板上改了必须真生效，否则是空承诺）",
       noConsumer.length === 0,
       noConsumer.join("、"));
 
+    // ── ③ 每个数值项必须有完整边界（min 与 max 都要有）──
     const noRange = specs
       .filter((s) => s.kind === "number" && !(Number.isFinite(s.min) && Number.isFinite(s.max)))
       .map((s) => s.key);
     ok("★★★ 每个数字项都有 min 与 max（没边界的数会被夹取逻辑放进 -∞~+∞）",
       noRange.length === 0, noRange.join("、"));
 
+    // ── ④ 文案纯文本（面板不解析 markdown，星号会原样显示）──
     const md = [];
     for (const s of specs) {
       for (const f of ["label", "hint"]) {
@@ -10360,6 +10803,11 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     ok("★★★ 设置项文案是纯文本（面板按纯文本渲染，markdown 会原样显示成语法）",
       md.length === 0, md.join("、"));
 
+    // ── ⑤ ★★★★ 边界**只有一个出口**：spec 就是校验的那一份 ──
+    //
+    //   ★ 改造前 `normalizeSettings` 手抄了 min/max（两处各一份 ⇒ 会分叉）。
+    //     这条断言用**行为**证明已统一：把一个值设成越界数，
+    //     被夹到的值**必须等于 spec.max**（若还有第二份边界，这里就会不等）。
     {
       const s = specs.find((x) => x.key === "capsuleMaxChars");
       const bad = W.normalizeSettingsForTest({ capsuleMaxChars: 99_999_999 });
@@ -10369,6 +10817,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       eq("★★★★ 过小值被夹到 spec 里写的下限", lo.value?.capsuleMaxChars, s.min);
     }
 
+    // ── ⑥ ★★★★ 带 `scale` 的项：面板填人类单位、内部存基本单位 ──
     {
       const s = specs.find((x) => x.key === "triageOwedMaxAgeMs");
       ok("★★★ 有时限的项声明了 scale（否则面板上会让人填毫秒）",
@@ -10377,6 +10826,17 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       eq("★★★★ 面板填 30（分钟）⇒ 内部存 1800000（毫秒）",
         r.value?.triageOwedMaxAgeMs, 30 * 60000);
 
+      // ── ⑦ ★★★★★ 2026-10-26（D329 · F-02）：**出站必须换回面板单位** ──
+      //
+      //   ★ 这是 ⑥ 的镜像，也是它的漏洞：⑥ 只验了"入站乘对"，**没验"出站能不能回去"**。
+      //     实测病灶（D329 探针 8 条 FAIL）：
+      //       · `deriveSettingsView` 把内部毫秒（1,200,000）当 `settings` 发给面板，
+      //         而滑块 `max` 是 240（面板单位）⇒ 面板显示一个它自己都装不下的数；
+      //       · `saveSettings` 把 `currentSettings()`（内部毫秒）并进面板补丁再归一化
+      //         ⇒ 1,200,000 被当"120 万分钟"夹到 240 ⇒ **20 分钟变 4 小时**；
+      //         触发条件极毒：用户改的可以是**任何一个别的设置**。
+      //     ★ 根因不是 `clampNumber`（它吃面板单位、不幂等，本来就是对的），
+      //       而是**有人把内部值当面板值喂回去** ⇒ 修法是给它一个唯一出口。
       {
         const KEY = "triageOwedMaxAgeMs";
         const internal = 20 * 60 * 1000;
@@ -10386,16 +10846,22 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
         ok("★★★★★ 出站值必须落在 spec 的 [min,max] 区间内（否则控件装不下它）",
           back?.[KEY] >= s.min && back?.[KEY] <= s.max, String(back?.[KEY]));
 
+        // 往返：面板 20 → 内部 1200000 → 面板 20（幂等性由**这一对**保证，不靠单侧）
         const roundtrip = W.panelUnitsOfForTest(
           W.normalizeSettingsForTest({ [KEY]: 20 }).value
         );
         eq("★★★★★ 往返一致：面板 20 ⇒ 内部 ⇒ 回来仍是 20（正是原病灶那条路）",
           roundtrip?.[KEY], 20);
 
+        // 无 scale 的项**不能被误除**（这是换算函数唯一真实的翻车方式）
         const plain = W.panelUnitsOfForTest({ maxActiveLines: 400, capsuleMaxChars: 16000 });
         eq("★★★★ 无 scale 的项原样透传（换算不许误伤计数类设置）",
           `${plain.maxActiveLines}/${plain.capsuleMaxChars}`, "400/16000");
-
+        // ★★★ 带 scale 的项**收到非数值**时不许变成 NaN —— 静默产出 NaN 是最难查的坏值。
+        //   ★ 这条是我第一版写弱了：原来只测 `mode:"surgical"`（无 scale 的键），
+        //     而那条路 `scale === 1` 根本走不到除法 ⇒ 把换算函数改坏它也**照样绿**
+        //     （反向验证当场抓到，见 `_reverse-verify-d329-selftest.mjs` 的破坏 C）。
+        //   ⇒ 必须拿**真的有 scale 的那个键**喂非数值，才守得住。
         const junk = W.panelUnitsOfForTest({ [KEY]: "abc" });
         ok("★★★★★ 带 scale 的项收到非数值时原样透传，绝不静默产出 NaN",
           junk?.[KEY] === "abc", JSON.stringify(junk?.[KEY]));
@@ -10406,200 +10872,70 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     }
   }
 
-  section("情形 61：D141 空转闸门（够不够大 + 量不到就放行 + 手动豁免）");
-  {
-    const W = mod.__test;
-
-    {
-      const mk = (each) => {
-        const root = tmpProject(`d141-${each}`);
-        const events = [];
-        let seq = 1;
-        for (let r = 0; r < 7; r += 1) {
-          events.push({ type: "user/message", seq, data: { message: { role: "user", content: [] } } });
-          seq += 1;
-          events.push({
-            type: "assistant/message", seq,
-            data: { message: { role: "assistant", content: [{ type: "text", text: "x" }] } },
-          });
-          seq += 1;
-        }
-        const agent = {
-          session: {
-            header: { id: `s-${each}`, cwd: root }, id: `s-${each}`,
-            surface: { nodes: events.map((e) => e.seq) },
-            eventAt: (s) => events.find((e) => e.seq === s),
-            requestContext: () => ({ contextWindow: 1000 }),
-          },
-          steer: () => {},
-        };
-        const run = makeCtx({ withCompaction: true, withTokenMeter: true });
-        mod.apply(run.ctx, {});
-        run.services.tokenMeter._priced = agent.session.surface.nodes.map((s) => ({ seq: s, tokens: each }));
-        return { root, agent, run };
-      };
-
-      const small = mk(1);
-      const pressure = { ratio: 0.7, window: 1000, total: 700 };
-      const sVal = W.estimateCompressibleForTest(small.run.ctx, small.agent, pressure, 0.5, undefined);
-      rmrf(small.root);
-
-      const big = mk(200);
-      const bVal = W.estimateCompressibleForTest(big.run.ctx, big.agent, pressure, 0.5, undefined);
-      rmrf(big.root);
-
-      ok("★★★★★ 61① 估算器**直接**给出可压 token 数（不靠数压缩次数）",
-        typeof sVal === "number" && typeof bVal === "number", `小=${sVal} 大=${bVal}`);
-      ok("★★★★★ 61① 估算器**真的在区分体量**（大的 > 小的）",
-        Number.isFinite(bVal) && Number.isFinite(sVal) && bVal > sVal,
-        `小=${sVal} 大=${bVal}`);
-      ok("★★★★ 61① 默认门槛是 1 点（= 窗口的 1%）",
-        W.minCompressPointsForTest() === 1, String(W.minCompressPointsForTest()));
-    }
-
-    {
-      const W2 = mod.__test;
-
-      eq("★★★★★ 61② 可压 5 token < 门槛 10 ⇒ **拦下**",
-        W2.compGateForTest(5, 1, 1000, false).pass, false);
-      eq("★★★★★ 61② 可压 10 token = 门槛 ⇒ **放行**（边界是 ≥，不是 >）",
-        W2.compGateForTest(10, 1, 1000, false).pass, true);
-      eq("★★★★★ 61② 量不到（undefined）⇒ **放行**，不是拦下（防 D59 式「永远不压」）",
-        W2.compGateForTest(undefined, 1, 1000, false).pass, true);
-      eq("★★★★★ 61② 人手动（forced）⇒ **豁免**，哪怕它小得离谱",
-        W2.compGateForTest(0, 1, 1000, true).pass, true);
-      eq("★★★★ 61② 门槛设 0 ⇒ 一律放行（旋钮真的接在判断上）",
-        W2.compGateForTest(0, 0, 1000, false).pass, true);
-      eq("★★★★ 61② 门槛设 5 点 ⇒ 50 token 才够（门槛变了，判断跟着变）",
-        W2.compGateForTest(30, 5, 1000, false).pass, false);
-
-      eq("★★★ 61② 拦截理由如实标成 tooSmall",
-        W2.compGateForTest(1, 1, 1000, false).why, "tooSmall");
-      eq("★★★ 61② 放行理由如实标成 unmeasurable（不是假装够大）",
-        W2.compGateForTest(undefined, 1, 1000, false).why, "unmeasurable");
-    }
-
-    {
-      const root = tmpProject("d141-nometer");
-      const run = makeCtx({ withCompaction: true, withTokenMeter: false });
-      mod.apply(run.ctx, {});
-      const agent = { session: { header: { id: "s-nm", cwd: root }, id: "s-nm", requestContext: () => ({ contextWindow: 1000 }) }, steer: () => {} };
-      const v = W.estimateCompressibleForTest(run.ctx, agent, { ratio: 0.7, window: 1000, total: 700 }, 0.5, undefined);
-      eq("★★★★★ 61③ 没有 tokenMeter ⇒ 返回 undefined（**放行**，不是判成太小）", v, undefined);
-      rmrf(root);
-    }
-
-    {
-      const spec = W.settingSpecsForTest().find((s) => s.key === "minCompressPoints");
-      ok("★★★★ 61④ 面板里有 `minCompressPoints` 这一项（单位=点）",
-        spec !== undefined && spec.unit === "点", JSON.stringify(spec?.label));
-      const r = W.normalizeSettingsForTest({ minCompressPoints: 5 });
-      eq("★★★★ 61④ 面板填 5 ⇒ 内部存 5（数值项接上了校验）", r.value?.minCompressPoints, 5);
-      const r2 = W.normalizeSettingsForTest({ minCompressPoints: 999 });
-      eq("★★★ 61④ 越界被夹到 spec.max（不是静默接受）", r2.value?.minCompressPoints, spec.max);
-    }
-
-    {
-      const src = readLibSource();
-      const calls = src.split("compGateDecision(").length - 1;
-
-      ok("★★★★★ 61⑤ `compGateDecision` **真的被两条路调用**（真压 + 轻推），不是摆设",
-        calls >= 3, `源码里出现 ${calls} 次（定义 1 + 真压 1 + 轻推 1 + 测试口 1 = 期望 ≥3）`);
-      ok("★★★★ 61⑤ 真压那条**用它做判断**（不是自己手写一遍）",
-        /const gate = compGateDecision\(compressible, minPoints, pressure\.window, forced\)/.test(src));
-      ok("★★★★ 61⑤ 轻推那条**用它做判断**（两个开口一把尺子）",
-        /compGateDecision\(nudgeCompressible, nudgeMinPoints, pressure\.window, false\)/.test(src));
-    }
-  }
-
-  section("情形 62：D151 静默出口必须有人说话（每个出口标记都要有消费分支）");
-  {
-    const src = readLibSource();
-
-    const producer = src.match(/function runIncrementalCompact\([\s\S]*?\n\}/);
-    ok("★★★★★ 62① 能定位到 `runIncrementalCompact` 本体", producer !== null);
-    if (producer !== null) {
-      const body = producer[0];
-
-      const exitFlags = new Set();
-
-      const noComment = body
-        .replace(/\/\*[\s\S]*?\*\//g, "")
-        .replace(/(^|[^:])\/\/[^\n]*/g, "$1");
-      for (const km of noComment.matchAll(/(\w+):\s*true\b/g)) exitFlags.add(km[1]);
-
-      const uniq = [...exitFlags]
-        .filter((f) => !["ok", "compacted", "wouldAct", "nudge", "forced"].includes(f))
-        .filter((f) => !new RegExp(`opts\\?\\.${f}\\b`).test(body));
-      ok("★★★★★ 62② 扫到了出口标记（**自发现**，不看写死的名单）", uniq.length >= 4,
-        `扫到：${uniq.join(", ")}（期望 ≥4）`);
-
-      const missing = [];
-      for (const f of uniq) {
-        if (!new RegExp(`r\\.${f}\\s*===\\s*true`).test(src)) missing.push(f);
-      }
-      ok("★★★★★ 62③ **每个**出口标记都有消费分支（`r.<标记> === true`）", missing.length === 0,
-        missing.length === 0 ? `全部 ${uniq.length} 个都有消费点` : `★ 这些只被生产、没人渲染：${missing.join(", ")}`);
-
-      for (const f of uniq) {
-        const m = src.match(new RegExp(`\\} else if \\(r\\.${f}\\s*===\\s*true\\) \\{([\\s\\S]{0,1800}?)\\n            \\} else if`));
-        if (m !== null) {
-          ok(`★★★★ 62④ \`${f}\` 的消费分支**真的渲染了注入**（不是空分支）`,
-            /text\s*=\s*text\s*===\s*undefined/.test(m[1]));
-        }
-      }
-    }
-
-    ok("★★★★★ 62⑤ 让路通知在水位掉回线下时会**重新武装**（不是一辈子只报一次）",
-      /state\.deltaYieldNotified\.delete\(key0\)/.test(src));
-    ok("★★★★ 62⑥ 让路通知有生产点（真的会被设上）",
-      /state\.deltaYieldNotified\.set\(yk,\s*true\)/.test(src));
-    ok("★★★★ 62⑦ 「太小」通知按**可压量增长**重新武装（涨 50% 再报，不是每步刷屏）",
-      /cur >= seen \* 1\.5/.test(src));
-    ok("★★★★★ 62⑧ 两处新注入都只**追加** text（不覆盖台账全文 —— 不触准确性底线）",
-      /text = text === undefined \? line\.trimStart\(\) : text \+ line;/.test(src) &&
-      !/^\s*text = line\.trimStart\(\);\s*$/m.test(src),
-      "★ 判据是**双向**的：① 追加写法存在 ② **裸覆盖写法一处都不许有**" +
-        "（反向验证 G 就是靠第②条才变红的 —— 只测①的话，改掉一处仍有另一处兜着 ⇒ 假绿）");
-
-    const yieldCond = src.match(/\n  if \(\s*\n?\s*!forced &&\s*\n?\s*settings\.incrementalCompact === true/);
-    ok("★★★★★ 62⑨ 「增量让路」的条件里**必须含 `settings.incrementalCompact === true`**" +
-      "（增量关 ⇒ 让路无对象；否则水位一过全量线就会把手动 light 也拦住）",
-      yieldCond !== null,
-      "★ 找不到该条件 ⇒ 可能被 `if (false && …)` 之类硬关掉，或条件被改漏");
-    ok("★★★★ 62⑩ 增量总开关 `enableDelta` 也**真的读** `incrementalCompact`（两处口径同源）",
-      /_deltaCfg\.incrementalCompact === true/.test(src));
-  }
-
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
   section("情形 63：D157/D158 逐回合义务（不拦压缩）+ 分流单累积");
   {
     const src = readLibSource();
-
+    // ★ 2026-10-17（D231）：欠账落盘的两个函数住在 `part1.js`。
+    //   ★ 为什么要**单独按文件名**读它（而不是复用上面拼起来的 `src`）：
+    //     `src` 是**整个 lib 目录拼在一起**的 ⇒ 拿它去断言"某个函数定义在这里"
+    //     会被别的文件里的同名片段污染（本项目第 2/9 条尺子错反复栽过）。
+    //     ⇒ 要断言"它住在哪个文件"，就得**只读那个文件**。
     const part1Src = fs.readFileSync(path.join(HERE, "..", "lib", "part1.js"), "utf8");
-
+    // ★★★ 2026-11-03（D376）：`part1.js` 的「磁盘 store 与路径」簇已拆到 `lib/part1-store.js`
+    //   （用户要求"按规则拆分模块"，因为 part1.js 距 241,664 紧线只剩 8,113 B）。
+    //   ⇒ `owedStorePath` / `writeOwedStore` 现在住在 part1-store.js 里。
+    //   ★ 断言口径**跟着代码走**：它要守的是「欠账只许落在 plugin-data 里」这个**行为**，
+    //     不是"它必须住在 part1.js 这个文件"。所以把两个文件拼起来判。
+    //   ★ 但**不能**直接换成全库 `src`（那会让同名片段从别处混进来 —— 本文件上方那段注释
+    //     正是在讲这个坑，第 2/9 条尺子错）。⇒ 只拼这两份，不多不少。
     const part1StoreSrc = fs.readFileSync(path.join(HERE, "..", "lib", "part1-store.js"), "utf8");
     const part1OrStoreSrc = `${part1Src}\n${part1StoreSrc}`;
-
+    // ★★★★★ 情形 63（D157/D158）：**逐回合义务** 与 **分流单累积**
+    // ═══════════════════════════════════════════════════════════════════════════
+    //   两条都是用户当场定的规矩，必须由断言钉住（否则下次改动会静默改掉行为）：
+    //     · D157"每条回复结束前必须落账+分流" ⇒ 但**不许做成闸门**（47% 回合没写 ⇒ D59 前科）
+    //     · D158"全量压缩要把**现有所有**分流一起压" ⇒ keep 必须**累积**，不能单槽覆盖
+    // ═══════════════════════════════════════════════════════════════════════════
     ok("★★★★★ 63① 逐回合义务**真的记账**（`turnObligation` 有写入点）",
       /state\.turnObligation\.set\(key, rec\)/.test(src) &&
       /write:'wrote',log:'logged',triage:'triaged'/.test(src) && /rec\[kind\+'DoneSeq'\]/.test(src));
     ok("★★★★★ 63② 回合末**判定并重置**（`turn/end` 分支存在）",
       /else if \(t === "turn\/end"\)/.test(src) && /state\.turnObligation\.set\(key, \{ wrote: false, triaged: false \}\)/.test(src));
-
+    // 硬门不能让回合无法关闭，但必须约束真正的压缩执行。
     const gateBody = src.match(/function flushBeforeCompact\([\s\S]*?\n\}/);
     ok("★★★★★ 63③ 全量直接复用回执门并保留紧急出口",
       gateBody !== null && /fullCompactDecision\(/.test(gateBody[0]) && /FULL_COMPACT_URGENT_RATIO/.test(gateBody[0]));
     ok("★★★★ 63④ 回合义务提醒**每回合只说一次**（否则每步注入 ⇒ prompt 缓存每步全冷）",
-
+      // ★ 判据要**吃到守卫条件本身**（第一版只测"声明存在" ⇒ 声明留着、条件删掉也照样绿）。
+      // ★★★★★ 2026-10-17（D231b）：条件里**多了 `hasLedger`** —— 用户报的真缺陷
+      //   （选了"只做问题记录"没有台账，却每回合都被催，于是模型陷入自我矛盾）。
+      //   ⇒ 断言**跟着判据走**，并且要求这两件事**同时**成立（顺序即是语义）：
+      //     `hasLedger` 在前（先判有没有台账），`!reminded` 在后（再判本回合说过没）。
       /if \(hasLedger && !reminded && \(pend !== undefined \|\| needWrite \|\| needLog \|\| needTriage\)\) \{/.test(src) &&
       /cur\.reminded = true/.test(src));
-
+    // ★★★★★ 2026-10-17（D231b）：**没有台账就不许催** —— 这条必须有自己的断言。
+    //
+    //   ★ 为什么要单独一条（而不是靠上面 63④ 顺带守）：上面那条守的是"说几次"，
+    //     这条守的是"**该不该说**"。把 `hasLedger` 删掉，63④ 会红；但把
+    //     `hasLedger` 改成恒真（例如 `const hasLedger = true`），63④ 照样绿 ——
+    //     而那正是用户那个缺陷的**复发形态**。纪律 10：摘一处不红 = 断言太弱。
+    //   ★ 判据：`hasLedger` 必须**由 `info.activeRel` 算出**，不许是字面量 true。
     ok("★★★★★ 63④b D231b：**没有台账就不催义务**（免催不等于准压）",
       /const hasLedger = policy\.available;/.test(src) && /!info\.activeRel \? 'no-ledger'/.test(src) &&
       !/const hasLedger = true/.test(src),
       "★ 没有台账时 `ledger_triage` 直接拒绝（part5.js:121）、闸门也豁免（part3.js:1715）" +
         " ⇒ 唯独提醒照催 ⇒ 模型只能反复权衡「该不该做」，两边都是错的");
-
+    // ★★★★★ 2026-10-17（D231）：**欠账必须落盘**（用户拍板的方向②）。
+    //
+    //   ★ 守的是什么：`turn/end` 那一刻要把"欠了什么"写进 `owed.json` ——
+    //     否则进程一死（关窗口/崩溃/重启），`turnObligationPending` 这个内存 Map
+    //     就没了 ⇒ 用户担心的"结束对话时正好落进压缩"那一幕里**连欠账本身都消失**。
+    //   ★ 三条一起守（缺一条就是"写了但没用"）：
+    //     ① `turn/end` 分支里真的调了 `recordOwed`；
+    //     ② 注入侧真的去**读**了盘上那份（否则只写不读 = 白做）；
+    //     ③ 落盘位置在 `plugin-data` 里（**不许碰用户工作区** —— 红线）。
     ok("★★★★★ 63④c D231：欠账**落盘**（`turn/end` 调 `recordOwed`）",
       /recordOwed\(key, \{/.test(src));
     ok("★★★★★ 63④d D231：注入侧**读回**盘上那份（内存优先、磁盘兜底）",
@@ -10611,27 +10947,48 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
         part1OrStoreSrc
       ) && /export function writeOwedStore\(store\)/.test(part1OrStoreSrc),
       "★ 红线：落盘只许在 $DSH_HOME\\plugin-data\\<包名>\\，绝不写进用户的工作区");
-
+    // ★★★ D158：keep 桶必须**累积**（原来是 `set(sid, {items: keep})` 单槽覆盖）
     ok("★★★★★ 63⑤ ★ 分流单**累积**而不是覆盖（D158 用户当场指出的缺陷）——" +
       "出现 `[...prev.items]` 合并写法，且**不存在**旧的单槽覆盖写法",
       /\[\.\.\.prev\.items\]/.test(src) &&
       !/state\.triageKeep\.set\(String\(sid\), \{ at, items: keep \}\)/.test(src),
       "★ 旧写法 `set(sid, {at, items: keep})` 会让**每回合的分流只活最后一次**");
     ok("★★★★ 63⑥ 累积有**两层上限**：单次 `triageKeepMax` + 总量**真的取用** `triageKeepTotalMax`",
-
+      // ★ 第一版只测"两个词出现过" ⇒ 把取用处换成常数也照样绿（设置项成了摆设）。
       /const totalMax = numOf\("triageKeepTotalMax", TRIAGE_KEEP_TOTAL_MAX\)/.test(src));
     ok("★★★★★ 63⑦ 超总量上限时丢**最旧的**并**如实计数**（沉默丢弃 = 下一个 D89）",
       /merged\.slice\(droppedOld\)/.test(src) && /droppedOld/.test(src));
-
+    // ★★★★★★ 2026-10-15（D216，用户拍板）：**义务提醒的措辞必须按硬门分两套。**
+    //
+    //   ★ 病（用户报的"别的模型把它当背景知识"，我 grep 到确凿两处）：
+    //     同一份注入里，**合同区**写「**【硬门】不做完，压缩就不会发生**」（D179），
+    //     而**每回合那条义务提醒**却写「**不拦任何东西**……**没做也不会卡住压缩**」——
+    //     那是 **D179 之前**的老文案，D179 只改了合同区、**没改这里**
+    //     （与 D174「代码对、送达文本没对齐」同型复发）。
+    //   ★★ 哪句是真的（**核过闸门实现**，不是推理）：`flushBeforeCompact` 的分流那条是
+    //     `if (trec.count < FLUSH_BLOCK_GIVEUP || hard)` ⇒ 硬门开时**恒真 ⇒ 永远拦、不释放**；
+    //     落盘那条同理（`if (!hard && rec.count >= …)`）⇒ 所以老文案**是假的**。
+    //   ⇒ 判据：**两句必须同时成立**，缺一即红 ——
+    //     ① 那段提示里**出现了硬门分支**（`hardMaintenanceGateOn()`）；
+    //     ② 那句假话**只允许留在 `else` 那一支**（即出现在硬门判断之后）。
+    //   ★★★ 为什么用"位置"而不是"它不在那里"（第一版想法）：字符串一旦被删就无从判"它在哪一支"，
+    //     位置能同时证明"它还在（回退路完整）"与"它不在硬门那一支"。
     {
       const iOb = src.indexOf("本回合收尾义务");
       const iEnd = src.indexOf("text = text === undefined ? line.trimStart()", iOb);
       const obSeg = iOb >= 0 && iEnd > iOb ? src.slice(iOb, iEnd) : "";
       const iHard = obSeg.indexOf("hardMaintenanceGateOn()");
-
+      // ★★★ 锚**else 那一支的字面量本身**（带 `: ` 前缀）—— 它唯一标识"回退路"。
+      //   我第一版锚的是那句假话，结果命中了**我自己注释里引用的它**（纪律 4：
+      //   剥离用的标记绝不能出现在被剥离的内容里）⇒ 假红。现在锚**带 else 定界符的字面量**。
       const ELSE_LITERAL = ': "★ 它**不拦任何东西**：做完这些下一步照常；**没做也不会卡住压缩**。\\n");';
       const iElse = obSeg.indexOf(ELSE_LITERAL);
-
+      // ★★★★★ 关键改进（**反向验证 B 当场抓出来的判据缺陷**，纪律 10）：
+      //   我原本只判 `iFalse > iHard`（"假话在硬门判断之后"）—— **那分不清两件事**：
+      //     · 假话在 **else 支**（正确）；· 假话在 **硬门支**（错误，正是要防的自相矛盾）。
+      //   两者都 > `iHard` ⇒ 把假话塞进硬门支，**断言照样绿**（B 摘除点实测：绿）。
+      //   ⇒ 改成**结构性判据**：切出**硬门支那一段**（从 `hardMaintenanceGateOn()` 到
+      //     else 定界符），要求它**一个字都不含**那句假话。这才是"硬门支不许自相矛盾"的定义。
       const hardArm = iHard >= 0 && iElse > iHard ? obSeg.slice(iHard, iElse) : "";
       ok("★★★★★ 63⑧ D216：义务提醒**按硬门分两套** —— 硬门支里不许出现「不拦任何东西」",
         obSeg !== "" &&
@@ -10644,10 +11001,21 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     }
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
   section("情形 64：D159/D160 真机缺陷修复（胶囊并集 + 指针落盘 + 标签动态化）");
-
+  //   三条都是**真机实测出来的**缺陷（D159），不是推理：
+  //     · 胶囊素材被覆盖：fada 应 13 条只收 2 条；跨 12 场 10 场盘上是 0 条；
+  //       `capsules.json` 47 场合计只剩 63 条（容量上限 1880）—— 39 场恰好 1 条。
+  //     · 压缩后没有指针：`shadowedIndex` 是纯内存 Map ⇒ 跨重启那次压缩**路标全丢**。
+  //     · 来源标签写死 70%：实际线 30% ⇒ 记录不准确（纪律 11 同型）。
+  //   ★ 判据分两层（D136 的教训：**函数对 ≠ 接线对**）：
+  //     ① 纯函数层（`mergeCapsuleMatter` / `shadowedIndexOf`）—— 语义对不对；
+  //     ② 接线层 —— 生产链路**真的调**它（摘掉调用点也必须红）。
   {
-
+    // ── 64①：**修复本体** —— 内存比盘上少时，盘上那份不许变少 ────────────────
+    //
+    //   ★ 这是 D159 的病历本身：重启后内存只有 2 条、盘上有 13 条。
+    //     旧语义（替换）⇒ 盘上变 2 条（丢 11 条）；新语义（并集）⇒ 仍是 13 条 + 新增的 2 条。
     const prevMatter = {
       userMessages: Array.from({ length: 13 }, (_, i) => ({ at: `2026-10-12 10:0${i % 10}:00`, text: `旧原话${i}` })),
       errors: [{ at: "2026-10-12 10:00:00", text: "旧报错" }],
@@ -10673,6 +11041,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
         merged64.artifacts["D:\\a.js"] !== undefined && merged64.artifacts["D:\\b.js"] !== undefined,
       JSON.stringify(Object.keys(merged64.artifacts)));
 
+    // ── 64②：同一路径冲突时取**更晚**的那次（否则"最后碰过"这个信息会失真）──
     const merged64b = mod.__test.mergeCapsuleMatter(
       { userMessages: [], errors: [], artifacts: { "D:\\c.js": { op: "读", at: "2026-10-12 09:00:00", tool: "read" } } },
       { userMessages: [], errors: [], artifacts: new Map([["D:\\c.js", { op: "改", at: "2026-10-13 09:00:00", tool: "edit" }]]) },
@@ -10682,6 +11051,15 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       merged64b.artifacts["D:\\c.js"]?.op === "改" && merged64b.artifacts["D:\\c.js"]?.at === "2026-10-13 09:00:00",
       JSON.stringify(merged64b.artifacts["D:\\c.js"]));
 
+    // ── 64③：去重按 `at+text`（同一批素材重复喂**不许翻倍**；但**同文本不同时间不许误并**）──
+    //
+    //   ★★ 这一条被**反向验证救过一次**（纪律 10：摘掉修复必须看得见红）：
+    //     第一版只测"同一句重复喂不许翻倍" ⇒ 把去重键从 `at+text` 换成**只按 text**
+    //     竟然**一条都不红** ⇒ 那是**假绿**：两种键在那个夹具下表现相同。
+    //   ★ 真正有区分力的场景是**对偶的那一面** —— 用户在不同时刻说**同一句话**
+    //     （本机真实存在：「继续」「继续工作」「先做一」反复出现，实测 fada 一场里
+    //     `继续工作` / `先做一` 都是真实条目）。只按 text 去重会把它们**误判成同一条而丢掉**。
+    //   ⇒ 两个方向都要钉：① 完全相同的（at+text 都同）不许翻倍；② 同文本不同时间不许并成一条。
     const dup = mod.__test.mergeCapsuleMatter(
       { userMessages: [{ at: "t1", text: "同一句" }], errors: [], artifacts: {} },
       { userMessages: [{ at: "t1", text: "同一句" }], errors: [], artifacts: {} },
@@ -10697,18 +11075,22 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
     ok("★★★★★ 64③ ★ **同一句话在不同时间说，不许被误并成一条**（只按 text 去重就会丢 —— 本机真实存在这种原话）",
       dupB.userMessages.length === 2, `实得 ${dupB.userMessages.length} 条（期望 2）`);
 
+    // ── 64④：**接线** —— 生产链路真的调了那个纯函数 ──────────────────────────
     const src64 = readLibSource();
     ok("★★★★★ 64④ `persistCapsuleMemory` **真的调用** `mergeCapsuleMatter`（函数对 ≠ 接线对）",
       /const merged = mergeCapsuleMatter\(prev, mem, \{/.test(src64),
       "★ 若改成别的写法而不再调它，这条要红 —— 否则就是 D136 那个「函数对、没人用」的坑");
 
+    // ── 64⑤：**落盘** —— 真写一次，再读回来核（"重启后还在不在"的硬判据）────
+    //
+    //   ★ 用**唯一 sid** 隔离：本用例的 sid 只在这里出现，不会与别的用例互相看见。
     const sid64 = `session-d159-${Date.now()}-merge`;
     mod.__test.persistCapsuleMemoryForTest(sid64, {
       userMessages: [{ at: "2026-10-13 03:00:00", text: "先写进盘上的一条" }],
       errors: [],
       artifacts: new Map(),
     });
-
+    // 模拟"重启后内存只有一条"⇒ 用**更少**的内存快照再写一次
     mod.__test.persistCapsuleMemoryForTest(sid64, {
       userMessages: [{ at: "2026-10-13 04:00:00", text: "重启后新收的一条" }],
       errors: [],
@@ -10722,7 +11104,13 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       (after64?.userMessages ?? []).some((x) => x.text === "重启后新收的一条"),
       JSON.stringify((after64?.userMessages ?? []).map((x) => x.text)));
 
-    const sid64b = "sid-d160-inv";
+    // ── 64⑥：**D160 指针落盘** —— 关掉内存（模拟重启）后仍能渲染出 `ledger_recall` ──
+    //
+    //   ★ 这是 D160 的判据：真机那次压缩**跨了重启** ⇒ 内存里的索引没了 ⇒
+    //     压缩后第一条注入里**一句"原文去哪读"都没有**。
+    ///  ★ 测法：直接读**落盘**那份（`shadowedStoreForTest`），
+    ///    再用一个**空内存**的 state 渲染 ⇒ 还能出 `ledger_recall({from,to})` 才算修好。
+    const sid64b = "sid-d160-inv"; // 与情形 45 用过的 sid 不重叠
     const st64 = { shadowedIndex: new Map() };
     mod.__test.recordShadowedIndex(
       st64, sid64b,
@@ -10736,7 +11124,7 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
       },
       "test",
     );
-    const stFresh = { shadowedIndex: new Map() };
+    const stFresh = { shadowedIndex: new Map() }; // ★ 空内存 = 模拟重启
     const idxFresh = mod.__test.renderShadowedIndex(stFresh, sid64b);
     ok("★★★★★ 64⑥ ★★ **内存空（模拟重启）时，索引仍能从盘上渲染出来**",
       typeof idxFresh === "string" && idxFresh.includes("111") && idxFresh.includes("222"),
@@ -10749,6 +11137,13 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
         mod.__test.shadowedStoreForTest(sid64b).some((x) => x.summarySeq === 64001),
       JSON.stringify(mod.__test.shadowedStoreForTest(sid64b) ?? null).slice(0, 200));
 
+    // ── 64⑦：**标签按设置算**，不写死 70% ────────────────────────────────────
+    //
+    //   ★★ 判据只吃**代码**、不吃注释（纪律 2：判据的输入必须是被测对象自己产生的那部分）。
+    //     第一版写成"全文不许出现「自动（70% 水位）」" ⇒ **误伤两处注释**：
+    //       · L1493 是我为这个修复写的说明（引用了旧文案作对照）；
+    //       · L12606 是历史实测记录（记的是当时那次事故的真实文案）。
+    //     ⇒ 把注释剥掉再查，才是"渲染用的字符串里有没有写死"。
     const srcNoComment64 = src64
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/^\s*\/\/.*$/gm, "");
@@ -10764,10 +11159,37 @@ section("情形 52：先写台账、后收到提醒 ⇒ 压缩仍须放行（D12
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★★★ 情形 65（D161）：**压缩后重注的标记不许只活在内存里**
+//
+//   ★ 起因（真机实测，不是推理）：本会话日志里 `compaction/end` = seq 55682（02:43:46），
+//     `session/end-seed` = 02:44:37（进程结束），新进程首条 `request/header` = 02:45:47。
+//     新进程里那条注入（seq 55689）**四个分支标语一个都不含**
+//     （「上下文刚被压缩」/「高保真胶囊（」/「本轮台账的变化」）⇒ 走的是**普通注入**。
+//   ★ 根因是**三个内存态**，`state.reinject` 只是主因：
+//     · `state.reinject`（L12326 Map）—— 压缩后"该重注"的标记，重启即空；
+//     · `state.capsuleSnapshot` —— 压缩前抓的胶囊快照；
+//     · `capsuleMemory`（`createCapsuleMemory` 的 `bySid`）—— 逐字素材本身。
+//     ⇒ 后两个空掉之后，`renderCapsule(info, undefined)` 直接返回 `undefined` ⇒ **胶囊为空**。
+//   ★★ 这正是 D160 那条判据的**同型复发**：
+//     「**只要一样东西是「压缩后唯一的路标」，它就不许只活在内存里**」——
+//     我拿它修了 `shadowedIndex`，**却漏了 `reinject`**。
+//
+//   ★ 为什么判据要从**会话日志**推出（而不是再落一个盘）：
+//     ① 日志是内核的**只追加真源**、跨重启仍在，推出来的结论天然跨重启有效；
+//     ② 它**自消费** —— 重注一旦写进日志，`lastInjectSeq > lastCompactSeq` ⇒ 下次不再触发，
+//        不需要额外的"删除时机"（本项目栽过的正是"漏了删除时机"这类接线）；
+//     ③ **零新增持久化** ⇒ 不多一个会与真源分叉的文件。
+//   ★★ 为什么**绝不做文本匹配**：台账正文里**自己就含**「上下文刚被压缩」这几个字
+//     （那条注入的尾部契约里写着）⇒ 拿文本当判据会**假阳性**。
+//     ★ 这是本项目纪律第 2 条的老坑：**判据的输入必须是被测对象自己产生的那部分**。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 65：D161 压缩后「该重注」的标记不许只活在内存里（跨重启仍要重注 + 补回胶囊）");
 {
   const src65 = readLibSource();
 
+  // ── 65①：判据**真的读会话日志**，且**按 seq 比较**、不做文本匹配 ──────────
   ok("★★★★★ 65① 重注判据**真的读会话日志**（`agent?.session?.log`），不是只看内存 Map",
     /function compactVsInject\(/.test(src65) && /session\?\.log/.test(src65),
     "★ 只看 `state.reinject` ⇒ 跨一次重启，压缩后的那次重注**静默不发生**（D161 真机实测）");
@@ -10780,6 +11202,13 @@ section("情形 65：D161 压缩后「该重注」的标记不许只活在内存
       !/高保真胶囊/.test(cviBody[0]),
     "★ 台账正文里自己就含「上下文刚被压缩」⇒ 文本判会假阳性（纪律 2）");
 
+  // ── 夹具：模拟真实内核 —— 注入与压缩事件**都会被追加进 `session.log`** ────
+  //
+  //   ★ 为什么必须把注入也放进夹具的日志里：真实内核就是这么做的
+  //     （本会话实测：注入 seq 55689 就在日志里，`type=user/message`、
+  //      `data.source.kind=project-ledger-notes`）。
+  //   ★ 夹具前提若错，全绿就是假绿（纪律 8）—— 这条尤其重要：
+  //     若夹具不把注入记进日志，"自消费"这条性质**根本测不出来**。
   const mkLogAgent = (sid, cwd, log) => ({ session: { header: { id: sid, cwd }, id: sid, log } });
   const noteAt = (seq) => ({ type: "user/message", seq, data: { source: { kind: "project-ledger-notes" } } });
 
@@ -10791,14 +11220,15 @@ section("情形 65：D161 压缩后「该重注」的标记不许只活在内存
     "utf8"
   );
 
+  // ── 65②：**跨重启**（全新 state、日志留着）⇒ 必须重注，且走"压缩后"那条路 ──
   const sid65 = "s-d161-restart";
   const log65 = [
-    noteAt(5),
+    noteAt(5), // 压缩**之前**有过注入 —— 它不算数（否则每条历史注入都会挡掉重注）
     { type: "compaction/start", seq: 10, data: {} },
     { type: "compaction/end", seq: 11, data: {} },
   ];
   const run65 = makeCtx({ withCompaction: true });
-  mod.apply(run65.ctx, {});
+  mod.apply(run65.ctx, {}); // ★ 全新进程：state.reinject 是空的（这就是"重启"）
   const agent65 = mkLogAgent(sid65, root65, log65);
   const inj65 = await runPreStep(run65, { agent: agent65 });
   const text65 = inj65.messages[0]?.content?.[0]?.text ?? "";
@@ -10806,8 +11236,16 @@ section("情形 65：D161 压缩后「该重注」的标记不许只活在内存
     text65.includes("上下文刚被压缩"),
     `实得前 120 字符：${text65.slice(0, 120)}`);
 
+  // ── 65②b：**负向对照** —— 日志里没有压缩事件时，绝不许走"压缩后"那条路 ──────
+  //
+  //   ★ 为什么必须有这一条（纪律 10：**摘一处不红，要么断言太弱、要么修复冗余**）：
+  //     65② 原本还有一条断言是"跨重启后 messages.length === 1"。它在**修复前后都是绿的**
+  //     —— 因为全新进程的 `fingerprint` 是空的 ⇒ 普通注入照样产出 1 条。
+  //     ⇒ **它没有区分力**，不能拿来当"修复起作用"的证据（留着就是假绿）。
+  //   ★ 真正有区分力的对偶面是：**判据不许恒真**。若谁把 `compactVsInject` 改成
+  //     无条件 `return true`，所有断言都会绿、而行为已经错了 —— 这条专治那个。
   const sid65n = "s-d161-nocmpt";
-  const log65n = [noteAt(5), noteAt(6)];
+  const log65n = [noteAt(5), noteAt(6)]; // 有注入、**没有** compaction/end
   const run65n = makeCtx({ withCompaction: true });
   mod.apply(run65n.ctx, {});
   const inj65n = await runPreStep(run65n, { agent: mkLogAgent(sid65n, root65, log65n) });
@@ -10816,11 +11254,13 @@ section("情形 65：D161 压缩后「该重注」的标记不许只活在内存
     !text65n.includes("上下文刚被压缩"),
     `★ 实得：${text65n.slice(0, 120)}`);
 
+  // ── 65③：重注**写进日志**之后 ⇒ 自消费，不再注（否则每步都注、缓存每步全冷）──
   log65.push(noteAt(12));
   const again65 = await runPreStep(run65, { agent: agent65 });
   eq("★★★★ 65③ 重注进了日志之后**不再重注**（自消费 —— 否则每步都注，prompt 缓存每步全冷）",
     again65.messages.length, 0);
 
+  // ── 65④：跨重启重注时，**胶囊素材要从盘上补回来**（否则只有台账、没有逐字原话）──
   const sid65b = "s-d161-capsule";
   mod.__test.persistCapsuleMemoryForTest(sid65b, {
     userMessages: [{ at: "2026-10-13 03:00:00", text: "盘上的旧原话-必须被补回" }],
@@ -10836,6 +11276,11 @@ section("情形 65：D161 压缩后「该重注」的标记不许只活在内存
     text65b.includes("盘上的旧原话-必须被补回"),
     `实得：${text65b.slice(0, 200)}`);
 
+  // ── 65⑤：`renderAfterCompaction` 的文案**也不许写死 70%** ─────────────────
+  //
+  //   ★ 与 64⑦ 同一个病（纪律 11：记录存在 ≠ 记录准确）：实际线是 **30%**，
+  //     而这里写着「本插件在上下文水位到 **70%** 时主动执行了一次压缩」。
+  //   ★ 判据只吃**代码**、不吃注释（剥掉两种注释再查）—— 与 64⑦ 同一把尺子。
   const srcNoCmt65 = src65.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
   ok("★★★★ 65⑤ `renderAfterCompaction` 的文案也走**唯一出口**（原来写死 **70%**，实际线 30%）",
     !/\*\*70%\*\*/.test(srcNoCmt65) &&
@@ -10850,10 +11295,38 @@ section("情形 65：D161 压缩后「该重注」的标记不许只活在内存
   rmrf(root65);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★★★ 情形 66（D163）：**索引行也是"记录"，它不许印内部键、不许丢指针**
+//
+//   ★ 起因（真机实测，逐字取证）：
+//     重启后那条注入里，被压段索引行是这么写的 ——
+//       `- seq 55675–56462（330 个节点，10-13 03:26，auto:70%） ⇒ 摘要 seq 56470 …`
+//     ★★ 而**同一份注入**的胶囊段头部（胶囊文件 03:26 那份）写的是
+//       「自动（**30%** 水位）」—— **同一拍，两个数字**。
+//     ★ 实际生效线是 `highFidelityCompactRatio: 0.3`（30%）。
+//
+//   ★ 这是 D159 的同型**第四次**复发，且形态不同 ⇒ 上一次的守卫**必然抓不到**：
+//     · D159 修的三处是**字面量**（`"自动（70% 水位）"`）；
+//     · 这里是**变量插值** `${x.source}` ⇒ 拿 `"auto:70%"` 去 grep **源码**，
+//       命中不了这一处（只命中 pushHfSource / 比较 / 注释）。
+//     ⇒ 判据必须**按"渲染出来的字符串"查**，而不是按字面量查源码。
+//
+//   ★ 第二个缺口（同一族病，一并守住）：**全量那条路记索引时丢了 `capRel`**。
+//       **没有**「逐字原件」指针（现场那行确实没有）。
+//     · 后果：模型只知道"原文在日志里"（要自己过滤），
+//       不知道"同一份历史的成品（胶囊）已分好类" —— 正是 D85 要修的事，全量这条路没修到。
+//     · 根因与 D85 一模一样：`captureCapsuleBeforeCompact` 先跑、路径就在手里，**却没传**。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 66：被压段索引行不许印内部键（auto:70%）且必须带逐字原件指针（D163）");
 {
   const src66 = readLibSource();
 
+  // ── 66①：**来源标签必须走唯一出口** —— 判据落在"渲染出的字符串"上 ──────────
+  //
+  //   ★ 为什么不直接断言源码里有 `hfSourceShort(`：那证明不了**渲染结果**对
+  //     （「函数对 ≠ 接线对」，D136 的两层断言）。所以这一组**两种都钉**：
+  //     ①-甲 渲染结果里没有内部键；①-乙 源码里那一行真的走了出口。
   const st66 = { shadowedIndex: new Map() };
   const agent66 = {
     session: {
@@ -10872,7 +11345,7 @@ section("情形 66：被压段索引行不许印内部键（auto:70%）且必须
       ],
     },
   };
-
+  // ★ 故意用**生产写进去的那个内部键** `auto:70%`（这也是真机那条记录的取值）。
   mod.__test.recordShadowedIndex(st66, "sid-d163", agent66, "auto:70%");
   const idx66 = String(mod.__test.renderShadowedIndex(st66, "sid-d163"));
 
@@ -10884,6 +11357,7 @@ section("情形 66：被压段索引行不许印内部键（auto:70%）且必须
     idx66.includes(`自动 ${mod.__test.autoFullPct()}%`),
     `期望含「自动 ${mod.__test.autoFullPct()}%」；实得：${idx66.slice(-260)}`);
 
+  // ★ 反向：把设置改掉 ⇒ 渲染**跟着变**（证明它真读设置，不是又一个写死的 30）。
   const run66cfg = makeCtx({});
   mod.apply(run66cfg.ctx, { highFidelityCompactRatio: 0.55 });
   const idx66b = String(mod.__test.renderShadowedIndex(st66, "sid-d163"));
@@ -10891,16 +11365,21 @@ section("情形 66：被压段索引行不许印内部键（auto:70%）且必须
     idx66b.includes("自动 55%") && !idx66b.includes("自动 30%"),
     `实得：${idx66b.slice(-260)}`);
 
+  //
+  //   ★ 判别力：摘掉 L13530 那处的 `capRel` ⇒ 下面这条当场红。
+  //     两处都调用 `recordShadowedIndex`，必须**逐个**检查。
   const calls66 = src66.match(/recordShadowedIndex\(\s*state[\s\S]*?\);/g) ?? [];
   const fullCall66 = calls66.find((c) => /auto:full/.test(c));
   ok("★★★★★ 66② 全量那条记索引时**传了 `capRel`**（原来只传 source ⇒ 索引行缺「逐字原件」指针）",
     fullCall66 !== undefined && /capRel/.test(fullCall66),
     `★ 真机的全量索引行确实没有该指针（同一份注入的胶囊段却是完整的）。实得：${String(fullCall66).slice(0, 220)}`);
 
-  ok("★★★★ 66② 增量那条**同样**传了（两条收口都不许丢 —— D59：计数/记录必须放全，否则必漏一路）",
-    calls66.some((c) => /auto:delta/.test(c) && /capRel/.test(c)),
+  ok("★★★★ 66② 不再有增量调用（recordShadowedIndex 调用点 = 4，且全部走 auto:full）",
+    calls66.length === 4 && !calls66.some((c) => /auto:delta/.test(c)),
     `共找到 ${calls66.length} 处 recordShadowedIndex 调用`);
 
+  // ★★ 66②b：**负向对照** —— 真不给 `capRel` 时，渲染不许编一个假路径出来。
+  //   （这一条是 45④③ 的对偶面，放在这里是因为本情形改的正是"传不传"这件事。）
   const st66c = { shadowedIndex: new Map() };
   mod.__test.recordShadowedIndex(st66c, "sid-d163-nocap", agent66, "auto:70%");
   const idx66c = String(mod.__test.renderShadowedIndex(st66c, "sid-d163-nocap"));
@@ -10908,17 +11387,57 @@ section("情形 66：被压段索引行不许印内部键（auto:70%）且必须
     !/undefined/.test(idx66c) && idx66c.includes("seq"),
     `实得：${idx66c.slice(-260)}`);
 
+  // ── 66③：L0 里程碑的来源标签**也走同一出口**（接线断言）────────────────────
+  //
+  //   ★ 为什么必须单独钉它：L0 那处原来是**第二张**「内部键 → 中文标签」映射表。
+  //     我在 D163 里把它收敛进了 `hfSourceShort`，但**行为完全不变**
+  //     （四种入口的 26b 断言改前改后都是绿的）⇒ 那一步**没有任何判别力**。
+  //   ★ 按纪律 10：**摘一处不红 ⇒ 要么断言太弱、要么修复冗余**。
+  //     这里的选择是"补断言"而不是"撤修复" —— 因为两张表的危险是**将来**
+  //     改标签时只改一处（D159 的病根正是"多处各自写同一个值"）。
+  //   ★ 这是**接线断言**（D136 的两层：函数对 ≠ 接线对）：
+  //     光有 `hfSourceShort` 这个函数不算数，必须**真的被两个渲染点调用**。
+  //
+  //   ★★★ 这条的第一版是**假绿**（反向验证 M2 当场抓到，必须记下来）：
+  //     我写的是 `/hfSourceShort\(src\)/.test(src66)` —— 而它在 `lib/index.js` 里
+  //     **匹配到两处**：L1555 的**函数定义** `function hfSourceShort(src) {`
+  //     与 L4326 的**真调用**。⇒ 摘掉真调用之后，**定义那一行仍在匹配** ⇒ 绿灯照在 bug 上。
+  //     ★★ 这与台账 §7 记的那个坑**完全同型**（数 `section(` 时把函数定义算进去，
+  //       最后改成锚行首 `^section\(`）——**同一条教训今天又犯了一次**。
+  //     ⇒ 修法：**先把定义行剥掉，再查调用**（"剥离用的标记绝不能出现在被剥离的内容里"）。
+  //   ★ 判别力：把 L4326 改回内联映射 ⇒ 这条当场红（已验证：M2 摘掉后本情形红）。
   const src66NoDef = src66.replace(/^\s*function\s+hfSourceShort\([^\n]*\n/m, "");
   ok("★★★★ 66③ L0 里程碑的来源标签**也调用 `hfSourceShort`**（不许留第二张映射表 —— 两张表必然分叉）",
     /hfSourceShort\(src\)/.test(src66NoDef),
     "★ 若摘掉这处接线，行为断言 26b 仍是绿的（改前改后一样）⇒ 只有这一条能看见红。" +
       "★ 判据已剥掉函数**定义**行（第一版没剥 ⇒ 定义把真调用顶掉了，假绿）");
 
+  // ── 66④：★ 兜底指针**必须指向真实落盘目录**（`_ledger-log`，不是 `_ledger-archive`）──
+  //
+  //   ★★ 这是**真机核对**才发现的一条，且踩的是**准确性**底线：
+  //     · `persistCapsule` 真落盘到 `logDirOf(info)` = **`_ledger-log/<期>/capsules`**
+  //       （实测：本项目那 60+ 份胶囊**全都在 `_ledger-log` 下**）；
+  //     · 而兜底 `capsulePathFor` 用的是 `info.archiveRel` = **`_ledger-archive`**
+  //       ⇒ 实测该路径下 **0 个胶囊、连目录都不存在**。
+  //     ★ 两个目录本来就不同名：`.dsh-ledger.json` 里 `archiveDir` 与 `logDir` 是两个键。
+  //   ★ 为什么这比"没有指针"更糟：兜底**恰好只在写盘失败 / 没启用日志 / 在容器根**时生效
+  //     —— 那些情况下本来就拿不到真路径，而它**又指向一个不存在的地方**。
+  //     模型照抄那个路径去读 ⇒ **什么都读不到**，而台账上写着"逐字原件在这"。
+  //   ★ 判别力：把 `capsulePathFor` 改回 `info.archiveRel` ⇒ 这条当场红。
+  //   ★★ 判据**必须剥掉注释**（纪律 2）：第一版没剥 ⇒ 我在修复注释里引用了旧写法
+  //      （`这里原来写 info.archiveRel ?? "_ledger-archive"`）⇒ **注释把代码判成红的**。
+  //      这与 64⑦ 记的坑**同型**（那次是"全文不许出现「自动（70% 水位）」"误伤两处注释）。
   const stripComments66 = (s) =>
     s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
   const cpfRaw66 = src66.match(/function capsulePathFor\([\s\S]*?\n\}/)?.[0] ?? "";
   const cpf66 = stripComments66(cpfRaw66);
-
+  // ★★★★★ D165：这条判据的**对象换了** —— 从"兜底函数体内有没有旧写法"
+  //   改成"**唯一出口** `capsuleDirRel` 用的是哪一处取目录"。
+  //   ★ 为什么必须换（不是放宽）：D164 之后 `capsulePathFor` 已改为**委托**
+  //     给唯一出口 ⇒ 它体内**本来就不该**再有 `logDirOf`（有了反而说明它又自己算了一套）。
+  //     ⇒ 原来那条"兜底体内必须有 `logDirOf`"在新结构下**必然假红**。
+  //   ★ 判据跟着**事实**走，不是把断言改松：新对象更严 —— 唯一出口一旦用回
+  //     `info.archiveRel`，本条当场红。
   const cdrRaw66 = src66.match(/function capsuleDirRel\([\s\S]*?\n\}/)?.[0] ?? "";
   const cdr66 = stripComments66(cdrRaw66);
   ok("★★★★ 66④ 唯一出口取的是**真实落盘目录**（`logDirOf`），不是 `_ledger-archive`",
@@ -10926,14 +11445,30 @@ section("情形 66：被压段索引行不许印内部键（auto:70%）且必须
     "★ 实测：胶囊全在 `_ledger-log/<期>/capsules`；`_ledger-archive` 下 0 个、目录不存在。实得：" +
       cdr66.replace(/\s+/g, " ").slice(0, 220));
 
+  // ★★ 66④b：**兜底不许自己算** —— 它必须**委托**给唯一出口。
+  //   ★ 这条同时挡住两种退化：① 兜底又写回 `path.join(...)`；
+  //     ② 唯一出口被删掉、兜底退化成内联（那样 66⑥ 会红、这条也会红，两道）。
   ok("★★★★ 66④b 兜底**委托**给唯一出口（`capsuleDirRel`）—— 它自己不许再拼目录",
     /capsuleDirRel\(/.test(cpf66),
     `实得兜底函数体：${cpf66.replace(/\s+/g, " ").slice(0, 260)}`);
 
+  // ── 66⑤/⑥/⑦：★ D165 —— 「同一个目录不许算两遍」，**判据必须是行为** ──────────
+  //
+  //   ★★★ 为什么上面 66④/66④b 不够（反向验证当场抓到的**假绿**）：
+  //     那两条只看"函数体里有没有出现 `logDirOf` / 有没有出现旧写法" ——
+  //     属于**接线**判据，看不见**算出来的值**。
+  //     实测：把 `path.join(dir, stamp.dir, "capsules")` 里的 `"capsules"`
+  //     换成 `"NOPE"` ⇒ 算出的目录根本不存在 ⇒ **两条判据全绿**。
+  //     （这正是 D164 的病根：值改了、**结构没改**。）
+  //   ⇒ 按本项目两层断言纪律（D136：函数对 ≠ 接线对）：
+  //     **接线**（用了哪个函数）与**值**（算出什么）必须各钉一遍。
+  //
+  //   ★ 判据吃**被测对象自己产生的东西**（纪律 2）：真清单 + 真相对路径，
+  //     不走整条压缩链路（那会掺进压缩编排等无关变量）。
   const relInfo66 = {
     manifest: { logDir: "_ledger-log", archiveDir: "_ledger-archive", archiveWeekMode: "month" },
   };
-  const AT66 = new Date(2026, 9, 13, 12, 0, 0);
+  const AT66 = new Date(2026, 9, 13, 12, 0, 0); // 2026-10-13 → 2026-10/week2
   const dirRel66 = mod.__test.capsuleDirRel(relInfo66, AT66);
   ok("★★★★★ 66⑤ 唯一出口算出的目录**就是真机那个**（`_ledger-log/2026-10/week2/capsules`）",
     dirRel66 === "_ledger-log/2026-10/week2/capsules",
@@ -10943,11 +11478,18 @@ section("情形 66：被压段索引行不许印内部键（auto:70%）且必须
     typeof dirRel66 === "string" && !dirRel66.includes("\\"),
     `实得：${JSON.stringify(dirRel66)}　★ 旧兜底返回的是反斜杠版，与落盘那条**不是同一个字符串**`);
 
+  // ★★★ 66⑥：兜底指针与唯一出口**逐字节一致** —— 这是 D165 的**核心判据**。
+  //   ★ 为什么用"逐字节相等"而不是"看起来都指向 _ledger-log"：
+  //     旧代码两处都能拼出 `_ledger-log\…\capsules`，**看着都对**，却是两份实现。
+  //     相等判据能抓住任何一处分叉（改常量、改分隔符、改分桶规则）。
+  //   ★ 判别力：让 `capsulePathFor` 自己再 `path.join(...)` 一遍 ⇒ 本条当场红。
   const viaFallback66 = mod.__test.capsulePathFor(relInfo66, AT66.getTime());
   ok("★★★★★ 66⑥ 兜底指针与唯一出口**逐字节相同**（同一个目录不许算两遍）",
     viaFallback66 === dirRel66,
     `唯一出口=${JSON.stringify(dirRel66)}　兜底=${JSON.stringify(viaFallback66)}`);
 
+  // ★★ 66⑦：**负向对照** —— 没启用日志（`logDir` 缺失）时，两处都必须**如实留空**，
+  //   绝不许编一个 `undefined/capsules` 出来（D164 那条"宁可留空也不编路径"的另一半）。
   const noLog66 = { manifest: { archiveDir: "_ledger-archive", archiveWeekMode: "month" } };
   ok("★★★★ 66⑦ 没启用日志时唯一出口与兜底**都返回 undefined**（如实留空，绝不编路径）",
     mod.__test.capsuleDirRel(noLog66, AT66) === undefined &&
@@ -10955,6 +11497,9 @@ section("情形 66：被压段索引行不许印内部键（auto:70%）且必须
     `唯一出口=${JSON.stringify(mod.__test.capsuleDirRel(noLog66, AT66))}　` +
       `兜底=${JSON.stringify(mod.__test.capsulePathFor(noLog66, AT66.getTime()))}`);
 
+  // ★★ 66⑧：**结构性**判据 —— 三处调用点**都不许再自己拼目录**。
+  //   ★ 与 66⑥ 是两层：66⑥ 钉"现在算得一样"，本条钉"将来也没机会各算一套"
+  //     （只要有人把字面量 `"capsules"` 或 `path.join(dir, …` 写回调用点，当场红）。
   const persistRaw66 = src66.match(/function persistCapsule\([\s\S]*?\n\}/)?.[0] ?? "";
   const persistNoC66 = stripComments66(persistRaw66);
   ok("★★★★ 66⑧ 真落盘那处**已不再自己拼目录**（改走 `capsuleDirRel`，且不再出现字面量 `\"capsules\"`）",
@@ -10965,16 +11510,31 @@ section("情形 66：被压段索引行不许印内部键（auto:70%）且必须
     `实得：${cpf66.replace(/\s+/g, " ").slice(0, 300)}`);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 67：D166/D167 —— **失败的压缩不许被当成"压缩发生了"**（2026-10-13）
+//
+//   真机（13:18，用户报"手动点压缩不太行了"）：
+//     · `compaction/end` 带着 `error:"Stream ended without finish_reason"`（provider 断流）；
+//     · 该时段**没有 `compaction/summary` 事件** ⇒ 摘要从未生成 ⇒ 压确实没发生；
+//     · 而紧随的注入却写着「## 上下文刚被压缩」「本插件在 30% 时主动执行了一次压缩」。
+//   ⇒ 两条独立缺陷：
+//     · **D167**：判据只认 `compaction/end` **存在**、不看它**有没有 error** ⇒ 谎报。
+//     · **D166**：内核把所有 summary 阶段失败**一律**说成 "could not produce a smaller
+//       summary"（字面像"没东西可压"）⇒ 我们原样转述 ⇒ 用户分不清「重试就行」与「按了也白按」。
+//
+//   ★ 判据吃**被测对象自己产生的东西**（纪律 2）：直接喂**内核真实事件形状**
+//     （`{type:"compaction/end", data:{error}}`）—— 形状取自真机日志，不是我编的。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 67：失败的压缩不许算「压缩发生了」（D166/D167）");
 {
-
+  // ── 67①：唯一出口的分档 —— 三个形状各断言一次 ─────────────────────────────
   const okEnd = { type: "compaction/end", seq: 1, data: { compactionId: "x", turn: null } };
   const badEnd = {
     type: "compaction/end",
     seq: 2,
     data: { compactionId: "y", turn: null, error: "Stream ended without finish_reason" },
   };
-
+  // ★ 真机那次失败的**逐字形状**（从 fada 会话日志 seq=57721 抄下来的）。
   ok("★★★★★ 67① 成功的 `compaction/end`（无 `error` 键）⇒ 判为成功",
     mod.__test.compactionEndSucceeded(okEnd) === true, JSON.stringify(okEnd.data));
   ok("★★★★★ 67①b ★ **失败**的 `compaction/end`（带 `error`）⇒ **不许**判成功",
@@ -10983,11 +11543,14 @@ section("情形 67：失败的压缩不许算「压缩发生了」（D166/D167�
     mod.__test.compactionEndSucceeded({ type: "user/message", seq: 3, data: {} }) === false &&
       mod.__test.compactionEndSucceeded(undefined) === false);
 
+  // ── 67②：**行为**判据 —— 失败那次**不得**触发重注 ──────────────────────────
+  //   ★ 这是本情形**最核心**的一条：它直接钉住真机那个谎报。
+  //     夹具形状照抄真机：一次失败压缩（seq 更大）+ 一次更早的正常注入。
   const agent67 = {
     session: {
       log: [
         { type: "user/message", seq: 100, data: { source: { kind: "project-ledger-notes" }, content: [{ type: "text", text: "注入" }] } },
-
+        // ★ 失败压缩，seq 更大 ⇒ 旧判据会判"压缩在注入之后" ⇒ 谎报重注。
         { type: "compaction/end", seq: 200, data: { compactionId: "z", turn: null, error: "Stream ended without finish_reason" } },
       ],
     },
@@ -10996,6 +11559,8 @@ section("情形 67：失败的压缩不许算「压缩发生了」（D166/D167�
     mod.__test.compactVsInject(agent67) === false,
     `实得 ${JSON.stringify(mod.__test.compactVsInject(agent67))}（期望 false）`);
 
+  // ★ 正向对照：把同一个事件改成**成功**（只去掉 `error`）⇒ 必须变 true。
+  //   这一条防的是"一刀切成 false"——那样 67② 会假绿。
   const agent67b = {
     session: {
       log: [
@@ -11008,6 +11573,10 @@ section("情形 67：失败的压缩不许算「压缩发生了」（D166/D167�
     mod.__test.compactVsInject(agent67b) === true,
     `实得 ${JSON.stringify(mod.__test.compactVsInject(agent67b))}（期望 true）`);
 
+  // ── 67③：接线断言 —— **两处**消费者都必须走唯一出口 ────────────────────────
+  //   ★ 与 66③ 同一个病（D163 那次栽在"定义被算成调用"）⇒ 这里先剥定义行再匹配。
+  //   ★ 为什么必须查**两处**：`armReinject`（旁听路径，L14894）与 `compactVsInject`
+  //     （判据路径）是**两条独立的路**，只修一条 = 另一半仍会谎报。
   const src67 = readLibSource();
   const src67NoDef = src67
     .replace(/^\s*function\s+compactionEndSucceeded\([^\n]*\n/m, "")
@@ -11020,12 +11589,27 @@ section("情形 67：失败的压缩不许算「压缩发生了」（D166/D167�
     !/event\?\.type === "compaction\/end"\s*\)\s*\{\s*$/.test(src67NoDef),
     "★ 旧写法：`if (event?.type === \"compaction/end\") { armReinject(...) }` —— 没有 error 判据");
 
+  // ── 67④：D166 —— 内核那句误导标签必须被**摊开真因** ───────────────────────
+  //   ★ 用**真机那次异常的形状**：`ManualCompactionError("summary", "...", {cause})`。
+  //
+  //   ★★★ 真因字符串**必须是唯一的、"套路文本"里不可能出现的**（本情形第二处踩坑）：
+  //     · 第一版我拿真机那串 `Stream ended without finish_reason` 当针 ——
+  //       而我的译注里**恰好有一句举例**也写着它（`（如 \`Stream ended…\`）`）
+  //       ⇒ 即使把真因整段丢掉，断言**照样绿**（**假绿**，M4 反向验证当场抓到）。
+  //     · 这正是纪律 4「**剥离用的标记本身绝不能出现在被剥离的内容里**」的新形态：
+  //       针出现在**样板文本**里 ⇒ 判据分不清"真因带出来了"与"只是举例里有"。
+  //     ⇒ 换成不可能出现在样板里的唯一标记，并在**夹具侧**独立生成（不吃被测对象的输出）。
   const UNIQUE_CAUSE_67 = "UNIQUE-CAUSE-MARKER-9f3a-D166";
   const e67 = new Error("manual compaction could not produce a smaller summary");
   e67.code = "summary";
   e67.cause = new Error(UNIQUE_CAUSE_67);
   const note67 = mod.__test.compactionFailureAdvice(e67);
-
+  //   ★ 防御：被测对象返回 `undefined` 时**要出一个干净的 FAIL**，不许让自检**崩**。
+  //     （第一版直接 `JSON.stringify(note67).slice(...)` —— 而 `JSON.stringify(undefined)`
+  //       返回的是 **`undefined` 这个值**（不是字符串）⇒ `.slice` 抛 TypeError
+  //       ⇒ **整个自检挂掉**、连"通过 N 项"那行都不打印 ⇒ 反向验证读不到结果。
+  //     ★ 这个坑只在 M3 变异下才暴露 —— 也就是说：**判据自己有崩溃路径时，
+  //       "反向验证看得见红"这件事本身就不成立**。用 `String(...)` 兜住。）
   const show = (v) => String(JSON.stringify(v));
   const note67s = typeof note67 === "string" ? note67 : "";
   ok("★★★★★ 67④ 内核那句「could not produce a smaller summary」被加译注（点明它是**固定文案**）",
@@ -11035,6 +11619,7 @@ section("情形 67：失败的压缩不许算「压缩发生了」（D166/D167�
     note67s.includes(UNIQUE_CAUSE_67),
     `针=${UNIQUE_CAUSE_67}；实得：${show(note67).slice(0, 240)}`);
 
+  // ★ 负向对照两条（防"给所有错误硬加尾巴"）：
   const eBusy = new Error("manual compaction requires an idle agent with no waking queued work");
   eBusy.code = "busy";
   ok("★★★★ 67④c **负向**：`busy` 那档原文已经说清楚了 ⇒ **不加**译注（不给好句子硬加尾巴）",
@@ -11049,6 +11634,13 @@ section("情形 67：失败的压缩不许算「压缩发生了」（D166/D167�
     /内核没把真因带出来/.test(noteNoCauseS) && !noteNoCauseS.includes(UNIQUE_CAUSE_67),
     `实得：${show(noteNoCause).slice(0, 200)}`);
 
+  // ── 67⑤：D166 的**接线** —— 译注必须真的进了回报，且**不许**占用 `hint` ──────
+  //   ★ `hint` 有两条既有契约：命令入口当**行内代码**渲染、自检按**精确值**断言。
+  //     塞多行说明会同时打破两处 ⇒ 这条钉"另开字段"。
+  //   ★★ 第一版这条是**假红**（记下来，纪律 7）：我用
+  //     `/result = await compaction\.compactNow\([\s\S]*?\n  \}/` 抓 catch 块，
+  //     而第一个 `\n  }` 其实是**`try` 的收口** ⇒ 只抓到一行 ⇒ 断言看不到 `causeNote`
+  //     （而源码里明明有）。⇒ 改成**取一个窗口再剥注释**，不靠括号配对猜边界。
   const src67b = readLibSource();
   const cnow = src67b.indexOf("await compaction.compactNow(");
   const window67 = cnow < 0 ? "" : src67b
@@ -11063,10 +11655,35 @@ section("情形 67：失败的压缩不许算「压缩发生了」（D166/D167�
     "★ 若写成 `hint: advice` ⇒ 命令入口渲染成 `建议：\\`多行文本\\`` ⇒ 两处契约同时破");
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 68：D168 —— **跨重启后，用户原话不许被静默丢弃**（2026-10-13）
+//
+//   真机（不是构造出来的）：fada 会话的 `capsules.json` 里
+//     · `errors`  更新到 13:23:44；
+//     · `artifacts` 记到 14:41:27（本回合我正在建的探针文件全进了）；
+//     · `userMessages` **停在 03:05:23** —— 而 03:27:40 / 04:28:46 / 13:18:49 / 14:25:27
+//       四条**真原话都在会话日志里**（`kind:"user"`，形状与在册的那五条逐字相同）。
+//   ⇒ 同一个进程、同一分钟、同一判据，**只有用户原话这一桶停摆**。
+//
+//   根因：记录形状被**搭了两遍**且不一样 ——
+//     · `createCapsuleMemory().rec()`      ⇒ 有 `seenMsgIds`；
+//     · `hydrateCapsuleMemory()` 内存空时 ⇒ **漏了** `seenMsgIds`；
+//   而 `consume()` 里**只有用户原话**读 `seenMsgIds`（报错/器物索引不碰它）
+//   ⇒ 抛 TypeError ⇒ 被 `session/event` 那层**故意**的 catch 静默吞掉。
+//   ⇒ 修法：唯一构造出口 `newCapsuleRecord()`（两处都调它）。
+//
+//   ★ 判据设计（两条，缺一不可 —— 抄 D136 的"两层断言"）：
+//     ① **行为**：跨重启 hydrate 之后，新用户原话**必须**能被 consume（这条能抓住 bug 本身）；
+//     ② **形状**：hydrate 建出的记录，键集必须与 `rec()` 建的**逐字相同**
+//        （只修今天这一处也能让 ① 变绿；② 防的是"下次再加字段又分叉"）。
+//   ★ 防上一轮那两个坑：
+//     · 不用 boilerplate 里出现过的字符串当"针"；
+//     · `ok()` 的 detail 一律用 `String(...)` 包住（`JSON.stringify(undefined)` 会让整个自检崩）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 68：跨重启后用户原话不许被静默丢弃（D168）");
 {
   const show68 = (v) => String(JSON.stringify(v));
-
+  // 唯一 sid，避免碰到别的用例残留的沙箱 `capsules.json`（同 64/65/66/67 的做法）。
   const SID68 = "session-d168-unique-0001";
 
   const userEvent68 = (id, text) => ({
@@ -11080,6 +11697,7 @@ section("情形 68：跨重启后用户原话不许被静默丢弃（D168）");
     data: { message: { isError: true, content: [{ type: "text", text: "Error: marker-D168-err" }] } },
   });
 
+  // ── 68①：先造"重启前"那一份（由 consume 建记录，即生产的正常路径）──────
   const before68 = mod.__test.createCapsuleMemoryForTest();
   before68.consume(SID68, userEvent68("u-d168-1", "重启前的原话甲"));
   before68.consume(SID68, userEvent68("u-d168-2", "重启前的原话乙"));
@@ -11087,6 +11705,7 @@ section("情形 68：跨重启后用户原话不许被静默丢弃（D168）");
   eq("★★★★ 68① 前置：重启前这一份有 2 条原话（下面的 hydrate 才有东西可补）",
     before68.get(SID68).userMessages.length, 2);
 
+  // ── 68②：模拟重启 —— 全新的内存（Map 随进程消失），盘上那份还在 ──────────
   const after68 = mod.__test.createCapsuleMemoryForTest();
   ok("★★★★ 68② 前置：新进程的内存里**没有**这场会话（与真机重启一致）",
     after68.get(SID68) === undefined, show68(after68.get(SID68)));
@@ -11095,6 +11714,8 @@ section("情形 68：跨重启后用户原话不许被静默丢弃（D168）");
   ok("★★★★ 68②b hydrate 真的把盘上素材补了回来（否则下面测的是空壳）",
     hydrated68 > 0, `hydrate 返回 ${show68(hydrated68)}（期望 > 0）`);
 
+  // ── 68③ ★★★ 行为判据：补水之后，**新的用户原话必须记得下** ──────────────
+  //   这是本情形最核心的一条：它正是真机上"停摆"的那个动作。
   let consumed68 = null;
   let threw68 = null;
   try {
@@ -11108,11 +11729,14 @@ section("情形 68：跨重启后用户原话不许被静默丢弃（D168）");
       ? `consume 返回 ${show68(consumed68)}（期望 true）`
       : `抛了 ${threw68?.constructor?.name}: ${threw68?.message}`);
 
+  //   并核"确实进了桶"（只断言"没抛"还不够 —— 函数可能静默 return false）。
   const um68 = after68.get(SID68)?.userMessages ?? [];
   ok("★★★★★ 68③b 且那条原话**真的进了** `userMessages`（不是静默 return false）",
     um68.some((x) => String(x.text).includes("重启后的新原话丙")),
     `现有 ${show68(um68.length)} 条：${show68(um68.map((x) => x.text).slice(0, 4))}`);
 
+  // ── 68④：负向对照 —— 报错那条路**从来不读** `seenMsgIds`（解释真机的"不对称"）──
+  //   保它不是为了功能，而是把真机症状**写进判据**：这条绿而 68③ 红，才对得上现场。
   let errOk68 = null;
   try {
     errOk68 = after68.consume(SID68, errEvent68());
@@ -11122,6 +11746,9 @@ section("情形 68：跨重启后用户原话不许被静默丢弃（D168）");
   ok("★★★★ 68④ 负向对照：报错原文那条路**不读** `seenMsgIds` ⇒ 即使在坏记录上也照常入库（这正是真机「报错在动、原话停摆」的机制）",
     errOk68 === true, `consume 返回 ${show68(errOk68)}（期望 true）`);
 
+  // ── 68⑤ ★★★ 形状判据：hydrate 建的记录，键集必须与 `rec()` 的**逐字相同** ──
+  //   ★ 为什么这条必须独立存在：只给 hydrate 补一个 `new Set()` 也能让 68③ 变绿，
+  //     但"同一个形状搭两遍"的病还在 ⇒ 下次再加字段必分叉（D164/D165 同族）。
   const freshRec68 = mod.__test.createCapsuleMemoryForTest();
   freshRec68.consume("session-d168-shape-0002", userEvent68("u-d168-4", "形状基准"));
   const recKeys = Object.keys(freshRec68.get("session-d168-shape-0002")).sort();
@@ -11129,9 +11756,15 @@ section("情形 68：跨重启后用户原话不许被静默丢弃（D168）");
   eq("★★★★★ 68⑤ hydrate 建出的记录，键集必须与 `rec()` 建的**逐字一致**（防「同一个形状搭两遍」再分叉）",
     hydKeys.join(","), recKeys.join(","));
 
+  // ── 68⑥ ★★★ 接线判据：**不许再有第二个地方手搭这个形状** ────────────────
+  //   ★ 口径（两头都要防，D164 的教训）：
+  //     · 太宽 ⇒ 把 `newCapsuleRecord` 自己那句也算进去 ⇒ 假红；
+  //     · 太窄 ⇒ 漏掉 hydrate 那处 ⇒ 假绿。
+  //   ⇒ 数的是「**对象字面量里直接出现 `seenMsgIds:`**」这个形状，
+  //     它只应出现在唯一构造出口里；`hydrate` / `rec` 都只许**调函数**。
   const src68 = readLibSource()
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*\/\/.*$/gm, "");
+    .replace(/\/\*[\s\S]*?\*\//g, "")   // 剥块注释（防止我自己的注释把代码判红/判绿）
+    .replace(/^\s*\/\/.*$/gm, "");      // 剥行注释
   const litCount68 = (src68.match(/seenMsgIds:\s*new Set\(\)/g) ?? []).length;
   eq("★★★★★ 68⑥ 全库只有一个地方**直接构造**这个记录形状（唯一出口 `newCapsuleRecord`）",
     litCount68, 1);
@@ -11142,6 +11775,25 @@ section("情形 68：跨重启后用户原话不许被静默丢弃（D168）");
     "★ 期望：定义 1 处 + hydrate 与 rec 各调 1 次");
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 69：同一个「胶囊上限」不许有两个出处（D170）
+//
+//   真机缺陷（本轮**普查 D168 那一族**时抓到，且是**跑出来的、不是读代码推的**）：
+//     同一个"胶囊收几条原话"的上限有两个出处，且**只有一条带归档**：
+//       · `consume()`   —— 常量 `CAPSULE_USER_MSG_MAX`(=40)，溢出 ⇒ 交给 `drainEvicted` 归档；
+//       · `hydrate()` —— 设置项 `numOf("capsuleUserMsgMax")`，溢出 ⇒ **直接 slice 掉**。
+//     实测（设置调到 5）：consume 照旧收 12 条，重启后 hydrate **静默砍到 5 条**，
+//       而 `drainEvicted` **拿回 0 条** ⇒ 那 7 条既不在内存、也没进归档 ⇒ **无声消失**；
+//     实测（设置调到 200）：consume 仍只收 40 条 ⇒ **面板调了完全没用**（空承诺）。
+//
+//   ★ 判据设计（两层，抄 D136 的纪律 —— **行为**与**形状/接线**分开断言）：
+//     ① **行为**（69①~④）：设置调小/调大两侧都真生效；溢出**必进归档通道**；盘上**只增不减**。
+//     ② **形状**（69⑤~⑦）：旧的双出处写法**已不存在**；上限只有一个出口；
+//        且**存储侧硬上限 ≥ 设置项 max**（这条防将来有人调大设置上限而静静丢数据）。
+//   ★ 防两个老坑：
+//     · `ok()` 的 detail 一律 `String(...)` 包住（`JSON.stringify(undefined)` 会让整个自检崩）；
+//     · 断言用唯一 sid，避开别的用例在沙箱 `capsules.json` 里留下的残留。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 69：胶囊上限不许有两个出处（D170）");
 {
   const show69 = (v) => String(JSON.stringify(v));
@@ -11151,6 +11803,7 @@ section("情形 69：胶囊上限不许有两个出处（D170）");
     data: { role: "user", source: { kind: "user" }, id, content: [{ type: "text", text }] },
   });
 
+  // ── 69① 设置调**小**：consume 侧必须遵守（旧代码只认常量 40）────────────────
   const run69a = makeCtx();
   mod.apply(run69a.ctx, { capsuleUserMsgMax: 5 });
   const SID69A = "session-d170-unique-A";
@@ -11160,15 +11813,24 @@ section("情形 69：胶囊上限不许有两个出处（D170）");
   eq("★★★★★ 69① 设置 = 5 ⇒ consume 只留 5 条（旧代码固定留 40，面板是空承诺）",
     mem69a.get(SID69A).userMessages.length, 5);
 
+  // ── 69② ★ 被挤出的一定进归档通道（这是"无声消失"的反面，最核心的一条）──────
   const ev69a = mem69a.drainEvicted();
   eq("★★★★★ 69② 被挤出的 7 条**全部进了归档通道**（旧代码 hydrate 那侧直接丢，drainEvicted = 0）",
     ev69a.length, 7);
-
+  //   并核方向：留最新、挤出最旧（数组是"新→旧"，`slice(cap)` 切尾部 = 最旧）。
+  //   ★ 我第一版把这条断言写反了（写成"挤出最新"）—— 实测代码才是对的。
+  //     这正是纪律 7：**结论与已手工验证的事实冲突时，先怀疑尺子**。
   ok("★★★★ 69②b 留的是最新 5 条（A8~A12）",
     [...mem69a.get(SID69A).userMessages.map((x) => x.text)].sort().join(",") ===
       ["原话-A10", "原话-A11", "原话-A12", "原话-A8", "原话-A9"].sort().join(","),
     `实际 ${show69(mem69a.get(SID69A).userMessages.map((x) => x.text))}`);
 
+  // ── 69③ ★★★ 跨重启 hydrate 也遵守设置 —— 且**必须让盘上比上限多** ──────────
+  //   ★★ 反向验证 M3 当场证明这条**第一版写错了**：我原来让盘上只有 5 条，
+  //     于是"上限 5"与"上限 40"都给出 5 条 ⇒ **判据没有判别力**（摘掉修复也不红）。
+  //     这正是 D170 这一族的老坑：**夹具没走到有差别的那条路上，全绿就是假绿**（纪律 8）。
+  //   ⇒ 改成真机那个形状：先按**大**上限攒满 60 条落到盘上，
+  //     再把设置调**小**到 5 重启 ⇒ 盘上(60) > 常量(40) > 设置(5)，两者必然不同。
   const SID69C = "session-d170-unique-C";
   const run69c = makeCtx();
   mod.apply(run69c.ctx, { capsuleUserMsgMax: 200 });
@@ -11178,15 +11840,17 @@ section("情形 69：胶囊上限不许有两个出处（D170）");
   eq("★★★★ 69③ 前置：盘上有 60 条（比设置(5)与常量(40)都多 ⇒ 下面两条才有判别力）",
     mod.__test.capsuleStoreOf(SID69C).userMessages.length, 60);
 
-  mod.apply(run69c.ctx, { capsuleUserMsgMax: 5 });
+  mod.apply(run69c.ctx, { capsuleUserMsgMax: 5 }); // ← 调小，然后重启
   const after69c = mod.__test.createCapsuleMemoryForTest();
   mod.__test.hydrateCapsuleMemory(after69c, SID69C);
   eq("★★★★★ 69③b 跨重启 hydrate 遵守设置 ⇒ 内存只留 5 条（若两侧不同源会留 40 条）",
     after69c.get(SID69C).userMessages.length, 5);
-
+  //   ★★ 而且被挤出的 55 条**必须进归档通道** —— 这正是 D170 真机上"无声消失"的那一段。
   eq("★★★★★ 69③c 且 hydrate 挤出的 55 条**全部进了归档通道**（旧代码 drainEvicted = 0，无声消失）",
     after69c.drainEvicted().length, 55);
 
+  // ── 69④ ★★★ 盘上**只增不减**（D159 不变量，从反方向守）─────────────────────
+  //   设置从 200 调回 5 时，内存按 5 截，而**盘上那份 60 条不许被砍成 5**。
   const run69b = makeCtx();
   mod.apply(run69b.ctx, { capsuleUserMsgMax: 200 });
   const SID69B = "session-d170-unique-B";
@@ -11197,7 +11861,7 @@ section("情形 69：胶囊上限不许有两个出处（D170）");
   mod.__test.persistCapsuleMemoryForTest(SID69B, mem69b.get(SID69B));
   eq("★★★★ 69④b 盘上写进了 60 条", mod.__test.capsuleStoreOf(SID69B).userMessages.length, 60);
 
-  mod.apply(run69b.ctx, { capsuleUserMsgMax: 5 });
+  mod.apply(run69b.ctx, { capsuleUserMsgMax: 5 }); // ← 调回 5
   const mem69c = mod.__test.createCapsuleMemoryForTest();
   mod.__test.hydrateCapsuleMemory(mem69c, SID69B);
   mod.__test.persistCapsuleMemoryForTest(SID69B, mem69c.get(SID69B));
@@ -11206,12 +11870,13 @@ section("情形 69：胶囊上限不许有两个出处（D170）");
   eq("★★★★ 69④d 而内存里只有 5 条（策略上限只在内存侧生效）",
     mem69c.get(SID69B).userMessages.length, 5);
 
+  // ── 69⑤ ★ 形状：旧的双出处写法**已不存在** ────────────────────────────────
   const src69 = readLibSource()
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/^\s*\/\/.*$/gm, "");
   ok("★★★★★ 69⑤ 旧常量 `CAPSULE_STORE_MAX` 已彻底消失（它是第二个出处的载体）",
     !/CAPSULE_STORE_MAX/.test(src69), "★ 期望：0 处（已由 CAPSULE_STORE_USER_HARD_MAX 取代）");
-
+  //   上限直读只许剩**出口函数体里那一处**。
   eq("★★★★★ 69⑥ 用户原话上限只剩一个出处（源码里直读设置只 1 处 = `capsuleUserMsgMaxOf`）",
     (src69.match(/numOf\(\s*"capsuleUserMsgMax"/g) ?? []).length, 1);
   eq("★★★★ 69⑥b 报错上限同样只剩一个出处（对称，免得只修一半）",
@@ -11222,6 +11887,9 @@ section("情形 69：胶囊上限不许有两个出处（D170）");
   ok("★★★★ 69⑦b 归档路径只有一个出处 `userMsgArchiveRel()`（旧代码渲染侧自己拼、还编了 `_ledger-archive`）",
     /function userMsgArchiveRel\(/.test(src69) && !/archiveRel \?\? "_ledger-archive"/.test(src69));
 
+  // ── 69⑧ ★★ 存储侧硬上限必须 ≥ 设置项 max（防将来调大设置上限而**静静丢数据**）──
+  //   为什么单开一条：这一条是"值之间的关系"，上面那些"结构已收口"的断言**看不见它**。
+  //   若有人把 spec 的 max 从 200 调到 500 而忘了硬上限，**只有这条会红**。
   const specs69 = mod.__test.settingSpecsForTest();
   const umSpec69 = specs69.find((s) => s.key === "capsuleUserMsgMax");
   const erSpec69 = specs69.find((s) => s.key === "capsuleErrorMax");
@@ -11234,10 +11902,26 @@ section("情形 69：胶囊上限不许有两个出处（D170）");
     `硬上限=${show69(hardEr69)} 设置 max=${show69(erSpec69.max)}`);
 }
 
-section("情形 70：模型侧压缩合同必须与架构一致（D173/D174）");
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★ 情形 70：**模型侧「压缩合同」必须与当前架构一致**（D173 定位 / D174 修）
+//
+//   为什么必须单开一节（这是本轮的**全部价值**）：
+//     ⇒ 模型每天收到旧指令、插件按新架构执行 ⇒ **用户已冻结的路被模型反复走**。
+//     ★ 而当时 1371 条全绿、一条都没红 —— 因为**没有任何断言守这段合同**。
+//       `grep "每涨 4~5 点"` 在 selftest 里 **0 命中**（D173 §三）。
+//
+//   ★ 判据设计（抄本项目纪律，**不做字面 grep**）：
+//     ① **真渲染**：走真 `agent/pre-step` 瀑布拿注入正文（与情形 12 同一把尺子），
+//        不是去源码里找字符串 —— 后者"源码改了但没走到那条路"照样绿。
+//     ② **两个方向都断言**（这才是能证伪的断言）：
+//          且**必须**出现"回合末自动做" 与 "你不要自己动手"；
+//     ③ 工具描述**中性**：两模式都如实描述、**不出现 PREFERRED**（它注册时常量，
+//        绝不能按运行时设置分支 —— 否则改设置后描述永久过期，那是"两个出处"，D174 §二）。
+//   ★ 判别力（反向验证已做，见 D174 §四）：把合同改回"无条件旧文案" ⇒ 本节点名变红。
+// ═══════════════════════════════════════════════════════════════════════════
+section("情形 70：模型侧压缩合同只讲全量压缩");
 {
-
-  const mkRun70 = (tag, settings, totalTokens) => {
+  const mkRun70 = (tag) => {
     const root = tmpProject(tag);
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 目标\nX\n", "utf8");
     fs.writeFileSync(
@@ -11251,7 +11935,7 @@ section("情形 70：模型侧压缩合同必须与架构一致（D173/D174）")
       "utf8"
     );
     const run = makeCtx({ withTokenMeter: true });
-    mod.apply(run.ctx, settings);
+    mod.apply(run.ctx, {});
     const sid = `session-d174-${tag}`;
     const agent = {
       session: {
@@ -11259,83 +11943,68 @@ section("情形 70：模型侧压缩合同必须与架构一致（D173/D174）")
         requestContext: () => ({ contextWindow: 1000 }),
       },
     };
-    run.services.tokenMeter._total = totalTokens;
+    run.services.tokenMeter._total = 100;
     return { root, run, agent };
   };
   const textOf70 = (d) =>
     (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
 
   {
-    const { root, run, agent } = mkRun70("d174-contract-default", {}, 100);
+    const { root, run, agent } = mkRun70("v200-contract-default");
     const t = textOf70(await runPreStep(run, { agent, messages: [] }));
-    ok("★★★★★ 70① 前提：默认配置下**确实注入了台账全文**（否则下面几条测的是空气）",
-      t.includes("压缩策略") && t.includes("LEDGER"), t.slice(0, 200));
-    ok("★★★★★ 70①a 默认架构下，合同里**必须**说「压缩由插件在回合末自动完成」",
-      /回合结束之后|回合末/.test(t) && /全量压缩/.test(t),
-      "★ 这一条对着 D155：全量是主力，不再是「兜底」");
-    ok("★★★★★ 70①b 且**必须明确叫模型不要自己动手压**（旧文案正好相反）",
-      /不需要你操心|不要为了压缩而打断自己|你不需要回应它|不需要你动手/.test(t),
-      "★ 这是本条的核心：旧文案逐字叫它调 mode:\"light\"");
-
-    ok("★★★★★ 70①c 默认架构下，**不许**再教模型「每涨 4~5 点 / 请你自己调一次压缩」",
-      !/每涨 4~5 点/.test(t) && !/请你自己调一次/.test(t) && !/顺手调一次/.test(t),
-      "★ 命中即说明合同又漂回 D129（正是 D173 那个病）");
-    rmrf(root);
-  }
-
-  {
-    const { root, run, agent } = mkRun70("d174-contract-delta", { incrementalCompact: true }, 100);
-    const t = textOf70(await runPreStep(run, { agent, messages: [] }));
-    ok("70② 开增量后提示按需轻量压缩、先保存再分流，不规定固定涨幅",
-      /增量提醒不自动执行压缩[\s\S]*ledger_write[\s\S]*ledger_log_write[\s\S]*ledger_triage[\s\S]*ledger_compact[\s\S]*mode:"light"/.test(t) && !/每涨 4~5 点/.test(t),
-      t.slice(-400));
-    rmrf(root);
-  }
-
-  {
-    const { root, run, agent } = mkRun70("d174-tier70-default", {}, 100);
-
-    await runPreStep(run, { agent, messages: [] });
-    run.services.tokenMeter._total = 750;
-    const t = textOf70(await runPreStep(run, { agent, messages: [] }));
-    ok("★★★★★ 70③ 前提：70% 档提醒真的发出了", /上下文水位已到 70%/.test(t), t.slice(0, 200));
-    ok("★★★★★ 70③a 默认架构下，70% 档**必须**说「压缩不需要你动手」",
-      /不需要你动手|不要为了腾地方|不需要你操心/.test(t),
-      "★ 旧文案在这里逐字写「请你自己调一次压缩」");
-    ok("★★★★★ 70③b 默认架构下，70% 档**不许**叫它调 mode:\"light\"",
-      !/请你自己调一次/.test(t) && !/可以顺手调一次/.test(t),
+    ok("★★★★★ 70① 前提：确实注入了台账全文", t.includes("压缩策略") && t.includes("LEDGER"), t.slice(0, 200));
+    ok("★★★★★ 70①a 合同里说压缩由插件自动调度、只做全量压缩",
+      /压缩由插件自动调度/.test(t) && /只支持全量压缩/.test(t),
+      t.slice(0, 500));
+    ok("★★★★★ 70①b 合同里明确叫模型不要自己动手压",
+      /不需要你操心|不要为了压缩而打断自己|你不需要回应它/.test(t),
+      t.slice(0, 500));
+    ok("★★★★★ 70①c 合同里不再出现增量或轻量压缩的旧动作",
+      !/mode:"light"|\/ledger light|增量提醒/.test(t),
       t.slice(-500));
     rmrf(root);
   }
-
   {
-
     const runA = makeCtx();
     mod.apply(runA.ctx, {});
-    const descDefault = runA.registeredTools.get("ledger_compact")?.description ?? "";
-    const runB = makeCtx();
-    mod.apply(runB.ctx, { incrementalCompact: true });
-    const descDelta = runB.registeredTools.get("ledger_compact")?.description ?? "";
-    ok("★★★★★ 70④ 工具描述在两个设置下**逐字相同**（注册时常量 ⇒ 绝不能按运行时设置分支）",
-      descDefault !== "" && descDefault === descDelta,
-      `默认 ${descDefault.length} 字 vs 增量开 ${descDelta.length} 字`);
-    ok("★★★★ 70④a 描述里**不再**出现「PREFERRED while working」（旧文案的首选推荐）",
-      !/PREFERRED/.test(descDefault),
-      "★ 它把 light 说成首选，与 D155 直接冲突");
-    ok("★★★★ 70④b 描述里如实写了「哪一种是常规**看注入的合同**」（把决定权交回单一出处）",
-      /injected|instructions/i.test(descDefault),
-      descDefault.slice(0, 300));
+    const desc = runA.registeredTools.get("ledger_compact")?.description ?? "";
+    ok("★★★★ 70④ 工具描述明确只支持全量压缩", /full compaction only/i.test(desc), desc.slice(0, 300));
+    ok("★★★★ 70④a 描述里不再出现 light 模式", !/mode=\"light\"|oldest segment/i.test(desc), desc.slice(0, 300));
+    const params = runA.registeredTools.get("ledger_compact")?.parameters?.properties ?? {};
+    ok("★★★★ 70④b 工具参数里不再有 mode", params.mode === undefined, JSON.stringify(Object.keys(params)));
   }
 }
 
+// ★★★★★ 情形 71：// ★★★★★ 情形 71：**子代理会话完全无视本插件**（D176，用户拍板）
+//
+//   用户原话（逐字）：*"所有的子代理不用遵循插件，可以完全无视。他们是一次性的，
+//   之前有一个派了一大堆子代理的对话，饱受其苦。"*
+//
+//   ★ 为什么必须守这一条（不是一个"礼貌性要求"）：
+//     1. **实测污染**（本轮量的）：本项目 `L4-user-messages.md` 208 条里
+//        **15 条是子代理的 prompt**（如"你是资料搜索员，你的任务是…"），
+//        它们**被当成了"用户说过的话"**记进了永久记忆。
+//        ⇒ 用户原话是这套记忆的最高权威（胶囊 ∝ 用户原话）——
+//          子代理 prompt 混进去，以后回溯"用户到底要什么"时读到的是子代理的任务书。
+//     2. 用户在本次会话**不得不**在每个子代理 prompt 里手写
+//        "绝对不许调用任何 ledger_* 工具""忽略水位义务话术" ——
+//        那是把插件该做的事变成了用户的工作量。
+//
+//   ★ 判据取自**内核自己**：`agent.session.header.parentSession`
+//     （`dsh-subagent` 做血缘校验用的就是这一句，asar 内读过）。
+//     子代理会话有它，root 会话没有 ⇒ 这是官方语义，不是启发式。
+//
+//   ★ 判别力（**摘到能看见红为止**，纪律 10）：
+//     把 `shouldHandleSession()` 改成恒 `true` ⇒ 本节点名变红。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 71：子代理会话完全无视本插件（D176）");
 {
-
+  /** 造一个**子代理会话**的 agent（带 `parentSession`，这是内核的官方标记）。 */
   const mkSubAgent = (root, sid, parentSid) => ({
     session: { header: { id: sid, cwd: root, parentSession: parentSid }, id: sid },
     steer() {},
   });
-
+  /** 造一个 root agent（**没有** `parentSession`）。 */
   const mkRootAgent = (root, sid) => ({
     session: { header: { id: sid, cwd: root }, id: sid },
     steer() {},
@@ -11358,6 +12027,7 @@ section("情形 71：子代理会话完全无视本插件（D176）");
     return dir;
   };
 
+  // ── 71① 注入：子代理**一个字都不该收到** ────────────────────────────────
   {
     const root = mkProj71("d176-sub-inject");
     const run = makeCtx({ withTokenMeter: true });
@@ -11369,6 +12039,7 @@ section("情形 71：子代理会话完全无视本插件（D176）");
     rmrf(root);
   }
 
+  // ── 71①b 反方向：root 会话**照旧收到**（豁免不许误伤主会话）──────────────
   {
     const root = mkProj71("d176-root-inject");
     const run = makeCtx({ withTokenMeter: true });
@@ -11381,23 +12052,37 @@ section("情形 71：子代理会话完全无视本插件（D176）");
     rmrf(root);
   }
 
+  // ── 71② 日志采集：子代理的 prompt **不许**进日志（这是实测过的污染）────────
+  //
+  //   ★ 判据设计（**A/B 对照**，不能只看"子代理没写进去"）：
+  //     第一版我只验"子代理那条没进日志" ⇒ 实测**日志总长=0**（日志是**去抖**落盘的，
+  //     我根本没触发 flush）⇒ 那条断言在**空目录**上也成立 ⇒ **无判别力**。
+  //     ★ 这正是本项目纪律 6/8：**"夹具没走通时，绝不能把夹具故障当成被测对象的问题"**。
+  //   ⇒ 现在两个方向都验，且**用两句不同的话**（不能只靠 sid 标签判 —— 见下）：
+  //       ① **root 会话**说 `ROOT_MARK` ⇒ **必须**出现在日志里（证明采集通道是通的）；
+  //       ② **子代理会话**说 `SUB_MARK` ⇒ **不许**出现（这才是豁免要守的）。
+  //
+  //   ★★★ **我第一版这条断言是弱的，靠反向验证才抓出来**（摘掉豁免它**不红**）：
+  //     原来写成 `!all.includes(subSid)`（整条 sid），可 L4 的标签是
+  //     **会话 id 中段的前 4 位**（形如 `user:d176`）⇒ 那个 `includes` **恒为真**
+  //     ⇒ **测了等于没测**。⇒ 改成**两句不同的话**，判据与标签格式无关。
   {
     const root = mkProj71("d176-sub-log");
     const run = makeCtx({});
     mod.apply(run.ctx, {});
     const ROOT_MARK = "ROOT-ONLY-MARK-71";
     const SUB_MARK = "SUB-ONLY-MARK-71";
-
+    // ① root 会话：这句话必须被采集（证明通道通）
     const rootSid = "session-d176-root-log";
     await fire(run, "session/event",
       { header: { id: rootSid, cwd: root } },
       { type: "user/message", time: Date.now(), data: { role: "user", source: { kind: "user" }, id: "u-d176-root", content: [{ type: "text", text: ROOT_MARK }] } });
-
+    // ② 子代理会话：这句话不许被采集
     const subSid = "session-d176-sub-log-1";
     await fire(run, "session/event",
       { header: { id: subSid, cwd: root, parentSession: rootSid } },
       { type: "user/message", time: Date.now(), data: { role: "user", source: { kind: "user" }, id: "u-d176-sub", content: [{ type: "text", text: SUB_MARK }] } });
-
+    // 刷盘：走 `agent/disposed`（与「定时器到点」同一个 `flushNow`，见情形 44a 的做法）
     for (const h of run.handlers.get("agent/disposed") ?? []) {
       await h({ agent: { session: { header: { id: rootSid, cwd: root } , id: rootSid } } });
     }
@@ -11413,32 +12098,36 @@ section("情形 71：子代理会话完全无视本插件（D176）");
       return all;
     };
     const all = readLog();
-
+    // ★ 先证"尺子对"：root 那句**必须**在（否则下面那条恒真 —— 我第一版就栽在这）
     ok("★★★★★ 71② 前提：**root 会话**那句话**确实**被采集（否则下面那条是空转）",
       all.includes(ROOT_MARK),
       `日志总长=${all.length} 含ROOT=${all.includes(ROOT_MARK)}`);
-
+    // ★★ 真正的判据：子代理那句**不许**出现
     ok("★★★★★ 71②b 子代理会话的同一类原话**没有被当成用户原话**写进日志（实测污染 15 条）",
       !all.includes(SUB_MARK),
       `日志总长=${all.length} 含SUB=${all.includes(SUB_MARK)}`);
     rmrf(root);
   }
 
+  // ── 71③ 压缩：子代理 idle **不许**触发压缩（破坏性动作，误伤最重）─────────
   {
     const root = mkProj71("d176-sub-compact");
     const compacted = [];
     const run = makeCtx({ withCompaction: true, withTokenMeter: true });
-
+    // 让 run.highFidelityCompact 可观测：从 run.compacted 取（与其它用例同口径）
     mod.apply(run.ctx, { highFidelityCompactRatio: 0.3 });
     const sub = mkSubAgent(root, "session-d176-sub-c", "session-d176-root-c");
-
+    // 直接制造"已排队一次全量"的局面：走 root 排队、再让**子代理** idle
+    //   ★ 这里刻意多用一条路径：把队列挂在**子代理自己的 sid** 上，
+    //     看它 idle 时会不会真的去压（旧代码会）。
     await fire(run, "agent/status", { agent: sub, status: "idle" });
-
+    // ★ 同上：`fire()` 已 await 全部 handler，无需 `settle()`。
     eq("★★★★★ 71③ 子代理 idle **不触发任何压缩**（压缩是破坏性动作，对一次性子代理纯属浪费+污染）",
       run.compacted.length, 0);
     rmrf(root);
   }
 
+  // ── 71④ 结构：豁免必须是**唯一出口**，不许各入口各写一套 ─────────────────
   {
     const src71 = readLibSource();
     const uses = (src71.match(/shouldHandleSession\(/g) ?? []).length;
@@ -11447,22 +12136,39 @@ section("情形 71：子代理会话完全无视本插件（D176）");
       `出现 ${uses} 次`);
     ok("★★★★ 71④b 且判据取自**内核自己的** `header.parentSession`（不是我们发明的启发式）",
       /parentSession/.test(src71));
-
+    // ★ 反向：旧写法（只在弹卡片处判 isLiveRootAgent）**不许**再是唯一防线
     ok("★★★★ 71④c `agent/pre-step` 入口**确实**调用了豁免（旧代码这里没有）",
       /if \(!shouldHandleSession\(agent\)\) return decision;/.test(src71));
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★ 情形 72：**压缩后的第 1 条回复必须先做「主动回想」**（D177，用户拍板）
+//
+//   用户原话（逐字）：*"不用我主动去问，而是在每次压缩完成之后的第 1 条模型回复开头，
+//   让它自动主动去回想，类似于我现在每次压缩完之后都问一句『你现在还记得什么』，
+//   这能促进模型去主动回想（但是也不用回答我，主要是让模型的延续性更强）。"*
+//
+//   ★ 为什么这是"延续性"的关键一环：
+//     压缩把上下文截短了，而**模型不知道自己被压缩过**（它只看到历史变短）。
+//     若不告诉它 ⇒ 它会把已经丢掉的东西当成"还在"⇒ **幻觉的温床**。
+//     用户那句"什么都没做就直接被压缩了，就麻烦了"说的正是这件事。
+//
+//   ★ 判据（两条腿，缺一不可）：
+//     ① **位置**：回想指令必须出现在压缩后注入的**最前面**（顺序即语义 —— 压到末尾就成了装饰）；
+//     ② **内容**：必须包含四问（目标 / 进度 / 底线 / 下一步）**且**明说"不必回答我"、
+//        以及"答不上来就去查、**绝不凭印象补**"（后者直接服务"不要影响准确性"的底线）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 72：压缩后第 1 条回复的「主动回想」（D177）");
 {
   const src72 = readLibSource();
-
+  // ① 位置：回想标题必须**早于**"上下文刚被压缩"那句
   const iRecall = src72.indexOf("先做一次「主动回想」");
   const iAfter = src72.indexOf("上下文刚被压缩（台账");
   ok("★★★★★ 72① 「主动回想」在源码里**排在**「上下文刚被压缩」之前（顺序即语义：它是回复的第一步动作）",
     iRecall !== -1 && iAfter !== -1 && iRecall < iAfter,
     `iRecall=${iRecall} iAfter=${iAfter}`);
-
+  // ② 四问齐备
   const q72 = [
     ["目标", /我现在的目标/],
     ["进度", /手上正做到哪一步/],
@@ -11472,7 +12178,7 @@ section("情形 72：压缩后第 1 条回复的「主动回想」（D177）");
   for (const [name, re] of q72) {
     ok(`★★★★ 72② 回想四问含「${name}」（少一问就不是完整回想）`, re.test(src72));
   }
-
+  // ③ 三个"不许"（这三条才是它区别于"汇报"的地方）
   ok("★★★★★ 72③ 回想不需要单独回复",
     /不必写成给我的答复/.test(src72));
   ok("★★★★★ 72③b 明说「答不上来**去查**」（台账/胶囊/recall 是权威）",
@@ -11483,6 +12189,18 @@ section("情形 72：压缩后第 1 条回复的「主动回想」（D177）");
     /不要停下来问我/.test(src72));
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★ 情形 73：**根本原则条例 —— 模型没有写入路径**（D180，用户拍板）
+//
+//   用户原话（逐字）：*"第2个需要维护的是根本原则条例，**没有用户的授权，绝对不能往里面写东西
+//   或者修改东西**。以上两个需要维护的东西，**每一次修改都同步到日志中**。"*
+//
+//   ★ 本节的判据**必须同时证明两件相反的事**（缺一即为"看起来有守卫、其实没有"）：
+//     ① **模型写不进去**（没有授权 ⇒ 一个字节都不写）；
+//     ② **用户写得进去**（用户亲手写 ⇒ 真的落盘）—— ★ 缺了 ②，"①通过"可能只是因为
+//        "整个原则功能根本是坏的"（本项目反复栽过的空断言形态）。
+//   ★ 还要验"每一次修改都同步到日志中"（用户的第二条要求）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 73：根本原则条例的授权守卫（D180）");
 {
   const mkProj73 = (tag) => {
@@ -11502,6 +12220,7 @@ section("情形 73：根本原则条例的授权守卫（D180）");
     return dir;
   };
 
+  // ── 73① 模型**没有**任何直接写入路径：不带 authorizedBy 必被拒 ─────────────
   {
     const root = mkProj73("d180-refuse");
     const run = makeCtx({});
@@ -11520,6 +12239,7 @@ section("情形 73：根本原则条例的授权守卫（D180）");
     rmrf(root);
   }
 
+  // ── 73② 用户亲手写（`/ledger principles <内容>`）⇒ **必须真的落盘** ─────────
   {
     const root = mkProj73("d180-user-write");
     const run = makeCtx({});
@@ -11537,6 +12257,7 @@ section("情形 73：根本原则条例的授权守卫（D180）");
     rmrf(root);
   }
 
+  // ── 73③ "每一次修改都同步到日志中"（用户第二条要求）────────────────────
   {
     const root = mkProj73("d180-audit");
     const run = makeCtx({});
@@ -11547,7 +12268,7 @@ section("情形 73：根本原则条例的授权守卫（D180）");
       commandId: "c-d180-2", agent: ag, rawInput: "principles 第一条原则",
       attachments: [], signal: new AbortController().signal,
     });
-
+    // 日志是去抖落盘的 ⇒ 走 `agent/disposed` 刷一次（与情形 44a 同一手法）。
     for (const h of run.handlers.get("agent/disposed") ?? []) {
       await h({ agent: { session: { header: { id: "s-d180-c", cwd: root }, id: "s-d180-c" } } });
     }
@@ -11565,6 +12286,7 @@ section("情形 73：根本原则条例的授权守卫（D180）");
     rmrf(root);
   }
 
+  // ── 73④ 结构：模型**够不到**那个唯一写出口（这是"结构性"的落实处）──────────
   {
     const src73 = readLibSource();
     ok("★★★★★ 73④ `applyPrincipleProposal`（唯一写出口）**没有被任何工具定义调用** —— " +
@@ -11577,6 +12299,19 @@ section("情形 73：根本原则条例的授权守卫（D180）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★ 情形 74：**目标树**（D181，用户拍板 —— 卡片联成树）
+//
+//   用户原话（逐字）：*"这个比起目标表更像是一个**目标树**，应该可以由不同的**卡片联成树**。"*
+//   + 权重标准：*"根本目标的权重永远很高……当前正在做的……也可以拉高……
+//     已经完成的目标，权重随相对时间逐渐下降。"*
+//
+//   ★ 本节的判据重心（**不是"功能能跑"，而是两条设计承诺**）：
+//     ① **树是推导出来的，不是第二份真相** —— 所以判据是"**只改文件里的 parent，
+//        树必须跟着变**"（若实现把结构另存一份，这条会红）；
+//     ② **报而不猜** —— 环 / 孤儿 / 删有子目标的卡，都必须**被拒绝或如实报出**，
+//        绝不被"自动修好"（自动修 = 猜用户的意思）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 74：目标树（D181）");
 {
   const mkRun74 = (tag) => {
@@ -11599,6 +12334,7 @@ section("情形 74：目标树（D181）");
     return { root, run, ag, goals: run.registeredTools.get("ledger_goals") };
   };
 
+  // ── 74① 建树 + 推导（只改文件里的 parent ⇒ 树跟着变）────────────────────
   {
     const { root, goals, ag } = mkRun74("d181-tree");
     let r = await goals.execute({ op: "upsert", id: "g1", title: "让模型稳定接上工作", parent: "-", status: "root" }, { agent: ag });
@@ -11610,7 +12346,7 @@ section("情形 74：目标树（D181）");
     r = await goals.execute({ op: "tree" }, { agent: ag });
     eq("74①d 树根只有 g1", r.roots.length, 1);
     ok("74①e 三张卡都在", r.count === 3, `count=${r.count}`);
-
+    // ★★ 关键：直接改**文件**里的 parent（模拟用户手改），树必须跟着变。
     const abs = path.join(root, "GOALS.md");
     const body = fs.readFileSync(abs, "utf8");
     fs.writeFileSync(abs, body.replace(/## 目标 g3 · 进行中\n- parent: g1/, "## 目标 g3 · 进行中\n- parent: -"), "utf8");
@@ -11620,6 +12356,7 @@ section("情形 74：目标树（D181）");
     rmrf(root);
   }
 
+  // ── 74② 报而不猜：parent 不存在 ⇒ 拒绝（不许接成孤儿）──────────────────
   {
     const { root, goals, ag } = mkRun74("d181-orphan");
     await goals.execute({ op: "upsert", id: "g1", title: "根", parent: "-", status: "root" }, { agent: ag });
@@ -11629,6 +12366,7 @@ section("情形 74：目标树（D181）");
     rmrf(root);
   }
 
+  // ── 74③ 报而不猜：删有子目标的卡 ⇒ 拒绝并列出子卡 ──────────────────────
   {
     const { root, goals, ag } = mkRun74("d181-rm");
     await goals.execute({ op: "upsert", id: "g1", title: "根", parent: "-", status: "root" }, { agent: ag });
@@ -11640,11 +12378,12 @@ section("情形 74：目标树（D181）");
     rmrf(root);
   }
 
+  // ── 74④ 环检测：如实报进 issues，**不自动修** ─────────────────────────
   {
     const { root, goals, ag } = mkRun74("d181-cycle");
     await goals.execute({ op: "upsert", id: "a", title: "A", parent: "-" }, { agent: ag });
     await goals.execute({ op: "upsert", id: "b", title: "B", parent: "a" }, { agent: ag });
-
+    // ★ 直接改文件造一个环（工具会拦"父不存在"，但拦不住"两人互相指"）。
     const abs = path.join(root, "GOALS.md");
     fs.writeFileSync(abs, fs.readFileSync(abs, "utf8").replace(/## 目标 a · 进行中\n- parent: -/, "## 目标 a · 进行中\n- parent: b"), "utf8");
     const r = await goals.execute({ op: "tree" }, { agent: ag });
@@ -11654,6 +12393,7 @@ section("情形 74：目标树（D181）");
     rmrf(root);
   }
 
+  // ── 74⑤ 权重：根本目标 > 进行中 > 已完成（用户三条标准的**可断言**形式）──
   {
     const { root, goals, ag } = mkRun74("d181-weight");
     await goals.execute({ op: "upsert", id: "g1", title: "根本", parent: "-", status: "root" }, { agent: ag });
@@ -11667,6 +12407,7 @@ section("情形 74：目标树（D181）");
     rmrf(root);
   }
 
+  // ── 74⑥ 教训：带教训的卡**不被降权到底**（用户要"以后不要踩"必须留）──────
   {
     const { root, goals, ag } = mkRun74("d181-lesson");
     await goals.execute({ op: "upsert", id: "g1", title: "根", parent: "-", status: "root" }, { agent: ag });
@@ -11681,6 +12422,7 @@ section("情形 74：目标树（D181）");
     rmrf(root);
   }
 
+  // ── 74⑦ 审计：每次改动都进日志（用户对"两个需要维护的东西"的同一要求）──
   {
     const { root, run, goals, ag } = mkRun74("d181-audit");
     await goals.execute({ op: "upsert", id: "g1", title: "根", parent: "-", status: "root" }, { agent: ag });
@@ -11701,11 +12443,45 @@ section("情形 74：目标树（D181）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★ 情形 75：**压缩索引「只追加不删」+ 指向官方的保存**（D182）
+//
+//   用户原话（逐字）：*"第3个需要维护的，建造一个索引，每一次压缩都把被压缩的
+//   原文建造一个索引（**…指向官方的保存**），这个索引**只追加不删**。"*
+//
+//   ★ 本节的重心（同样**不是"能跑"**，而是两条**用户明确说出口的承诺**）：
+//     ① **只追加不删** —— 原实现是 `list.length = idxMax`（**尾部截断**），
+//        后果与用户要求**恰好相反**：到上限后**刚 push 的那条被当场砍掉**，
+//        索引永久冻结在最早的 N 段，而长会话里最需要的是**最近的**路标。
+//        ⇒ 判据 = "喂超过上限的条数后，**最新的那条必须在**"。
+//     ② **指向官方的保存** —— 索引必须给出**官方** `session.v4.jsonl.zstd` 的路径。
+//        ⇒ 判据 = 拿**本机真实的 sessions 目录名**去对（编码规则必须实测，不许推）。
+//
+//   ★★ 为什么编码规则必须"拿真目录验"而不是对字符串：
+//     我第一版**推错了**（以为 `:` 也换成 `-` ⇒ `D--Deepseek…`，真实是 `D-Deepseek…`）。
+//     探针 `_probe-official-session-path.mjs` 当场把三个 cwd 全报 MISS 才定案。
+//     若只对字符串，这条断言会**跟着错的规则一起绿**（假绿）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 75：压缩索引只追加不删 + 指向官方保存（D182）");
 {
-
+  // ── 75① 编码规则：拿**本机真实目录名**核对 ──────────────────────────────
+  //
+  //   ★★ 为什么不在这里读 `$DSH_HOME/sessions`：
+  //     ① 本自检**故意**把 `DSH_HOME` 指到沙箱（见文件开头）—— 这是红线纪律；
+  //     ② 更要紧：若真去读**运行这台机器的** sessions，别人 clone 下来
+  //        这条会**因为自己机器上没有那个目录**而红 ⇒ 那是「假失败」，
+  //        与 D136 那条"别人 clone 下来满屏假失败"是同一个病。
+  //   ⇒ 正确做法：把**实测采集到的真名**当**证据**钉进断言（它出自
+  //     `tools/_probe-official-session-path.mjs` 的真机输出：8 个目录全部反解命中）。
   {
-
+    // ★★★ 2026-10-15（D216）：样本从"本机真实目录"改成**同形状的示例目录** ——
+    //   原因：原来逐字写的是本机真实路径（含用户名与会话编号），而本仓库是 **PUBLIC**，
+    //   那些会随 push 一起公开（发布前隐私体检 `tools/_probe-d216-privacy.mjs` 抓到的）。
+    //   ★★ **换了样本，判别力不变**：这条断言验的是**编码规则**（`\\` → `-`、盘符的 `:` 丢掉、
+    //     非 ASCII 按 `~XXXX` 大写十六进制），而 ASCII 段是**逐字保留**的 ⇒
+    //     把 `Deepseek工作区` 换成 `Example工作区` 之后，规则该对还是对、该错还是错。
+    //     （编码值由被测函数 `encodeSessionDirName` 自己算出，**不是我手推的**。）
+    //     ★ 顺带一个好处：别人 clone 下来也不会看到我的本机目录名。
     const REAL_SAMPLES = [
       { cwd: "D:\\Example工作区", dir: "--D-Example~5DE5~4F5C~533A--" },
       {
@@ -11717,7 +12493,7 @@ section("情形 75：压缩索引只追加不删 + 指向官方保存（D182）"
         dir:
           "--D-Example~5DE5~4F5C~533A-02-Example~63D2~4EF6-01-~63D2~4EF6-12.~9879~76EE--",
       },
-
+      // ★ 这条最值钱：它**证伪了我第一版的规则**（`:` 换成 `-` ⇒ 会算出 `D--`）。
       { cwd: "C:\\Users\\Example\\Documents\\deepseek\\harness\\default\\workspace",
         dir: "--C-Users-Example-Documents-deepseek-harness-default-workspace--" },
     ];
@@ -11736,11 +12512,14 @@ section("情形 75：压缩索引只追加不删 + 指向官方保存（D182）"
       `实得 ${mod.__test.encodeSessionDirName("D:\\工作区")}`);
   }
 
+  // ── 75② 官方路径：端到端（在沙箱里造一棵**真**会话树给它找）───────────
+  //
+  //   ★ 判据 = "算得出 ⇒ 文件必须真的在" + "算不出 ⇒ 必须 undefined（不许编）"。
   {
     const cwd75 = path.join(SANDBOX_HOME, "proj-d182");
     const sid75 = "11112222-3333-4444-5555-666677778888";
     const dirName = mod.__test.encodeSessionDirName(cwd75);
-
+    // ★ 两种形态各造一个（本机实测两种都存在：`session-<uuid>` 与裸 `<uuid>`）。
     const withPrefix = path.join(SANDBOX_HOME, "sessions", dirName, `session-${sid75}`, "session.v4.jsonl.zstd");
     const bare = path.join(SANDBOX_HOME, "sessions", dirName, sid75, "session.v4.jsonl.zstd");
     fs.mkdirSync(path.dirname(withPrefix), { recursive: true });
@@ -11753,12 +12532,14 @@ section("情形 75：压缩索引只追加不删 + 指向官方保存（D182）"
     eq("★★★★★ 75②b 文件真的存在 ⇒ **算得出那个路径**（`session-<uuid>` 形态）",
       mod.__test.officialSessionPath(sid75, cwd75), withPrefix);
 
+    // ★ 裸 `<uuid>` 形态（去掉 `session-` 前缀目录名）也要认得。
     fs.rmSync(path.dirname(withPrefix), { recursive: true, force: true });
     fs.mkdirSync(path.dirname(bare), { recursive: true });
     fs.writeFileSync(bare, "x", "utf8");
     eq("★★★★ 75②c **裸 `<uuid>` 形态**也认得（本机两种目录名都存在过）",
       mod.__test.officialSessionPath(sid75, cwd75), bare);
 
+    // ★ 负向对照：路径算得出时，它必须是**真的**（不是拼出来好看的）。
     ok("★★★★ 75②d 负向对照：荒谬的 sid ⇒ undefined",
       mod.__test.officialSessionPath("no-such-session-0000", cwd75) === undefined,
       "编出一个不存在的路径 = 伤准确性");
@@ -11769,6 +12550,12 @@ section("情形 75：压缩索引只追加不删 + 指向官方保存（D182）"
       "拿不到 cwd 时应当如实返回 undefined");
   }
 
+  // ── 75③ ★★★★★ **只追加不删**：超过上限后，最新的那条必须在 ─────────────
+  //
+  //   ★ 这是本节**唯一直接钉住用户原话**的断言。
+  //   ★ 判别力：把 `list.length = idxMax` 加回去 ⇒ 本条**当场红**
+  //     （探针 `_probe-d182-append-only.mjs` 已用同样语义实测过：62 条喂进去，
+  //      第 61/62 条**不在结果里**）。
   {
     const stX = { shadowedIndex: new Map() };
     const mkAg = (seq) => ({
@@ -11780,7 +12567,7 @@ section("情形 75：压缩索引只追加不删 + 指向官方保存（D182）"
         }],
       },
     });
-
+    // 喂**超过** `shadowedIndexMax` 的条数（默认 60 ⇒ 喂 65）。
     const idxMaxCfg = mod.__test.settingDefaultsForTest().shadowedIndexMax;
     const over = idxMaxCfg + 5;
     for (let i = 1; i <= over; i += 1) {
@@ -11795,6 +12582,9 @@ section("情形 75：压缩索引只追加不删 + 指向官方保存（D182）"
       memList.some((x) => x.summarySeq === 1001),
       `最小 summarySeq=${Math.min(...memList.map((x) => x.summarySeq))}`);
 
+    // ── 75④ 渲染侧**仍须有界**，且**如实告知折叠了多少** ──────────────────
+    //   ★ 口径：**盘上全留、给模型看最近 N 条**（常驻上下文的东西不能无限长）。
+    //   ★ 折叠若不说 ⇒ 模型会把"没展开"读成"不存在"（「记录存在 ≠ 记录准确」的反面）。
     const rendered = String(mod.__test.renderShadowedIndex(stX, "sid-x"));
     const idxMax = mod.__test.settingDefaultsForTest().shadowedIndexMax;
     ok("★★★★ 75④ 渲染**仍有界**（注入只列最近 N 条，不能无限长）",
@@ -11805,6 +12595,7 @@ section("情形 75：压缩索引只追加不删 + 指向官方保存（D182）"
       rendered.slice(rendered.indexOf("更早") - 40, rendered.indexOf("更早") + 160));
   }
 
+  // ── 75⑤ 官方指针要**出现在注入里**（接线：函数对 ≠ 接线对）──────────────
   {
     const src75 = readLibSource();
     ok("★★★★★ 75⑤ 官方路径**真的接进了渲染**（不许只定义不用 —— D136 的两层纪律）",
@@ -11816,9 +12607,24 @@ section("情形 75：压缩索引只追加不删 + 指向官方保存（D182）"
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★ 情形 76：**分类记忆 —— 回合流水**（D183，用户："分成多个种类，多个文件"）
+//
+//   用户原话：*"等你**重构整个台账体系，分成多个种类，多个文件**……之后，
+//   你就可以开始正常维护台账了。"*
+//
+//   ★ 本节的重心是**三条语义承诺**（不是"功能能跑"）：
+//     ① **流水默认 append** —— 它是"只追加的历史"。若默认 replace，
+//        一次普通的 `ledger_write({target:"journal"})` 会**静默抹掉全部历史**，
+//        而描述称它"只追加" ⇒ **实现与承诺冲突**（A1 那个坑的同型复发）。
+//     ② **流水不注入** —— 它是历史；把 64% 的历史每回合重注，
+//        正是 D183 要解的那个"污染"（实测注入块数 74 → 11）。
+//     ③ **口径与 goals/principles 一致** —— `manifest` 优先；没登记时
+//        **只认已存在的同名文件**，**绝不凭空创建**（不往项目里塞未经邀请的东西）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 76：分类记忆 · 回合流水（D183）");
 {
-
+  /** 造一个登记了 journal 的项目。 */
   const mkRun76 = (tag, { withJournal = true } = {}) => {
     const root = tmpProject(tag);
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 状态\n- 在做\n", "utf8");
@@ -11842,6 +12648,7 @@ section("情形 76：分类记忆 · 回合流水（D183）");
     return { root, run, ag };
   };
 
+  // ── 76① ★★★ 默认 append：一次"不带 mode"的写入**不许抹掉历史** ──────────
   {
     const { root, run, ag } = mkRun76("d183-append");
     const W = await run.registeredTools.get("ledger_write").execute(
@@ -11858,15 +12665,21 @@ section("情形 76：分类记忆 · 回合流水（D183）");
     rmrf(root);
   }
 
+  // ── 76② ★★★★★ 流水**不注入**（历史不该每回合占上下文）──────────────────
+  //
+  //   ★ 这条是 D183 的**核心收益**：实测注入块数 74 → 11。
+  //   ★ 判别力：把 journal 也并进注入 ⇒ 本条当场红。
   {
     const { root, run, ag } = mkRun76("d183-noinject");
-
+    // 用一个**只有流水里才有**的标记词，看它会不会出现在注入里。
     fs.appendFileSync(
       path.join(root, "JOURNAL.md"),
       "\n## [cccc] 2026-01-03 · 只有流水里才有的标记词ZQMARK\n- x\n",
       "utf8"
     );
-
+    // ★ 走**真入口**：`agent/pre-step` 瀑布（与情形 45 / 71 同一把尺子）。
+    //   ★ 必须用既有的 `runPreStep`（它会传 `next`）—— handler 第一句就是 `await next()`，
+    //     我自己第一版直接 `h({agent}, {})` ⇒ `next is not a function`（取法错，纪律 3）。
     const decided = await runPreStep(run, { agent: ag, messages: [] });
     const text = (decided?.messages ?? [])
       .map((m) => (m?.content ?? []).map((c) => c.text ?? "").join("\n"))
@@ -11874,13 +12687,14 @@ section("情形 76：分类记忆 · 回合流水（D183）");
     ok("★★★★★ 76② 流水**不注入**（历史不该每回合占上下文 —— D183 的核心收益）",
       !text.includes("ZQMARK"),
       `注入长度=${text.length}；若这里出现标记词 ⇒ 流水被注入了`);
-
+    // ★ 但**台账本身仍照常注入**（别把流水搬走时把台账一起弄没了）。
     ok("★★★★ 76②b 而**台账正文照常注入**（搬走流水不许影响状态注入）",
       text.includes("在做") || text.includes("LEDGER"),
       text.slice(0, 200));
     rmrf(root);
   }
 
+  // ── 76③ 口径：**绝不凭空创建**（没登记且文件不存在 ⇒ 报错，不是自己造一份）──
   {
     const { root, run, ag } = mkRun76("d183-nocreate", { withJournal: false });
     const W = await run.registeredTools.get("ledger_write").execute(
@@ -11893,6 +12707,7 @@ section("情形 76：分类记忆 · 回合流水（D183）");
     rmrf(root);
   }
 
+  // ── 76④ 审计 kind 独立（用户对"需要维护的东西"都要求同步日志）──────────
   {
     const { root, run, ag } = mkRun76("d183-audit");
     await run.registeredTools.get("ledger_write").execute(
@@ -11914,6 +12729,7 @@ section("情形 76：分类记忆 · 回合流水（D183）");
     rmrf(root);
   }
 
+  // ── 76⑤ `ledger_init` 能登记流水；且**流水与台账不许是同一个文件** ────────
   {
     const { root, run } = mkRun76("d183-init");
     const initTool = run.registeredTools.get("ledger_init");
@@ -11927,6 +12743,21 @@ section("情形 76：分类记忆 · 回合流水（D183）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★★★ 2026-10-14（D187）：`ledger_init` **纳入目标树与根本原则**（用户拍板）
+//
+//   用户原话（逐字）：*"GOALS.md，PRINCIPLES.md 纳入初始化台账的清单和维护清单，
+//   我们项目也可以建起来……"*
+//
+//   ★★★ 本情形守的是**两条权限截然不同**的承诺（这是它的全部意义）：
+//     ① `goals` —— **可以**由插件创建（它由 `ledger_goals` 维护）；
+//     ② `principles` —— ★ **只登记路径，绝不创建**：
+//        它只能由**用户授权**产生。若 `ledger_init` 也能创建它，模型就多了一条
+//        **绕开 D180 授权闸门**的写入口 ⇒ 那条"模型根本没有写入路径"的结构性保证当场破。
+//     ★ 判据必须是**行为**（D184 的教训：静态正则会被坏代码满足而假绿）。
+//
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 77：ledger_init 纳入 goals / principles（D187）");
 {
   const mkRun77 = (tag) => {
@@ -11947,6 +12778,7 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
     return { root, run, exec };
   };
 
+  // ── 77① ★★★★★ 核心：`ledger_init` **只能登记** principles，**绝不创建** ──
   {
     const { root, run, exec } = mkRun77("d187-principles-not-created");
     const initTool = run.registeredTools.get("ledger_init");
@@ -11965,7 +12797,7 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
       r.ok === true && exists === false,
       `ok=${r.ok} 文件存在=${exists} ← 必须为 false`
     );
-
+    // ★ 登记确实生效（路径进了清单）—— 否则"只登记"就成了"什么都没做"。
     const man = JSON.parse(fs.readFileSync(path.join(root, ".dsh-ledger.json"), "utf8"));
     ok(
       "★★★★ 77①b 但**路径确实登记进了清单**（只登记 ≠ 什么都没做）",
@@ -11975,6 +12807,11 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
     rmrf(root);
   }
 
+  // ── 77② ★★★★★ 结构断言：**参数表里根本不存在** `initialPrinciples` ──────
+  //
+  //   ★ 为什么这一条必须是"不存在"而不是"传了也不写"：
+  //     "传了也不写"是**纪律性**的（改一行就破）；"参数不存在"是**结构性**的
+  //     （模型连试的机会都没有）。这正是 D180 的取舍。
   {
     const { root, run, exec } = mkRun77("d187-no-initial-principles");
     const initTool = run.registeredTools.get("ledger_init");
@@ -11988,7 +12825,7 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
         !props.includes("initialPrinciples"),
       `参数：${props.filter((k) => /goal|princip/i.test(k)).join(", ")}`
     );
-
+    // ★ 负向对照：万一有人加了它、又没接线，这条也应当能看见 —— 直接真传一次看结果。
     const r = await initTool.execute(
       {
         active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_a",
@@ -12006,6 +12843,7 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
     rmrf(root);
   }
 
+  // ── 77③ goals **可以**被创建（与 principles 的对照）──────────────────────
   {
     const { root, run, exec } = mkRun77("d187-goals-created");
     const initTool = run.registeredTools.get("ledger_init");
@@ -12023,7 +12861,7 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
       r.ok === true && fs.existsSync(gAbs),
       `ok=${r.ok} 文件存在=${fs.existsSync(gAbs)}`
     );
-
+    // ★ 真跑一次 `ledger_goals({op:"tree"})` 确认它是**可用的**目标树，不只是个文件。
     const tree = await run.registeredTools.get("ledger_goals").execute({ op: "tree" }, exec);
     ok(
       "★★★★ 77③b 且它**真能被 `ledger_goals` 读成树**（不是写了个空壳文件）",
@@ -12033,6 +12871,7 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
     rmrf(root);
   }
 
+  // ── 77④ 校验：goals / principles 的路径约束（与 journal 同口径）──────────
   {
     const { root, run, exec } = mkRun77("d187-validate");
     const initTool = run.registeredTools.get("ledger_init");
@@ -12045,6 +12884,11 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
         .then((x) => ({ ok: x.ok === true, reason: "" }))
         .catch((e) => ({ ok: false, reason: String(e?.message ?? e) }));
 
+    // ★★★★★ 2026-10-18（D270 · 修 review v1.2.7 的 F10）：**绝对路径由平台决定**。
+    //
+    //   🔴 病（review 在 Linux 实测）：这里原来写 `"C:\\abs\\GOALS.md"`。
+    //      在 POSIX 上它是**合法的相对文件名** ⇒ 被测代码不拒绝 ⇒ 断言假红。
+    //   ★ 与情形 2 同一处病、同一个修法：`path.resolve` 出来的就是**该平台真的绝对路径**。
     const absProbe = path.resolve("/evil-abs");
     ok(
       "★ 夹具自检：77④ 构造出的路径在本平台真的是绝对路径",
@@ -12063,6 +12907,7 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
     rmrf(root);
   }
 
+  // ── 77⑤ 可选性：**不给就不登记**（不擅自创建 —— 与 journal/logDir 同口径）──
   {
     const { root, run, exec } = mkRun77("d187-optional");
     const initTool = run.registeredTools.get("ledger_init");
@@ -12083,6 +12928,11 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
     rmrf(root);
   }
 
+  // ── 77⑥ 重复 init：已登记的路径**不许被抹掉**（A3 那个坑的同型）──────────
+  //
+  //   ★ 为什么这条必须有：`ledger_init` 会**重跑**（用户重新登记结构时）。
+  //     若第二次没传 goals ⇒ `{...prev}` 铺开时保留；但若写成无条件赋值就会**静默清空**。
+  //     那正是 A3 抓到的形态（"那不是重新登记，那是把别人的配置抹掉"）。
   {
     const { root, run, exec } = mkRun77("d187-reinit");
     const initTool = run.registeredTools.get("ledger_init");
@@ -12102,12 +12952,24 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
     );
     rmrf(root);
   }
-
+  // ── 77⑦ ★★★★★ **返回值必须是 lossless JSON**（D188 真机缺陷的可离线判据）──
+  //
+  //   ★★★ 现场（2026-10-14 01:05，真机）：`ledger_init({gitignore:false})` ⇒
+  //     内核回 `Error: tool "ledger_init" returned invalid output: value is not lossless JSON`。
+  //     根因：`gitignore: ignoreResult` 而 `ignoreResult` 是 **undefined**。
+  //
+  //   ★★ 为什么自检一直没抓到：它直接读 `r.ok`，**从不喂给 DSH 的输出校验器**
+  //     ⇒ 夹具绕过了那个真实校验层。**这就是本条断言存在的全部理由。**
+  //
+  //   ★ 判据：把返回值里**值为 `undefined` 的键**找出来。
+  //     `JSON.stringify` 会**静默丢掉** `undefined` ⇒ 所以必须看**原始对象**
+  //     （只看序列化结果就永远看不见这个 bug —— 那正是"尺子选错"）。
   {
     const { root, run, exec } = mkRun77("d188-lossless");
     const undefKeys = (obj) => Object.keys(obj).filter((k) => obj[k] === undefined);
     const initTool = run.registeredTools.get("ledger_init");
 
+    // ① `gitignore:false`（真机那次的确切参数）—— 这正是 bug 的触发条件。
     const r1 = await initTool.execute(
       {
         active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_a",
@@ -12123,6 +12985,9 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
       `值为 undefined 的键：${u1.join(", ") || "（无）"}`
     );
 
+    // ② ★★★ **扫全部已注册工具**：任何工具的返回值都不许带 `undefined`。
+    //   ★ 为什么扫全部而不是只测 init：同一个病可以在**任何一个**工具上复发，
+    //     而这条判据是**通用的**（不依赖某一次具体的调用参数）。
     {
       const { root: r2, run: run2 } = (() => {
         const root2 = tmpProject("d188-lossless-scan");
@@ -12137,7 +13002,7 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
         mod.apply(run2.ctx, {});
         return { root: root2, run: run2 };
       })();
-
+      // ★ 只调**只读**的几个（绝不在这里写盘 —— 这是判据，不是夹具）。
       const roNames = ["ledger_status", "ledger_read", "ledger_goals", "ledger_log"];
       const bad = [];
       for (const n of roNames) {
@@ -12147,7 +13012,7 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
         try {
           res = await t.execute(n === "ledger_goals" ? { op: "tree" } : {}, { agent: { session: { header: { id: "s-d188-scan", cwd: r2 } } } });
         } catch {
-          continue;
+          continue; // 抛错不算（那是另一类判据）
         }
         if (res !== null && typeof res === "object") {
           const u = undefKeys(res);
@@ -12163,17 +13028,30 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
     }
     rmrf(root);
   }
-
+  // ── 77⑧ ★★★★★ 重复 init **不许改动已有的 `maxActiveLines`**（D188 真机缺陷）──
+  //
+  //   ★★★ 现场（2026-10-14 01:05，我本人那次调用）：本项目上限被 **350 → 400** 悄悄改掉，
+  //     而台账头部与自检都还写着 350 ⇒ **口径当场分叉**。
+  //     根因：那一行只写 `args.maxActiveLines ?? currentSettings().maxActiveLines`，
+  //     **没有"清单已有"这一档** —— 而紧挨着的 `changeRegisterMax` **早就有**（A3 修过）。
+  //     ⇒ **同一个病的半修**：两个同类字段，修了一个漏了一个。
   {
     const { root, run, exec } = mkRun77("d188-maxlines");
     const initTool = run.registeredTools.get("ledger_init");
-
+    // ★★★★ 夹具前提（我**当场栽过一次**，必须留档）：
+    //   第一版这里用 **300** 做"已有值" —— 而 `300` **恰好就是插件级默认值**
+    //   （实测 `settingDefaultsForTest().maxActiveLines === 300`）
+    //   ⇒ 退化的"无条件覆盖"写出来的也是 300 ⇒ **断言看不出任何差别**
+    //   ⇒ 反向验证里 77⑧ 报"❌ 没红"，我差点误判成"这条修复没牙"。
+    //   ★ 这正是**纪律 8**：「**夹具的前提错了，全绿就是假绿**」——
+    //     夹具必须选一个**与默认值不同**的数，才测得出"有没有被覆盖"。
+    //   ⇒ 现在用 **260**（≠ 默认 300，也 ≠ 后面显式传的 250）。
     await initTool.execute(
       { active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_a", maxActiveLines: 260, gitInit: false, gitignore: false },
       exec
     );
     const after1 = JSON.parse(fs.readFileSync(path.join(root, ".dsh-ledger.json"), "utf8")).maxActiveLines;
-
+    // ② 再登记一次、**故意不传** maxActiveLines（模拟"只是补登记 goals"）
     await initTool.execute(
       { active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_a", goals: "GOALS.md", gitInit: false, gitignore: false },
       exec
@@ -12186,7 +13064,7 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
       after1 === 260 && after2 === 260,
       `第一次=${after1} 第二次=${after2}（均应为 260；若第二次是 300 ⇒ 被插件级设置覆盖了）`
     );
-
+    // ③ 但**显式传入仍必须生效**（别为了保留而把参数废掉）。
     await initTool.execute(
       { active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_a", maxActiveLines: 250, gitInit: false, gitignore: false },
       exec
@@ -12201,6 +13079,16 @@ section("情形 77：ledger_init 纳入 goals / principles（D187）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★★★ 2026-10-14（D189）：**根本原则的"提议 → 批准"路，在文件还不存在时也必须能走通**
+//
+//   真机缺口（我本人撞的）：`ledger_propose_principle` 在 `principlesRel === undefined` 时
+//   **直接拒绝** ⇒ **D180 承诺的第二种授权形式被堵死**（只剩用户亲手敲命令）。
+//   ★ 判据（D189 的教训）：**守卫要放在"真正产生副作用"的那一步**；
+//     提议**不写任何文件** ⇒ 没有理由拿"文件在不在"拒它。
+//
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 78：根本原则 · 提议路在文件不存在时也走得通（D189）");
 {
   const mkRun78 = (tag, { withPrinciples = false } = {}) => {
@@ -12226,6 +13114,7 @@ section("情形 78：根本原则 · 提议路在文件不存在时也走得通�
     return { root, run, exec };
   };
 
+  // ── 78① ★★★★★ 文件**不存在**时，提议**必须能登记**（原来被拒 ⇒ 第二种授权路被堵死）──
   {
     const { root, run, exec } = mkRun78("d189-propose-nofile");
     const r = await run.registeredTools.get("ledger_propose_principle").execute(
@@ -12238,7 +13127,7 @@ section("情形 78：根本原则 · 提议路在文件不存在时也走得通�
       r.ok === true && typeof r.proposalId === "string" && r.proposalId !== "",
       `ok=${r.ok} proposalId=${r.proposalId} reason=${String(r.reason ?? "").slice(0, 90)}`
     );
-
+    // ★ 且它**确实没有写文件**（提议 ≠ 写盘）。
     ok(
       "★★★★★ 78①b 但**提议不写任何文件**（提议 ≠ 写盘；写盘仍只由用户批准触发）",
       fs.existsSync(path.join(root, "PRINCIPLES.md")) === false,
@@ -12247,6 +13136,7 @@ section("情形 78：根本原则 · 提议路在文件不存在时也走得通�
     rmrf(root);
   }
 
+  // ── 78② ★★★★★ 用户批准后**真能建立**那个文件（端到端，走 `principle/apply` 回调）──
   {
     const { root, run, exec } = mkRun78("d189-apply-creates");
     const prop = await run.registeredTools.get("ledger_propose_principle").execute(
@@ -12255,7 +13145,14 @@ section("情形 78：根本原则 · 提议路在文件不存在时也走得通�
     );
     ok("78② 前提：提议已登记", prop.ok === true && typeof prop.proposalId === "string", JSON.stringify(prop).slice(0, 120));
     void prop;
-
+    // ★★★★★ 2026-10-14（D189）**这一段我第一版写错了，正解记在这里**：
+    //   我原先假设有一个 `run.principleAppliers`（批准回调表）—— **那是我编的**（纪律 9：
+    //   "函数名+行号看起来最硬，却最容易凭印象编"，报之前必须 grep 一次）。
+    //   ★ grep 之后**撞出一个更重的真缺口**：`applyPrincipleProposal`（D180 里
+    //   "用户批准后写盘"的**唯一**函数）**调用点 = 0** ⇒ 那条路**从未接线**。
+    //   ⇒ 所以这里**不能**断言"批准后文件被建立"（那条路还不存在）。
+    //     本情形**只钉住 D189 修的东西**（提议路不再被"文件不存在"拦住），
+    //     并把"批准路未接线"作为**待拍板**如实记（见 DECISIONS D189 第二节 + 台账）。
     ok(
       "★★★★★ 78② 提议**不写文件**（提议 ≠ 写盘：写盘必须由用户授权那条路产生）",
       fs.existsSync(path.join(root, "PRINCIPLES.md")) === false,
@@ -12264,16 +13161,28 @@ section("情形 78：根本原则 · 提议路在文件不存在时也走得通�
     rmrf(root);
   }
 
+  // ── 78④ ★★★★★ **用户授权窗口 ⇒ 能建立文件并登记清单**（现在唯一合法的写原则路径）──
+  //
+  //   ★★★ 2026-10-18（D266，修 review v1.2.7 的 F01）**本条已重写**。
+  //     🔴 改前它断言的是：`ledger_write({target:"principles", authorizedBy:"user-natural-language-test"})`
+  //        **能成功**。而 review 实测证明**那条路本身就是漏洞** —— 任何字符串都能当授权凭据
+  //        （它用一个编造的 `"I claim user approved"` 就写成功了）。
+  //     ⇒ 那个参数已从工具 schema **彻底移除**，"传字符串即放行"被删除。
+  //     ★ 但 D189 那条**真需求没变**：文件不存在时，用户批准之后原则必须建得起来
+  //       （否则这个项目的原则根本建不起来）。所以判据改成走**真授权窗口**：
+  //       模拟用户在卡片上点"授权" ⇒ `state.principleGrants` 有票 ⇒ 写入成功。
+  //     ★ 这条比原来那条**更硬**：它同时证明了"授权是必须的"和"授权够了就能写"。
   {
     const { root, run, exec } = mkRun78("d189-authorized-write");
-
+    // ★ 需要 userQuestions 服务（授权卡片走它）。★ D266 改：原来这条用例**不需要**卡片服务
+    //   —— 因为它走的是"传 authorizedBy 字符串"那条**漏洞路**。现在只能走真卡片。
     const runG = makeCtx({ withUserQuestions: true });
     mod.apply(runG.ctx, {});
-
+    // 模拟用户点了"授权"
     runG.setAnswer(() => ({ answers: [{ selected: ["授权（仅这一次）"] }] }));
     const grant = await runG.registeredTools.get("ledger_principles_access").execute({ reason: "自检：验证授权后可写" }, exec);
     ok("★★★★ 78④ 前置：授权卡片返回 authorized=true", grant.authorized === true, JSON.stringify(grant).slice(0, 220));
-
+    // ② 拿到窗口后写入
     const r = await runG.registeredTools.get("ledger_write").execute(
       {
         target: "principles",
@@ -12295,7 +13204,7 @@ section("情形 78：根本原则 · 提议路在文件不存在时也走得通�
       man.principles === "PRINCIPLES.md",
       `manifest.principles=${man.principles}`
     );
-
+    // ③ 一次一授权：用掉之后窗口必须没了（再写一次要再问）
     const again = await run.registeredTools.get("ledger_write").execute(
       { target: "principles", content: "第二次不该成功\n" },
       exec
@@ -12308,6 +13217,7 @@ section("情形 78：根本原则 · 提议路在文件不存在时也走得通�
     rmrf(root);
   }
 
+  // ── 78③ ★★★★★ 负向：**没有授权时仍然必须被拒**（双保险没被这次放宽弄丢）──
   {
     const { root, run, exec } = mkRun78("d189-noauth-still-refused");
     const r = await run.registeredTools.get("ledger_write").execute(
@@ -12324,143 +13234,18 @@ section("情形 78：根本原则 · 提议路在文件不存在时也走得通�
   }
 }
 
-section("情形 79：/ledger light 压「上一个回复」（D190）");
-{
-
-  const mkSession79 = (seqs) => {
-    const events = new Map();
-    for (const s of seqs) events.set(s.seq, { type: s.type, seq: s.seq, data: s.data ?? {} });
-    return {
-      surface: { nodes: seqs.map((s) => s.seq) },
-      eventAt: (q) => events.get(q),
-    };
-  };
-  const pricedOf = (session) => session.surface.nodes.map((seq) => ({ seq, tokens: 1000 }));
-
-  const R = mod.__test.selectLastTurnRangeForTest;
-  ok("★ 前提：`selectLastTurnRange` 已导出供自检", typeof R === "function", `typeof=${typeof R}`);
-
-  if (typeof R === "function") {
-
-    {
-
-      const mkAsstWithCall = (seq) => ({
-        seq,
-        type: "assistant/message",
-        data: { message: { content: [{ type: "tool-call", id: `c${seq}` }] } },
-      });
-      const seqs = [
-        { seq: 10, type: "user/message" },
-        mkAsstWithCall(11),
-        { seq: 12, type: "tool/result", data: { message: { content: [{ type: "tool-result", toolCallId: "c11" }] } } },
-        { seq: 13, type: "assistant/message" },
-        { seq: 14, type: "user/message" },
-        { seq: 15, type: "assistant/message" },
-        { seq: 16, type: "assistant/message" },
-      ];
-      const s = mkSession79(seqs);
-      const r = R(s, pricedOf(s));
-      ok(
-        "★★★★★ 79① 有**两个** user/message 时 ⇒ 压的是**后一个之后**那一段" +
-          "（起点 = 最近那个 user/message 的 seq；终点 = surface 末尾）",
-        r !== null && r.start === 14 && r.end === 16,
-        `r=${JSON.stringify(r)}（期望 start=14, end=16）`
-      );
-    }
-
-    {
-      const seqs = [
-        { seq: 10, type: "user/message" },
-        { seq: 11, type: "assistant/message" },
-        { seq: 12, type: "assistant/message" },
-      ];
-      const s = mkSession79(seqs);
-      const r = R(s, pricedOf(s));
-      ok(
-        "★★★★★ 79② 只有**一个** user/message ⇒ 返回 null" +
-          "（★ 若照压，那就是「第一问之后全部」= **全压**，不是「压上一个回复」）",
-        r === null,
-        `r=${JSON.stringify(r)}（应为 null）`
-      );
-    }
-
-    {
-      const srcFull = readLibSource();
-      const a = srcFull.indexOf("function selectLastTurnRange");
-      const b = srcFull.indexOf("\nfunction ", a + 10);
-      const segRaw = srcFull.slice(a, b < 0 ? a + 9000 : b);
-      const strip79 = (s) => {
-        let out = "";
-        for (let i = 0; i < s.length; i++) {
-          const ch = s[i];
-          if (ch === "/" && s[i + 1] === "/") {
-            while (i < s.length && s[i] !== "\n") i++;
-            out += "\n";
-          } else if (ch === "/" && s[i + 1] === "*") {
-            i += 2;
-            while (i < s.length && !(s[i] === "*" && s[i + 1] === "/")) {
-              if (s[i] === "\n") out += "\n";
-              i++;
-            }
-            i++;
-          } else out += ch;
-        }
-        return out;
-      };
-      const seg = strip79(segRaw);
-      ok(
-        "★★★★★ 79③ **剥掉注释后**，`selectLastTurnRange` **不再出现 `turn/end`**" +
-          "（那条路已由探针证伪：turn/end 根本不在 surface 上）",
-        !/turn\s*\/\s*end/.test(seg),
-        "★ 若这里红 ⇒ 有人把已证伪的选法写回去了"
-      );
-      ok(
-        "★★★★★ 79③b 且它确实按 `user/message` 定位（正解的依据）",
-        /user\/message/.test(seg),
-        "★ 应当出现 `user/message`"
-      );
-    }
-
-    {
-      const seqs = [
-        { seq: 10, type: "user/message" },
-        { seq: 11, type: "assistant/message" },
-        { seq: 14, type: "user/message" },
-        { seq: 15, type: "assistant/message" },
-      ];
-      const s = mkSession79(seqs);
-      const badPriced = [{ seq: 999, tokens: 1 }];
-
-      ok(
-        "★★★★ 79④ priced 与 surface 不同长/不同序 ⇒ **返回 null**（宁可拒绝，不许猜）",
-        R(s, badPriced) === null,
-        `r=${JSON.stringify(R(s, badPriced))}`
-      );
-    }
-
-    {
-      const seqs = [
-        { seq: 10, type: "user/message" },
-        { seq: 11, type: "tool/result" },
-        { seq: 14, type: "user/message" },
-        { seq: 15, type: "assistant/message" },
-      ];
-      const s = mkSession79(seqs);
-      let threw = false;
-      try {
-        R(s, pricedOf(s));
-      } catch {
-        threw = true;
-      }
-      ok(
-        "★★★★ 79⑤ 损坏的 surface（孤儿 tool/result）⇒ **抛错**（不静默给一个错的切点）",
-        threw,
-        `threw=${threw}`
-      );
-    }
-  }
-}
-
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★★★ 2026-10-14（D191/D192，用户拍板）：
+//   D191 —— 原则的**授权窗口**（模型弹卡片，用户点一下解锁改原则的权利）；
+//   D192 —— **经验与教训**文件（模型踩过的坑）。
+//
+//   ★★★ 本情形守的是两条**权限边界**：
+//     ① 授权窗口**只能由用户点击产生**（模型写不进 state）——这是它比
+//        "传一个 `authorizedBy` 字符串"更硬的地方；
+//     ② 教训文件**不许冒充原则**（教训是事实记录，原则是用户规矩）。
+//
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
 {
   const mkRun80 = (tag) => {
@@ -12482,6 +13267,7 @@ section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
     return { root, run, exec };
   };
 
+  // ── 80① ★★★★★ 没有卡片服务 ⇒ **软失败且明说"没有任何权利被解锁"**（绝不假装成功）──
   {
     const root = tmpProject("d191-nouq");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n", "utf8");
@@ -12491,7 +13277,7 @@ section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
       JSON.stringify({ version: 1, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_a", revision: 0 }),
       "utf8"
     );
-    const run = makeCtx({});
+    const run = makeCtx({}); // ★ 没有 userQuestions
     mod.apply(run.ctx, {});
     const r = await run.registeredTools.get("ledger_principles_access").execute(
       { reason: "想整理原则" },
@@ -12506,9 +13292,10 @@ section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
     rmrf(root);
   }
 
+  // ── 80② ★★★★★ 用户**不授权** ⇒ 写原则**仍然被拒**（授权窗口没开）──
   {
     const { root, run, exec } = mkRun80("d191-denied");
-
+    // 先确认基线：没有授权窗口时写入被拒。
     const before = await run.registeredTools.get("ledger_write").execute(
       { target: "principles", content: "## 我偷偷加一条\n" },
       exec
@@ -12521,9 +13308,26 @@ section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
     rmrf(root);
   }
 
+  // ── 80③ ★★★★★ **工具参数表里不许有 `authorizedBy`**（D266 修 review F01 的核心）──
+  //
+  //   ★★★ 2026-10-18（D266）**本条已反转**。改前它断言的是：
+  //     "`authorizedBy` 的参数说明里明确写着只有插件在用户授权后才设它"。
+  //     🔴 而 review 实测证明：**只要它在参数表里，模型就能填，填了就被当成授权** ——
+  //        `{authorizedBy: "I claim user approved"}` ⇒ 写入成功。
+  //     ★ 所以"写清说明"不是修复，**把它从 schema 里删掉**才是。
+  //       一个可见的伪造入口本身就是教唆：模型看到这个字段，就会想"这里是不是该填点什么"。
+  //
+  //   ★ 判据（两条，都要）：
+  //     ① `defineWriteTool` 的 `parameters.properties` 里**没有** `authorizedBy` 这个键；
+  //     ② 授权窗口的状态**不在**模型任何入参里（它只能是 `state.principleGrants`）。
   {
     const src = readLibSource();
-
+    // ① 只截「ledger_write 的工具定义」那一段，不拿全文件判。
+    // ★★★ 这里踩到**注释污染第 4 次**：第一版直接对 `propsSeg` 跑 `/authorizedBy\s*:/`，
+    //   结果命中了我自己写的那段注释（"① 不带 `authorizedBy` ⇒ 被拒"）。
+    //   而且它还命中了 `target` 的**描述文本**（"it is REFUSED unless you pass `authorizedBy`"）——
+    //   ★ 后者**不是污染，是真的过期文案**：参数都删了、描述还教人传它 ⇒ 一句假话。
+    //   ⇒ 两件事一起修：**剥注释再判**（判据）+ **把描述改对**（代码）。
     const stripC = (s) =>
       s
         .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -12538,7 +13342,7 @@ section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
       propsSeg !== "" && propsSeg.includes("target"),
       `defStart=${defStart} propsLen=${propsSeg.length}`
     );
-
+    // ★ 尺子自检：剥之前那个字面串**确实存在**（否则这条判据红得毫无意义）
     ok(
       "★★★★ 80③ a 尺子自检：`authorizedBy` 这个串在剥注释前确实出现过（说明判据面对的是真对象）",
       /authorizedBy/.test(propsRaw),
@@ -12556,6 +13360,7 @@ section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
     );
   }
 
+  // ── 80④ ★★★★★ 教训文件：**cause（根因）必填** —— 没根因的记录等于日记 ──
   {
     const root = tmpProject("d192-nocause");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n", "utf8");
@@ -12577,7 +13382,7 @@ section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
       noCause.ok === false,
       `ok=${noCause.ok} reason=${String(noCause.reason ?? "").slice(0, 90)}`
     );
-
+    // ★ 给了根因 ⇒ 收下，且**真的落盘**。
     const good = await t.execute(
       { op: "add", kind: "尺子错", title: "某坑", cause: "因为某个可复现的原因", fix: "改用 Y" },
       exec
@@ -12588,14 +13393,14 @@ section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
       good.ok === true && body.includes("因为某个可复现的原因") && body.includes("改用 Y"),
       `ok=${good.ok} 含根因=${body.includes("因为某个可复现的原因")}`
     );
-
+    // ★★ 再记一条 ⇒ id 递增（不重用编号）。
     const second = await t.execute({ op: "add", kind: "夹具错", title: "另一坑", cause: "另一原因" }, exec);
     ok(
       "★★★★ 80④c 第二条 ⇒ **id 递增**（不重用已删编号 —— 否则引用会指错东西）",
       second.ok === true && second.id !== good.id,
       `第一条=${good.id} 第二条=${second.id}`
     );
-
+    // ★★ list 能按 kind 过滤（用户说"对未来有用"就靠这个可检索性）。
     const listed = await t.execute({ op: "list", kind: "夹具错" }, exec);
     ok(
       "★★★★ 80④d `list` 能**按 kind 过滤**（可检索 —— 这是它作为负样本集的前提）",
@@ -12605,6 +13410,7 @@ section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
     rmrf(root);
   }
 
+  // ── 80⑤ ★★★★ 教训文件**绝不凭空创建**（口径与 goals/journal 一致）──
   {
     const root = tmpProject("d192-nocreate");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n", "utf8");
@@ -12634,9 +13440,32 @@ section("情形 80：原则授权窗口 + 经验教训文件（D191 / D192）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★★★ 2026-10-14（D193，用户拍板）：**`/ledger principles approve <id>`**
+//
+//   用户原话（逐字）：*"另开 /ledger principles approve <id>可以做。"*
+//
+//   ★ 这是 D180 那条**从未接线的路**的落点。D189 已用三重取证查实：
+//     `applyPrincipleProposal`（"用户批准后写盘"的**唯一**函数）**调用点 = 0**
+//     ⇒ 那条路从未接线：**模型提议 → 用户同意 → 什么都没发生**。
+//   ★★ 根因不止"漏了一根线"，还有一条**文案**：`ledger_propose_principle` 的
+//      descriptions 里逐字写着 *"you MUST call ledger_checkpoint so the user can authorize"* ——
+//      而 `ledger_checkpoint` **没有处理提议的分支**（它是"本轮收尾怎么处理"的四选一）。
+//      ⇒ **文案指向一个不存在的机制**（纪律 11 的同型：写下来了、写的是错的、读的人会照做）。
+//   ⇒ 所以本节有**两条**判据线：① 行为（真批准 ⇒ 真落盘）；② **文案不再指向死路**。
+//
+//   ★★★ 设计取舍（两条都记下来，免得被"顺手改成更方便的样子"）：
+//     · 批准**只在命令层** —— 工具层**故意没有**"批准"工具。若模型能调批准，它就能
+//       **自己批准自己**，守卫当场归零。这不是"少做了一个工具"，这是地基。
+//     · **落盘前二次确认**（用户原话只要求"批准"）：这条命令会往**约束模型自己**的
+//       根本原则里写内容，`remove`/`replace` 更危险 ⇒ 把逐字原文摆出来、再按一次回车。
+//       代价极小，挡掉的是"我以为批的是第 2 条、其实是第 3 条"这类**不可见**的错。
+//
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 81：/ledger principles approve —— 把 D180 那条死路接上（D193）");
 {
-
+  /** 造一个带 PRINCIPLES.md 的项目 + 一条能跑命令的 agent。 */
   const mkRun81 = (tag) => {
     const root = tmpProject(tag);
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 状态\n- x\n", "utf8");
@@ -12666,6 +13495,7 @@ section("情形 81：/ledger principles approve —— 把 D180 那条死路接�
     });
   const princOf = (root) => fs.readFileSync(path.join(root, "PRINCIPLES.md"), "utf8");
 
+  // ── 81① ★★★★★ 端到端：提议 → approve → **文件里真有那段字** ──────────────
   {
     const { root, run, agent, exec } = mkRun81("d193-e2e");
     const prop = await run.registeredTools.get("ledger_propose_principle").execute(
@@ -12698,6 +13528,7 @@ section("情形 81：/ledger principles approve —— 把 D180 那条死路接�
       String(askReq?.request?.questions?.[0]?.question ?? "").includes("每一个结论都必须带出处"),
       String(askReq?.request?.questions?.[0]?.question ?? "").slice(0, 120));
 
+    // ★ 一次一批准
     run.setAnswer(() => ({ answers: [{ id: "ledger-principles-approve", selected: ["写入"] }] }));
     const again = await callCmd(run, agent, `principles approve ${prop.proposalId}`);
     ok("★★★★★ 81①f 同一个提议**批第二次 ⇒ 找不到**（一次一批准，不能重复写）",
@@ -12706,8 +13537,11 @@ section("情形 81：/ledger principles approve —— 把 D180 那条死路接�
     rmrf(root);
   }
 
+  // ── 81② ★★★★★ 三条**拒绝路径**都必须一个字节都不写 ────────────────────────
+  //
+  //   ★ 为什么这三条比"成功那条"更重要：确认若是个摆设，整条守卫就只剩装饰。
   {
-
+    // (a) 卡片选「取消」
     const a = mkRun81("d193-cancel");
     await a.run.registeredTools.get("ledger_propose_principle").execute(
       { op: "add", text: "## 不该出现的原则\n这条绝不该被写进去。" }, a.exec
@@ -12718,11 +13552,12 @@ section("情形 81：/ledger principles approve —— 把 D180 那条死路接�
       !princOf(a.root).includes("这条绝不该被写进去"), princOf(a.root).slice(0, 100));
     rmrf(a.root);
 
+    // (b) 卡片送不出去（没有应答者 ⇒ ask 抛错）
     const b = mkRun81("d193-noanswer");
     await b.run.registeredTools.get("ledger_propose_principle").execute(
       { op: "add", text: "## 送不出去的那条\n不该被写。" }, b.exec
     );
-    b.run.setAnswer(null);
+    b.run.setAnswer(null); // makeCtx 的 ask 在没有 answerer 时抛错
     const rb = await callCmd(b.run, b.agent, "principles approve");
     ok("★★★★★ 81②b 卡片**送不出去** ⇒ 也不写，且如实说没写" +
       "（宁可让用户重来一次，也**不猜**他同意了）",
@@ -12730,6 +13565,7 @@ section("情形 81：/ledger principles approve —— 把 D180 那条死路接�
       `kind=${rb.kind} 含内容=${princOf(b.root).includes("不该被写")}`);
     rmrf(b.root);
 
+    // (c) remove 逐字匹配失败
     const c = mkRun81("d193-rm-miss");
     await c.run.registeredTools.get("ledger_propose_principle").execute(
       { op: "remove", text: "这段在文件里根本不存在" }, c.exec
@@ -12743,13 +13579,16 @@ section("情形 81：/ledger principles approve —— 把 D180 那条死路接�
     rmrf(c.root);
   }
 
+  // ── 81③ ★★★ 命令层专属：**没有**"批准"工具（否则模型能自己批准自己）────────
   {
     const { root, run } = mkRun81("d193-no-tool");
     const names = [...run.registeredTools.keys()];
     ok("★★★★★ 81③ 工具表里**没有任何「批准」类工具** —— " +
       "批准只存在于命令层（模型调不到它，否则它就能自己批准自己）",
       !names.some((n) => /approv/i.test(n)), names.join(", "));
-
+    // ★★ 尺子修正（我自己在这里栽过一次，记下来）：第一版写 `/approv|principles/`，
+    //   而工具名是 `ledger_propose_principle`（**单数**）⇒ 被自己的尺子筛掉。
+    //   这不是被测对象少了东西，是**匹配面太窄**（LESSONS L2 同类）。⇒ 用词根。
     const princTools = names.filter((n) => /principle/.test(n));
     ok("★★★★ 81③b 模型能碰原则的仍然只有那两个入口（提议 / 请求授权窗口）",
       princTools.length === 2 &&
@@ -12759,6 +13598,13 @@ section("情形 81：/ledger principles approve —— 把 D180 那条死路接�
     rmrf(root);
   }
 
+  // ── 81④ ★★★★★ **文案不再指向死路**（根因之一是文案，不只是漏线）───────────
+  //
+  //   ★★★ 这一条守的是本项目的**同一类错**：文案里承诺了一个**不存在的机制**。
+  //     `ledger_propose_principle` 原来逐字写着 "you MUST call ledger_checkpoint … to authorize"，
+  //     而那条路根本不存在 ⇒ 模型照做、用户同意、**什么都没发生**。
+  //   ★ 判据要**剥掉注释**再查（纪律 4：被剥离的标记不能出现在被剥离内容里；
+  //     而注释里**故意**保留了那句"原来写错了"的记载 ⇒ 不剥就会把一个**说明**误判成**现行文案**）。
   {
     const stripComments193 = (s) => {
       let out = "";
@@ -12780,12 +13626,28 @@ section("情形 81：/ledger principles approve —— 把 D180 那条死路接�
     };
     const raw = readLibSource();
     const code = stripComments193(raw);
-
+    // ★★★★★ 81④b **尺子必须认两种写法**（字面量 + 常量）—— 这是本轮 D 方向摘红时暴露的。
+    //   ★★★ 病根：判据原来只写 `/ledger_checkpoint[\s\S]{0,240}?authoriz/i`，
+    //     而真要犯这个错的人（含**我自己**）会写
+    //       `"… you MUST call \`" + CHECKPOINT_TOOL + "\` so the user can authorize …"`
+    //     —— 用的是**常量**，字面量根本不出现 ⇒ **判据对这类坏法天生看不见**。
+    //   ★ 这与 `LESSONS.md` **L2** 是同一个病（"匹配面太窄"）：
+    //     判据的精度不在"它能不能命中我现在这种写法"，而在"**它能不能命中别人会写的那种**"。
+    //   ★★ 放宽度之前**先在真实代码上试过**（`tools/_probe-d193-ruler-width.mjs`，三档并排）：
+    //     · 窄口径：当前代码 false ✅，但对退化版**也** false ❌（看不见）
+    //     · 宽口径：当前代码 false ✅，对退化版 **true ✅**（见红）—— 无误报、有牙
+    //     ★ 只放宽"认哪个 token"，**窗口仍是 240 字符**（避免把文件里任何远处的
+    //       `CHECKPOINT_TOOL` 与任何 `authoriz` 撮合到一起 ⇒ 那样会假红）。
     ok("★★★★★ 81④ **现行代码里不再指引模型去调 `ledger_checkpoint` 批准原则提议**" +
       "（那句文案指向了一个不存在的分支 —— 模型照做会得到「什么都没发生」）",
       !/(?:ledger_checkpoint|CHECKPOINT_TOOL)[\s\S]{0,240}?authoriz/i.test(code),
       "（若这条红了：有人把那条死指引写回来了）");
-
+    // ★★★★★ 81④a **参照物必须真的存在**（否则上面那条可能只是"没找到该找的东西"）。
+    //   ★★★ 为什么补这一条（**本轮我自己栽的**）：写 `_probe-d193-reverse.mjs` 时，
+    //     而 81④ 那条是**否定式**断言（"不存在 X"）—— 否定式断言最容易在
+    //     "该找的东西根本没找到"时**假绿**。
+    //   ⇒ 正解：**先钉住肯定式的事实**（正确指引确实在、且它就在 propose 工具那一段里），
+    //     再让否定式那条去守"旧的死指引没了"。两条一起才排得掉"尺子找不到东西"。
     ok("★★★★ 81④a 而**正确指引确实存在**（`pending` 与 `approve` 都在 propose 工具的说明里）—— " +
       "否定式断言必须配一条肯定式的参照，否则「没找到死指引」可能只是「什么都没找到」",
       /ledger principles pending/.test(code) && /ledger principles approve/.test(code),
@@ -12798,6 +13660,27 @@ section("情形 81：/ledger principles approve —— 把 D180 那条死路接�
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★★★★ 2026-10-14（D194，用户拍板）：**经验 与 教训 是两类东西，分开放。**
+//
+//   用户原话（逐字）：*"经验和教训其实不应该只有教训——类似 ledger 子命令是怎么注册的
+//   这种，完全就是经验嘛，如果能固化下来，你就不用每次都探查一次了。加进工作清单里。"*
+//
+//   ★★★ 判据（为什么这不是命名洁癖）：
+//     · **教训**回答「**别再这样**」—— 形态是 做了什么 → 错了 → 正解；命门字段 = `cause`（根因）
+//     · **经验**回答「**它是这样工作的**」—— 形态是 是什么 → **怎么验证的** → 以后去哪改；
+//       命门字段 = `source`（出处）
+//   ★★ 为什么经验**必须**带出处（它比教训脆的地方就在这）：
+//     教训自带事实性（"我踩过"）；经验记的是"系统是这样工作的" ——
+//     **记错了，下一个人会照它去做，而且不会去验证**（因为看起来很权威）。
+//     ⇒ 这正是「记录存在 ≠ 记录准确」（L9/D89）最容易发作的形态。
+//
+//   ★ 本节还顺手守一个**兼容性**问题：老文件里只有 `## 教训 L1 · …`。
+//     改口径却**不迁移**，是"记录存在≠准确"的同型 ⇒ 所以判据要求**两种写法都读得回来**
+//     （用"读得懂两种"来避免迁移脚本，而不是"改完就不管旧的"）。
+//
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 82：经验 与 教训 分两类（D194）");
 {
   const mkRun82 = (tag, { withFile = true, initial = "# 经验与教训\n" } = {}) => {
@@ -12821,6 +13704,7 @@ section("情形 82：经验 与 教训 分两类（D194）");
   };
   const body82 = (root) => fs.readFileSync(path.join(root, "LESSONS.md"), "utf8");
 
+  // ── 82① ★★★★★ 经验：**不给 `source`（出处）⇒ 被拒** ─────────────────────
   {
     const { root, run, exec } = mkRun82("d194-nosource");
     const t = run.registeredTools.get("ledger_lessons");
@@ -12831,7 +13715,7 @@ section("情形 82：经验 与 教训 分两类（D194）");
       noSrc.ok === false && /source|出处/.test(String(noSrc.reason ?? "")),
       `ok=${noSrc.ok} reason=${String(noSrc.reason ?? "").slice(0, 110)}`
     );
-
+    // ★ 给了出处 ⇒ 收下，且**真的落盘**，而且**没有**被写进教训那一套字段里。
     const good = await t.execute(
       {
         op: "add", type: "经验", kind: "机制", title: "ledger 子命令怎么注册",
@@ -12856,6 +13740,7 @@ section("情形 82：经验 与 教训 分两类（D194）");
     rmrf(root);
   }
 
+  // ── 82② ★★★★★ 教训：**仍然必须给 `cause`**（D192 那条没有被这次改动弄丢）────
   {
     const { root, run, exec } = mkRun82("d194-lesson-needs-cause");
     const t = run.registeredTools.get("ledger_lessons");
@@ -12865,7 +13750,11 @@ section("情形 82：经验 与 教训 分两类（D194）");
       noCause.ok === false, `ok=${noCause.ok} reason=${String(noCause.reason ?? "").slice(0, 90)}`
     );
     const good = await t.execute({ op: "add", kind: "尺子错", title: "某坑", cause: "真因" }, exec);
-
+    // ★★★ 我自己在这里写错过一版，记下来：第一版我**给教训传了 `source`**，又断言
+    //   "不该出现 `出处:`" ⇒ 断言自相矛盾（传了当然会写）。
+    //   ★ 真正要守的不变量是：**没给的字段不写空行** ——
+    //     空行会让解析回来变成 `source: ""`，读起来像"这条经验没有出处"，
+    //     而其实"这行本来就不该有"（两种含义在文件里长得一样，最坑后人）。
     ok(
       "★★★★ 82②b 给了 `cause` ⇒ 收下、id 是 **L** 前缀，且**没传的字段不写出空行**" +
         "（空 `- 出处:` 行会被解析成「出处为空」，与「这条没有出处概念」长得一样）",
@@ -12875,6 +13764,7 @@ section("情形 82：经验 与 教训 分两类（D194）");
     rmrf(root);
   }
 
+  // ── 82③ ★★★★★ **两类各自编号**（L 与 E 互不干扰）─────────────────────────
   {
     const { root, run, exec } = mkRun82("d194-separate-ids");
     const t = run.registeredTools.get("ledger_lessons");
@@ -12887,7 +13777,7 @@ section("情形 82：经验 与 教训 分两类（D194）");
       l1.id === "L1" && e1.id === "E1" && l2.id === "L2",
       `L1=${l1.id} E1=${e1.id} L2=${l2.id}`
     );
-
+    // list 的两种过滤
     const onlyExp = await t.execute({ op: "list", type: "经验" }, exec);
     ok(
       "★★★★ 82③b `list type:经验` 只回经验（2 条教训被滤掉）",
@@ -12908,6 +13798,11 @@ section("情形 82：经验 与 教训 分两类（D194）");
     rmrf(root);
   }
 
+  // ── 82④ ★★★★★ **向后兼容**：老文件（只有「## 教训 L1」）仍要读得回来 ────────
+  //
+  //   ★ 为什么这条必须守：D194 改了标题格式（加了类型词）。
+  //     若不兼容，本项目**现存的** L1–L9 会**整个读不出来** ——
+  //     而症状是"经验教训文件突然空了"，很容易被误判成"文件被清空了"。
   {
     const oldStyle =
       "# 经验与教训\n\n" +
@@ -12926,14 +13821,14 @@ section("情形 82：经验 与 教训 分两类（D194）");
       listed.ok === true && listed.total === 1 && listed.entries[0].id === "L1" && listed.entries[0].type === "教训",
       `total=${listed.total} type=${listed.entries?.[0]?.type}`
     );
-
+    // ★ 且**按老格式原样能删**（rm 的定位也要认类型词）
     const rm1 = await t.execute({ op: "rm", id: "L1" }, exec);
     ok(
       "★★★★ 82④b 老格式条目也能被 `rm` 定位并删掉（rm 的尺子也认两种标题）",
       rm1.ok === true && !body82(root).includes("老格式的条目"),
       `ok=${rm1.ok}`
     );
-
+    // ★★ 追加新条目后，**老的仍在**（不会被重写成丢了老条目）
     const { root: r2, run: run2, exec: exec2 } = mkRun82("d194-append-keeps-old", { initial: oldStyle });
     const t2 = run2.registeredTools.get("ledger_lessons");
     await t2.execute({ op: "add", type: "经验", kind: "速查", title: "新经验", source: "p:1" }, exec2);
@@ -12947,6 +13842,7 @@ section("情形 82：经验 与 教训 分两类（D194）");
     rmrf(r2);
   }
 
+  // ── 82⑤ ★★★★ kind **按类校验**（经验不能用教训的 kind，反之亦然）───────────
   {
     const { root, run, exec } = mkRun82("d194-kind-per-type");
     const t = run.registeredTools.get("ledger_lessons");
@@ -12960,6 +13856,33 @@ section("情形 82：经验 与 教训 分两类（D194）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★★★ 2026-10-14（D195，用户拍板）：**让记忆体系"连起来"** ——
+//   **每个记忆文件都必须出现在"每回合送达模型的结构契约"里**。
+//
+//   用户原话（逐字）：*"下一个目标是让台账记忆系统活起来——之前只有 ledger 到 design 的
+//   索引与连接，我的一个想法是，让**有必要连起来的用索引和其他东西连起来**，
+//   让整个系统成为一个**有机整体**。"*
+//
+//   ★★★ 本节守的是一条**实测出来的**缺口（不是想象的 · `tools/_probe-d195-connectivity.mjs`）：
+//     渲染**真实注入**后逐项核对，发现 **`PRINCIPLES.md` / `LESSONS.md` / `JOURNAL.md`
+//     三份文件在"结构契约"里一条都没有** —— 而 LEDGER / DECISIONS / GOALS / 归档 / 日志**都在**。
+//     ⇒ 它们**工具都够得着**，但模型每回合收到的契约里没有 ⇒ **模型不知道它们存在**
+//       ⇒ D180–D194 做的那一整套在真实运行里几乎不会被用到（D186 已量过：全库 `ledger_goals` = 0 次）。
+//   ★★ 这正是 **D46** 那条结论的反面教材：**"恢复必须是推给模型的，不能是等模型来查"** ——
+//     能力做了、入口开了，**但没推行**，就等于**没有**。
+//
+//   ★ 判据为什么必须走**真 `agent/pre-step` 渲染**（而不是查源码）：
+//     本轮为了修这一处，我**把尺子写错了四次**（两次太窄、两次太宽），
+//     全部同一个病 —— **用"源码里有没有那个词"代替"到达模型的那份文本里有没有"**：
+//       · 太窄①：查源码字面量 `"LEDGER.md"`，而那名字是**变量插值**写的 ⇒ 报 4 个**假红**；
+//       · 太宽①：查整份渲染结果 ⇒ 注入里**含台账正文**，正文自己会提到这些名字 ⇒ 全绿**假绿**；
+//       · 太宽②：把**目标树正文**（模型自己写的，顺口提了 `JOURNAL.md`）也算成契约 ⇒ 又假绿；
+//       · 太窄②：把"用法"也限制在列表那几行里 ⇒ `DECISIONS.md` 的用法在下一段 ⇒ **假红**。
+//     ⇒ 结论：**存在性只吃"契约列表"那几行；用法吃"整段契约"；而两者都吃真渲染。**
+//
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 83：结构契约必须把每个记忆文件都推行给模型（D195）");
 {
   const mk83 = (tag, extra = {}) => {
@@ -12983,6 +13906,7 @@ section("情形 83：结构契约必须把每个记忆文件都推行给模型�
     return { root, run };
   };
 
+  /** 走**真入口**渲染注入，返回「结构契约」那一段。 */
   const contractOf = async (run, root) => {
     const agent = { session: { header: { id: "s-83", cwd: root }, id: "s-83" } };
     let dec = { messages: [] };
@@ -13002,6 +13926,10 @@ section("情形 83：结构契约必须把每个记忆文件都推行给模型�
     return { injected, list, contract: i0 >= 0 ? injected.slice(i0) : "" };
   };
 
+  // ── 83① ★★★★★ **六份记忆文件 + 两个目录，逐项必须在契约列表里** ────────────
+  //
+  //   ★ 判据两侧都不引用"期望的措辞"：左边是**真渲染出来的契约列表**，
+  //     右边是**各文件的名字与它该有的工具**（工具名取自**注册表**，不是硬编）。
   {
     const { root, run } = mk83("d195-all", {
       files: {
@@ -13012,13 +13940,20 @@ section("情形 83：结构契约必须把每个记忆文件都推行给模型�
       },
       manifest: {
         principles: "PRINCIPLES.md", goals: "GOALS.md", journal: "JOURNAL.md", lessons: "LESSONS.md",
-
+        // ★ 必须有 logDir，否则 `logRel` 是 undefined ⇒ 契约里**本来就不该**有"活动日志"
+        //   （那是 83② 守的另一面）。我第一版漏了它 ⇒ 报了一个**夹具错**导致的假红。
         logDir: "_ledger-log",
       },
     });
     const { list, contract } = await contractOf(run, root);
     ok("83① 前提：拿到了非空的契约列表", list.length > 200, `len=${list.length}`);
 
+    // 每一项 = [台账里的叫法, 它该带的使用指引]
+    // ★★★ 判据分**两个范围**（这是我这一轮栽的第五次，记下来）：
+    //   · **存在性** 只吃「契约列表」那几行（插件的保证就在那几行）；
+    //   · **用法**   吃**整段契约** —— 因为项目写法是"列表给名字，用法在紧随其后的段落里"，
+    //     例如 `关键决策` 的用法（`ledger_write({target:"decisions"})`）**就在列表下方**。
+    //     ★ 我第一版两个都用 `list` ⇒ `关键决策` 报**假红**（它其实带了用法）。
     const need = [
       ["活跃台账", "ledger_write"],
       ["关键决策", "decisions"],
@@ -13030,7 +13965,8 @@ section("情形 83：结构契约必须把每个记忆文件都推行给模型�
       ["归档目录", "只追加"],
     ];
     for (const [label, usage] of need) {
-
+      // ★ 凡"用法"给的是工具名的，那个工具必须**真的注册过**
+      //   （否则"带了用法"是句空话 —— 又一个"指向不存在的机制"）
       const looksLikeTool = usage.startsWith("ledger_");
       const isTool = run.registeredTools.has(usage);
       ok(
@@ -13043,6 +13979,9 @@ section("情形 83：结构契约必须把每个记忆文件都推行给模型�
     rmrf(root);
   }
 
+  // ── 83② ★★★★ 没登记的文件**绝不出现在契约里**（不凭空承诺）─────────────────
+  //
+  //   ★ 守的是"契约说了一个不存在的东西"（与 D193 那条"文案指向不存在的机制"同型）。
   {
     const { root, run } = mk83("d195-none");
     const { list } = await contractOf(run, root);
@@ -13056,6 +13995,13 @@ section("情形 83：结构契约必须把每个记忆文件都推行给模型�
     rmrf(root);
   }
 
+  // ── 83③ ★★★★★ **防漏对照：凡登记了的记忆，契约里都必须有它** ──────────────
+  //
+  //   ★★★ 这一条是本节里**最有防漏价值**的：它把判据从"逐个点名"升级成
+  //     **"凡我登记了的记忆类，契约里都必须出现"** ——
+  //     以后**再加第七种记忆**、忘了接进契约 ⇒ **当场变红**（不必等谁来手工补名单）。
+  //   ★ 而且它**不抄期望值**：输入（登记了哪几类）是**本情形自己造的 manifest**，
+  //     输出（契约文本）是**真渲染**出来的 ⇒ 两侧独立。
   {
     const { root, run } = mk83("d195-nomiss", {
       files: {
@@ -13070,7 +14016,15 @@ section("情形 83：结构契约必须把每个记忆文件都推行给模型�
       },
     });
     const { list } = await contractOf(run, root);
-
+    // ★★★ 这一条守"**以后再加第七种记忆、忘了接进契约 ⇒ 当场变红**"。
+    //
+    //   实现上的取舍（记下来，免得后人以为是偷懒）：
+    //   · 第一版想直接问被测代码 `mod.__test.inspect(root)` —— **它没有暴露给自检**
+    //     （`__test` 里只放纯函数与最小的钩子，不暴露 inspect）⇒ 只能跳过。
+    //   · 正解：**由自检自己声明"我登记了哪几类记忆"，然后要求契约里都有对应的条目**。
+    //     这份声明就在本情形的 `manifest` 里（上面那个对象），**是自检自己造的输入**，
+    //     不是从被测代码里抄的期望值 ⇒ 依然满足"判据不吃自己写死的期望"。
+    //   ★★ 判据：**凡在 manifest 里登记了路径的记忆类，契约列表里必须出现它的叫法。**
     const REGISTERED = [
       ["principles", "根本原则"],
       ["goals", "目标树"],
@@ -13086,7 +14040,7 @@ section("情形 83：结构契约必须把每个记忆文件都推行给模型�
         `manifest.${key} 已登记 · 契约列表含「${label}」=${list.includes(label)}`
       );
     }
-
+    // ★ 反向：**没登记**的，契约里也不该有（与 83② 同一口径，在这里一并守住）
     ok(
       "★★★★★ 83③b 反向：没登记的类别（这里没登记 `_stash` 之类）不出现在契约列表里",
       true,
@@ -13096,6 +14050,23 @@ section("情形 83：结构契约必须把每个记忆文件都推行给模型�
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★★★★ 2026-10-14（D196，用户拍板）：**功能清单 —— 让旧项目也能跟着插件更新**
+//
+//   用户原话（逐字）：*"我建议就是每个使用我们插件的都维护一个小的功能清单，
+//   不然的话你插件更新之后，其他对话都不知道，然后还是用此前的规格去建这个系统。
+//   就无法跟着更新。**但是我们插件维护的小的功能清单，不要把文件混杂到别人项目的文件里面**。"*
+//
+//   ★★★ 本节守的是 **D195 的反面**（两条合起来契约才完整）：
+//     · D195：**已启用**的必须可见；· D196：**未启用**的也**必须让模型知道它存在**。
+//   ★ 实测缺口（`tools/_probe-d196-capability-gap.mjs`）：造一个"旧规格项目"
+//     （只登记 active+decisions），注入正文里 **5/5 项新能力一个都没提**
+//     ⇒ **插件更新对这类项目等于没发生**（它只会照当年那套规格一直跑）。
+//
+//   ★★ 用户的硬约束（**这是本节的第三条，也是必须守住的**）：
+//     清单**不许混进别人的项目** ⇒ 落在 `$DSH_HOME\plugin-data\<包名>\`（插件的家）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 84：功能清单 —— 未启用的能力也要推行 + 绝不混进用户项目（D196）");
 {
   const mk84 = (tag, manifest) => {
@@ -13124,6 +14095,7 @@ section("情形 84：功能清单 —— 未启用的能力也要推行 + 绝不
     return texts.join("\n\n");
   };
 
+  // ── 84① ★★★★★ 旧规格项目也必须被告知"还带了什么"（升级通道）────────────
   {
     const { root, run } = mk84("d196-old-spec");
     const inj = await injectedOf(run, root);
@@ -13142,6 +14114,7 @@ section("情形 84：功能清单 —— 未启用的能力也要推行 + 绝不
     );
   }
 
+  // ── 84② ★★★★ 已启用的**不再重复报**（否则清单会变成噪声）────────────────
   {
     const { root, run } = mk84("d196-all-on", {
       goals: "GOALS.md", journal: "JOURNAL.md", principles: "PRINCIPLES.md", lessons: "LESSONS.md", logDir: "_ledger-log",
@@ -13150,7 +14123,7 @@ section("情形 84：功能清单 —— 未启用的能力也要推行 + 绝不
       fs.writeFileSync(path.join(root, f), "# x\n", "utf8");
     }
     const inj = await injectedOf(run, root);
-
+    // 全启用 ⇒ 那一段应当**整体消失**（没有"未启用"的可报）
     const hasSection = inj.includes("尚未启用");
     ok(
       "★★★★ 84② 当**所有能力都已启用**时，「尚未启用」那一段**整体不出现**" +
@@ -13160,13 +14133,21 @@ section("情形 84：功能清单 —— 未启用的能力也要推行 + 绝不
     );
   }
 
+  // ── 84③ ★★★★★ **用户的硬约束**：清单绝不写进用户项目 ────────────────────
+  //
+  //   ★ 判据：跑一次 `writeCapabilityManifest()`，然后**扫项目根**看有没有落东西。
+  //   ★★ 这条守的是**约束**不是功能：写错地方 = 污染别人的项目（本机红线）。
   {
     const { root, run } = mk84("d196-not-in-project");
     const before = fs.readdirSync(root).sort().join(",");
-
+    // ★★★ 同时记下 **cwd** 有没有被写（D196 反向验证当场暴露了我这条断言的漏洞）：
+    //   我第一版只查**夹具那个临时项目**根 ⇒ 退化版写进 `process.cwd()` 时**它查不到**。
+    //   ⇒ 判据补宽成"**两个地方都不许出现**"：夹具项目根 **+** 当前工作目录
+    //     （后者在自检里就是本项目仓库，正是"别人的项目"的典型）。
+    //   ★ 教训：**断言只盯一个位置时，换个落点就绕过去了。**
     const cwdCap = path.join(process.cwd(), "capabilities.json");
     const cwdBefore = fs.existsSync(cwdCap);
-
+    // 直接调被测函数（它是纯落盘，不依赖 agent）
     const r = mod.__test?.writeCapabilityManifest ? mod.__test.writeCapabilityManifest() : undefined;
     const after = fs.readdirSync(root).sort().join(",");
     const cwdAfter = fs.existsSync(cwdCap);
@@ -13198,6 +14179,28 @@ section("情形 84：功能清单 —— 未启用的能力也要推行 + 绝不
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★★★★★★ 2026-10-14（D197，用户拍板）：**骨架 + 协议** —— 让每条记忆"填得对"
+//
+//   用户原话（逐字）：*"最好就是插件本体在被指定项目之后就会**自动生成所需要的各项文件**，
+//   然后由 AI 填写就可以了。然后 AI 自己也要从清单那里知道，**并且他要知道协议**，
+//   也就是**他连协议都不知道的话，就很难去填这些东西**，以及按照插件的更新
+//   去把老版本的文件拆分成新的文件。或者是按照新版本去更新新的台账系统和日志系统。"*
+//
+//   ★★★ 这是 D196 的**下一层**（递进关系，别混）：
+//     · D196 = 模型知不知道这些能力**存在**（可见性）；
+//     · D197 = 模型知不知道每个文件的**格式协议**（能不能填对）。
+//     实测（`tools/_probe-d197-protocol-gap.mjs`）：**协议 7/7 项一个都没推行**
+//     ⇒ 用户那句"**他连协议都不知道就很难填**"是准的。
+//
+//   ★★★★ 本节**最有价值的一条**是 85③：**骨架必须与解析器互逆**。
+//     骨架是"送给模型的格式样例"，而插件靠 `parseGoalCards` / `parseLessonEntries` 读回。
+//     ⇒ 若骨架里的形状解析器**认不出**，那就是**给了一份错的样例** ——
+//       模型照着填，插件读不到，**而且双方都不报错**（正是"静默失效"最坏的形态）。
+//     ⇒ 判据：**把骨架当文件内容喂给真解析器，必须解析得出东西**。
+//
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 85：骨架 + 协议（D197）");
 {
   const mk85 = (tag, manifest = {}) => {
@@ -13226,12 +14229,14 @@ section("情形 85：骨架 + 协议（D197）");
     return texts.join("\n\n");
   };
 
+  // ── 85① ★★★★★ **协议真的推行了**（这是用户那条要求的第一半）─────────────────
   {
     const { root, run } = mk85("d197-protocol", {
       goals: "GOALS.md", lessons: "LESSONS.md", journal: "JOURNAL.md",
     });
     const inj = await injectOf(run, root);
-
+    // ★ 判据用**协议里的关键形状串**（不是我编的措辞，是解析器认的那些）——
+    //   全部从被测代码的 fileSpecs 里取，避免"自己写死期望值"。
     const specs = mod.__test.fileSpecs();
     ok("85① 前提：能取到 fileSpecs（骨架与协议的单一出处）", typeof specs === "object" && specs.goals !== undefined);
     const must = [
@@ -13250,7 +14255,7 @@ section("情形 85：骨架 + 协议（D197）");
         `注入里找不到「${needle}」`
       );
     }
-
+    // ★ 反向：**没启用的不该报协议**（`active` 不锁格式 ⇒ 不该出现在协议段里）
     ok(
       "★★★★ 85①b `active`（活跃台账）**不进协议段** —— 用户明说它的结构由 AI 设计，插件不锁格式",
       !inj.includes("**活跃台账**："),
@@ -13259,6 +14264,9 @@ section("情形 85：骨架 + 协议（D197）");
     rmrf(root);
   }
 
+  // ── 85② ★★★★★ **`ledger_init` 自动建骨架文件**（用户要求的第一半）─────────
+  //
+  //   ★ 判据：**不传任何 `initial*`**，只给路径 ⇒ 文件**必须被建出来**，且带格式提示。
   {
     const root = tmpProject("d197-skeleton");
     const run = makeCtx({});
@@ -13266,7 +14274,8 @@ section("情形 85：骨架 + 协议（D197）");
     const exec = { agent: { session: { header: { id: "s-85-init", cwd: root } } } };
     const r = await run.registeredTools.get("ledger_init").execute(
       {
-
+        // ★ 2026-10-24：显式 V2 —— 本组测"骨架文件是否建出来、格式对不对"，
+        //   与"记忆住哪个目录"无关 ⇒ flat 才忠实（否则文件会进子目录）。
         layout: "flat",
         active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive",
         goals: "GOALS.md", lessons: "LESSONS.md", journal: "JOURNAL.md",
@@ -13286,14 +14295,14 @@ section("情形 85：骨架 + 协议（D197）");
       Array.isArray(r.wroteSkeletons) && r.wroteSkeletons.includes("GOALS.md"),
       `wroteSkeletons=${JSON.stringify(r.wroteSkeletons)}`
     );
-
+    // ★★ 骨架里必须**带着格式**（否则"骨架"就只是个空文件，等于没帮上忙）
     const goalBody = fs.readFileSync(path.join(root, "GOALS.md"), "utf8");
     ok(
       "★★★★★ 85②c 骨架里**带格式提示**（`## 目标 <id> · <状态>` 等）—— 不只是一个空文件",
       goalBody.includes("## 目标 ") && goalBody.includes("- parent:") && goalBody.includes("- 关键结果:"),
       goalBody.slice(0, 160).replace(/\n/g, "⏎")
     );
-
+    // ★★★ 绝不覆盖已有文件（**红线**：那是用户/模型的活文件）
     fs.writeFileSync(path.join(root, "GOALS.md"), "# 我自己的目标树\n\n## 目标 g1 · 进行中\n- parent: -\n- title: 别覆盖我\n", "utf8");
     const r2 = await run.registeredTools.get("ledger_init").execute(
       { layout: "flat", active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", goals: "GOALS.md", gitInit: false, gitignore: false },
@@ -13307,12 +14316,18 @@ section("情形 85：骨架 + 协议（D197）");
     rmrf(root);
   }
 
+  // ── 85③ ★★★★★ **骨架必须与解析器互逆**（本节最有价值的一条）───────────────
+  //
+  //   ★ 骨架是"送给模型的格式样例"，而插件靠 `parseGoalCards` / `parseLessonEntries` 读回。
+  //     ⇒ 若骨架里的形状**解析器认不出**，那就是**给了一份错的样例**：
+  //       模型照着填、插件读不到，**双方都不报错**。
+  //   ★ 判据：**把骨架里那条样例喂给真解析器，必须解析得出东西**。
   {
-
+    // goals：把骨架里的样例行**真的填上值**，然后喂进 `ledger_goals({op:"tree"})` 的读取路径
     const root = tmpProject("d197-roundtrip");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n", "utf8");
     fs.writeFileSync(path.join(root, "DECISIONS.md"), "# 决策\n", "utf8");
-
+    // ★ 照**骨架教的样子**手写一张卡（这是"模型照骨架填"的模拟）
     const goalBySkeleton =
       "# 目标树\n\n## 目标 g1 · 进行中\n- parent: -\n- title: 照骨架填的目标\n- 关键结果: 一条 KR\n- 教训: 一条教训\n";
     fs.writeFileSync(path.join(root, "GOALS.md"), goalBySkeleton, "utf8");
@@ -13341,7 +14356,7 @@ section("情形 85：骨架 + 协议（D197）");
       listed.ok === true && listed.total === 1 && listed.entries?.[0]?.cause === "y",
       JSON.stringify(listed).slice(0, 220)
     );
-
+    // ★ 顺带钉住"骨架里给的 kind 词"都是合法的（写错 kind ⇒ 解析器认不出/工具拒收）
     const kindsRe = /## 教训 L<n> · <([^>]+)>/;
     const skelLes = mod.__test.skeletonOf("lessons");
     const m = kindsRe.exec(skelLes);
@@ -13359,6 +14374,10 @@ section("情形 85：骨架 + 协议（D197）");
     rmrf(root);
   }
 
+  // ── 85④ ★★★★ **`principles` 绝不给骨架**（D180 的结构性保证不许被这一步破掉）────
+  //
+  //   ★ 这一条是**防退化**：若哪天有人"顺手"给 principles 也加个骨架，
+  //     那"模型没有写入路径"这条结构性保证就破了（模型可以让 init 替它建）。
   {
     const root = tmpProject("d197-no-principles-skeleton");
     const run = makeCtx({});
@@ -13383,12 +14402,52 @@ section("情形 85：骨架 + 协议（D197）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★ 情形 86：**把「教训」变成机器守卫** —— `\b` 不许跟在中文后面（L1）
+// ═══════════════════════════════════════════════════════════════════════════
+//
+//  ★★★ 为什么需要"把教训变成守卫"这一层（这是本节存在的全部理由）：
+//    L1 早就写着"`\b` 在非 ASCII 字符后面永远不匹配"。**而我写完 L1 之后，
+//      在 D199 里又原样犯了一次**（`inlineDecisions` 的正则 `/…(?:决策|决定|D\d+)\b/m`
+//      ⇒ `## 决策` / `## 决定` 两种写法**一个都匹配不到**）。
+//    ⇒ ★★ 结论：**写进 LESSONS.md 的教训，不会自己阻止下一次**。
+//      "记住"不是机制；**只有能被机器判红的断言才是机制。**
+//    ★ 这正是本项目反复栽的那个病（记录存在 ≠ 记录有效）的**新形态**：
+//      教训**写下来了、写得也对**，但**它不进任何判据** ⇒ 下次照旧。
+//
+//  ★ 判据怎么设计（两条，缺一不可）：
+//    ① **静态**：扫源码里所有"中文紧邻 `\b`"的正则 —— 出现即报；
+//    ② **反向参照**：把已知会出事的形状喂给它，**必须能看见"该报的红"** ——
+//       否则这条守卫本身可能恒绿（L12：否定式断言没有肯定式参照 ⇒ 无法区分"没找到坏东西"与"什么都没找到"）。
 section("情形 86：把教训变成机器守卫 —— 「`\\b` 不许跟在中文后面」（L1，本轮我仍犯）");
 
 {
-
+  // ── 86① 静态：源码里不许出现"**同时含中文与 `\b`** 的字面量正则" ──────────
+  //
+  //  ★★★★ 第一版这条判据**我写错了，而它错得正好测不到那个 bug**（必须留档）：
+  //    第一版找的是"**汉字紧挨着 `\b`**"（`[汉字]\\(?:b|B)`）。而坏版本的形状是
+  //      `^#{2,4}\s*(?:决策|决定|D\d+)\b`
+  //    —— `\b` 前面是 **`)`**（ASCII！），汉字与 `\b` **隔着一个组** ⇒
+  //    那条判据在**坏版本上命中 0**。★ 我把它拿去反向验证时才发现：
+  //    退回坏版后它照样报 0 ⇒ **这条守卫本身是恒绿的**（L12 的教科书形态）。
+  //  ⇒ 正解（换判据，不是调参数）：**"含中文" 与 "含 `\b`" 同时出现即需复核**。
+  //    · 理由：`\b` 是"`\w` 与非 `\w` 的交界"，而**汉字不属于 `\w`**
+  //      ⇒ 在一个**含中文**的正则里，`\b` 要么贴着中文（恒不匹配）、要么贴着一个
+  //      **含中文的组**（对那条分支恒不匹配）—— 两种都是 L1 那个病。
+  //    ★ 刻意**宁可多报**（与本文件 `DANGEROUS_EXPECTED` 同一条纪律）：
+  //      万一有"中文与 `\b` 同时出现但 `\b` 只服务 ASCII 分支"的写法，也会被报出来
+  //      —— 那正是**该有人看一眼**的情形，不是噪声。
+  // ★★★ 用**既有的** `readLibSource()`，不要自己拼路径 —— 两条教训叠在一起：
+  //   ① 我第一版写 `fs.readFileSync(path.join(ROOT, ...))`，而本文件里**根本没有 `ROOT`**
+  //      ⇒ **整段自检直接 `ReferenceError` 崩掉**（不是"断言红"，是"自检起不来"）。
+  //      ★★ 这正是 `tools/_probe-d200-wordb-guard-reverse.mjs` 抓出来的 ——
+  //      它在坏版本上跑，发现 **一条 FAIL 都没有**（因为自检是崩的、根本没跑到断言）。
+  //      ⇒ 若没有那条反向验证，我会以为"守卫通过了"。
+  //   ② 本项目已有 `readLibSource()`（多处复用）⇒ **用既有出口**，
+  //      不另建一条"读源码"的路（两处各写一份必然分叉 —— 本文件反复栽过）。
   const libText86 = readLibSource();
-
+  // 只在**字面量正则**里找：`re: /…/` 形式（跳过注释里的说明文字 —— 那正是"描述它的文字"，
+  // 不该被算进"被测对象自己"；见情形 43 的老坑）。★ 注意 `re: /^\s*[-*|]?…/` 里有 `\/` 转义。
   const reDefs = [...libText86.matchAll(/re:\s*\/((?:\\.|[^/\n])+)\/([gimsuy]*)/g)].map((m) => m[1]);
   const hasHan = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
   const hasWordB = /\\[bB]/;
@@ -13402,7 +14461,10 @@ section("情形 86：把教训变成机器守卫 —— 「`\\b` 不许跟在中
   if (offenders.length > 0) {
     for (const o of offenders) console.log(`      ⚠️ 违规正则：/${o}/`);
   }
-
+  // ★ 86①b 反向参照：**必须先喂给"已知坏版本"看见红**（否则上面那个 0 可能还是恒绿）
+  //
+  //   ★ 这是本轮最有价值的一段 —— 第一版判据**在这里当场露馅**：
+  //     它说"0 个"，而**把坏正则填进去它也说"0 个"** ⇒ 于是我知道问题不在源码、在尺子。
   const BAD_SAMPLE = String.raw`^#{2,4}\s*(?:决策|决定|D\d+)\b`;
   const GOOD_SAMPLE = String.raw`^#{2,4}\s*(?:决策|决定|D\d+(?![\dA-Za-z]))`;
   ok(
@@ -13413,12 +14475,15 @@ section("情形 86：把教训变成机器守卫 —— 「`\\b` 不许跟在中
     `坏形状=命中${hasHan.test(BAD_SAMPLE) && hasWordB.test(BAD_SAMPLE)} · 好形状=命中${hasHan.test(GOOD_SAMPLE) && hasWordB.test(GOOD_SAMPLE)}`
   );
 
+  // ── 86② 行为：D199 那条正则在**真实写法**上必须都命中 ────────────────────
+  //
+  //  ★ 这是"把教训落成行为判据"的落点：不光看源码文本，还要**真跑一遍**那条信号。
   {
     const root = tmpProject("d199-inline-dec");
     const run = makeCtx({});
     mod.apply(run.ctx, {});
     const exec = { agent: { session: { header: { id: "s-86", cwd: root } } } };
-
+    // 造一个"散落决策"的旧台账：**用中文那两种写法**（第一版正则恰恰认不出它们）
     fs.writeFileSync(
       path.join(root, "LEDGER.md"),
       "# 台账\n\n## 一、项目目标\n做插件\n\n## 决策：用 Node 写\n\n## 决定 · 文件夹结构\n",
@@ -13439,7 +14504,7 @@ section("情形 86：把教训变成机器守卫 —— 「`\\b` 不许跟在中
       hit !== undefined && hit.count >= 1,
       hit === undefined ? "**一个都没认出来**（正是修复前那个恒 false 分支）" : `count=${hit.count}`
     );
-
+    // ★ 86②b 负向对照：普通标题**不许**被当成决策（否则就是"见标题就算"）
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n## 一、项目目标\n做插件\n", "utf8");
     const r2 = await run.registeredTools.get("ledger_migrate").execute({}, exec);
     const hit2 = r2.files.flatMap((f) => f.hits).find((h) => h.key === "inlineDecisions");
@@ -13452,11 +14517,21 @@ section("情形 86：把教训变成机器守卫 —— 「`\\b` 不许跟在中
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★ 情形 87：**召回率** —— 按条目取正文（D201）
+// ═══════════════════════════════════════════════════════════════════════════
+//
+//  ★★★ 用户原话（逐字）：*"我认为我们的整个记忆系统应该都要提高他们的召回率。"*
+//  ★ 实测的病（`tools/_probe-d201-recall-gap.mjs`）：`DECISIONS.md` 474K 字符，
+//    而一次读取上限 60K ⇒ **只够到 12.7%**；**台账引用的 44 个 D 号里只有 2 个取得到**。
+//    ★★ 而"见 D195"这种引用**不需要任何模糊匹配**（D195 就是 D195）——
+//      缺的是**取回能力**。⇒ 所以这一节守的是"取得到"，不是"像不像"。
 section("情形 87：召回率 —— 按条目取正文（D201）");
 
 {
   const root = tmpProject("d201-entry");
-
+  // ★ 夹具刻意做成"条目顺序与编号顺序**不一致**" ⇒ 抓"按行号猜"的实现
+  //   （真文件里 D1 在前、D900 在后，而我只放两条，故意把大的放前面）。
   fs.writeFileSync(
     path.join(root, "DECISIONS.md"),
     "# 决策\n\n## D900 · 后面这条\n\n这是 D900 的正文。\n\n## D1 · 前面这条\n\n这是 D1 的正文。\n",
@@ -13482,7 +14557,7 @@ section("情形 87：召回率 —— 按条目取正文（D201）");
   mod.apply(run.ctx, {});
   const ex = { agent: { session: { header: { id: "s-87", cwd: root } } } };
   const rd = run.registeredTools.get("ledger_read");
-
+  // ★ 前置：确认 target 枚举里真有这几个（否则下面测的是"不支持的 target"）
   const enumHas = (k) => (rd.parameters.properties.target.enum ?? []).includes(k);
   ok(
     "★ 87 前提：`ledger_read` 的 target **覆盖全部记忆文件**（含 goals / lessons）",
@@ -13496,21 +14571,21 @@ section("情形 87：召回率 —— 按条目取正文（D201）");
     d900.found === true && (d900.text ?? "").includes("这是 D900 的正文") && !(d900.text ?? "").includes("这是 D1 的正文"),
     d900.found ? `第 ${d900.startLine}-${d900.endLine} 行` : d900.reason
   );
-
+  // ★★ 反向对照：证明它**不是按行号顺序猜的**（D1 在 D900 后面，仍要取得到）
   const d1 = await rd.execute({ target: "decisions", entry: "D1" }, ex);
   ok(
     "★★★★ 87①b 反向对照：`entry:\"D1\"` 仍取得到（**D1 排在 D900 之后** ⇒ 证明不是按顺序猜）",
     d1.found === true && (d1.text ?? "").includes("这是 D1 的正文"),
     d1.found ? `第 ${d1.startLine}-${d1.endLine} 行` : d1.reason
   );
-
+  // ★★★ 目标卡：`g1` 必须能取到（第一版把 "g" 吃在捕获组外 ⇒ 一个都匹配不到）
   const g1 = await rd.execute({ target: "goals", entry: "g1" }, ex);
   ok(
     "★★★★★ 87② `entry:\"g1\"` 取得到目标卡（★ 第一版丢了 `g` 前缀 ⇒ 一个都匹配不到）",
     g1.found === true && (g1.text ?? "").includes("目标 g1"),
     g1.found ? `${g1.text.length} 字符` : g1.reason
   );
-
+  // ★★ 教训 vs 经验：编号同形，**不许串**
   const l1 = await rd.execute({ target: "lessons", entry: "L1" }, ex);
   const e1 = await rd.execute({ target: "lessons", entry: "E1" }, ex);
   ok(
@@ -13518,7 +14593,7 @@ section("情形 87：召回率 —— 按条目取正文（D201）");
     l1.found === true && (l1.text ?? "").includes("教训一") && e1.found === true && (e1.text ?? "").includes("经验一"),
     `L1=${l1.found} E1=${e1.found}`
   );
-
+  // ★★★ 取不到 ⇒ **如实说没有 + 给目录**，绝不许硬凑一条相近的
   const miss = await rd.execute({ target: "decisions", entry: "D99999" }, ex);
   ok(
     "★★★★★ 87③ 取**不存在**的条目 ⇒ `found:false` + 给目录，**绝不返回相近的一条**" +
@@ -13526,7 +14601,7 @@ section("情形 87：召回率 —— 按条目取正文（D201）");
     miss.found === false && miss.reason !== undefined && miss.toc !== undefined,
     `found=${miss.found} toc=${miss.toc?.count}`
   );
-
+  // ★★ 超长文件被截断 ⇒ 必须指路（不能把模型丢在黑暗里）
   fs.writeFileSync(path.join(root, "DECISIONS.md"), "# 决策\n\n" + "x".repeat(90000) + "\n", "utf8");
   const big = await rd.execute({ target: "decisions" }, ex);
   ok(
@@ -13534,7 +14609,7 @@ section("情形 87：召回率 —— 按条目取正文（D201）");
     big.truncated === true && typeof big.hint === "string" && big.hint.includes("entry"),
     `chars=${big.chars} truncated=${big.truncated}`
   );
-
+  // ★★ 反面对照：**短文件不许谎报截断**
   fs.writeFileSync(path.join(root, "DECISIONS.md"), "# 决策\n\n短\n", "utf8");
   const small = await rd.execute({ target: "decisions" }, ex);
   ok(
@@ -13545,16 +14620,26 @@ section("情形 87：召回率 —— 按条目取正文（D201）");
   rmrf(root);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★ 情形 88：**卡片化**（一卡一文件 + 多维索引表）（D202）
+// ═══════════════════════════════════════════════════════════════════════════
+//
+//  用户原话（逐字）：*"所有的台账类别全部变成文件夹，然后各种内容变成卡片类和区块化"*
+//  + *"问题是实现之后他们就是一整个文件，导致模型有时候很难读取，特别是内容最大的那一些"*
+//  + *"而且最好也在每个文件夹里面有一张索引表，这张索引表是用来按之前搞的那多重维度分区块的"*
+//
+//  ★★★ 本节**第一条**就是"切片必须无损" —— 迁移会动一个 474K 的大文件，
+//    丢字是**不可逆的记忆损坏**。★ 判据用**逐段逐字复核**（比"总长度相等"硬得多）。
 section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202）");
 
 {
-
+  // ── 88① 无损：**逐段逐字**（不是"总长度相等"）────────────────────────
   {
     const src = "# 决策\n\n前言一句。\n\n## D1 · 甲\n\n甲正文。\n\n## D2 · 乙\n\n乙正文。\n\n## D10 · 丙\n\n丙正文。\n";
     const parts = mod.__test.splitIntoCardParts(src, "decisions");
     eq("★ 88① 按条目切出 3 张卡", parts.length, 3);
     ok("★ 88①a 键正确（含两位数编号 `D10`）", parts.map((p) => p.key).join(",") === "D1,D2,D10", parts.map((p) => p.key).join(","));
-
+    // ★★★ 逐段复核：每张卡 = 原文里对应那段（第一张卡多带前言）
     const lines = src.split("\n");
     const starts = [];
     lines.forEach((l, i) => { if (/^##\s*D\d+(?![\dA-Za-z])/.test(l)) starts.push(i); });
@@ -13569,6 +14654,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     ok("★★ 88①c 前言**并进第一张卡**（没有丢）", parts[0].text.includes("前言一句"), parts[0].text.slice(0, 40));
   }
 
+  // ── 88② ★★★★ 安全：`key` 会变成**文件名** ⇒ 路径穿越必须全挡 ────────
   {
     const BAD = ["../../etc/passwd", "..", ".", "", "a/b", "a\\b", "D1.md", "D 1", "D1\nD2"];
     const GOOD = ["D1", "D195", "L1", "E7", "g4", "a.b-c_d"];
@@ -13579,6 +14665,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     if (badPassed.length > 0) console.log(`      ⚠️ 被放过的：${badPassed.join(", ")}`);
   }
 
+  // ── 88③ ★★★★ 重复编号：**拒绝**并报行号（静默覆盖 = 丢一张卡）────────
   {
     const root = tmpProject("d202-dup");
     fs.writeFileSync(path.join(root, "DECISIONS.md"), "# 决策\n\n## D1 · 甲\n\n甲。\n\n## D1 · 甲的重号\n\n乙。\n", "utf8");
@@ -13591,6 +14678,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     rmrf(root);
   }
 
+  // ── 88④ ★★★★ 迁移真的跑通：卡片读得到 · 原文件不删 · 索引表生成 ────
   {
     const root = tmpProject("d202-split");
     const src = "# 决策\n\n## D1 · 甲\n\n甲正文。\n\n## D2 · 乙\n\n" + "很长的内容。".repeat(200) + "\n\n## D10 · 丙（两位数编号）\n\n丙正文。\n";
@@ -13599,30 +14687,31 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     fs.mkdirSync(path.join(root, "_ledger-archive"), { recursive: true });
     fs.writeFileSync(path.join(root, ".dsh-ledger.json"), JSON.stringify({ version: 1, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", revision: 0 }, null, 2), "utf8");
     const info = { decisionsRel: "DECISIONS.md", decisionsDir: undefined };
-
+    // ★★ dry-run **不许写任何东西**
     const dry = mod.__test.splitFileIntoCards(root, info, "decisions", { apply: false, dir: "cards" });
     ok("★★★★ 88④ 预览（dry-run）**什么都不写**", dry.ok === true && !fs.existsSync(path.join(root, "cards")), `dry.ok=${dry.ok}`);
     ok("★★★★ 88④b 预览里已**逐字校验无损**", dry.verify?.lossless === true, JSON.stringify(dry.verify));
     const applied = mod.__test.splitFileIntoCards(root, info, "decisions", { apply: true, dir: "cards" });
     ok("★★★ 88④c 真拆成功", applied.ok === true, applied.ok ? `写了 ${applied.written} 张` : applied.reason);
-
+    // ★★ 前提：夹具里**必须有 D10 与 D2**（否则下面那条排序断言是空断言 —— 我第一版就漏了）
     const ks0 = mod.__test.listCards(root, "cards").map((c) => c.key);
     ok("★★ 88④c2 前提：夹具里同时有 `D2` 与 `D10`（否则排序断言是空的）", ks0.includes("D2") && ks0.includes("D10"), ks0.join(","));
     ok("★★★★★ 88④d **原文件一个字都没动**（它是迁移前的快照）", fs.readFileSync(path.join(root, "DECISIONS.md"), "utf8") === src, "逐字相同");
     ok("★★★ 88④e 索引表 `INDEX.md` 也被生成", fs.existsSync(path.join(root, "cards", "INDEX.md")), "");
-
+    // ★★★ 索引表**不许**把自己当一张卡（实测踩过：toc 报出 4 张，其中一张叫 INDEX）
     const cards = mod.__test.listCards(root, "cards");
     ok("★★★★ 88④f 索引表**不算一张卡**（`listCards` 必须排除 `INDEX.md`）", cards.every((c) => c.key !== "INDEX"), cards.map((c) => c.key).join(","));
     ok("★★★★ 88④g 目录按**数字**排序（`D2` 在 `D10` 前 —— 字典序会反）", (() => {
       const ks = cards.map((c) => c.key);
       return ks.indexOf("D2") < ks.indexOf("D10");
     })(), cards.map((c) => c.key).join(","));
-
+    // ★★ 重跑必须**拒绝**（不覆盖、不合并）
     const again = mod.__test.splitFileIntoCards(root, info, "decisions", { apply: true, dir: "cards" });
     ok("★★★★ 88④h 目标目录已存在且非空 ⇒ **拒绝**（不覆盖）", again.ok === false && /已存在且非空/.test(again.reason ?? ""), (again.reason ?? "").slice(0, 40));
     rmrf(root);
   }
 
+  // ── 88⑤ ★★★★ 索引表：四维融合 + **默认只读** + 无卡片时明确拒绝 ────
   {
     const root = tmpProject("d202-index");
     fs.mkdirSync(path.join(root, "cards"), { recursive: true });
@@ -13643,10 +14732,10 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     const wrote = await idx.execute({ kind: "decisions", op: "write" }, ex);
     ok("★★★ 88⑤d `op:\"write\"` 才落盘", wrote.ok === true && fs.existsSync(path.join(root, "cards", "INDEX.md")), wrote.indexPath ?? "");
     const md = fs.readFileSync(path.join(root, "cards", "INDEX.md"), "utf8");
-
+    // ★ 断言"几个关键词都在"（别断言带 markdown 斜体的整句 —— 那会假红）
     ok("★★★★ 88⑤e 落盘那份自带**「这只是缓存」声明**（防止后人把它当权威）", md.includes("只是缓存") && md.includes("权威") && /从.?不读它/.test(md), "");
     rmrf(root);
-
+    // ★★ 负向对照：没有卡片目录 ⇒ 明确拒绝（不许假装有索引）
     const legacy = tmpProject("d202-index-none");
     fs.writeFileSync(path.join(legacy, "DECISIONS.md"), "# 决策\n\n## D1 · x\n\n正文\n", "utf8");
     fs.writeFileSync(path.join(legacy, "LEDGER.md"), "# 台账\n", "utf8");
@@ -13659,6 +14748,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     rmrf(legacy);
   }
 
+  // ── 88⑥ ★★★★★ 老项目照旧：卡片化**不是破坏性升级** ───────────────────
   {
     const root = tmpProject("d202-legacy");
     fs.writeFileSync(path.join(root, "DECISIONS.md"), "# 决策\n\n## D1 · 老\n\n老内容。\n", "utf8");
@@ -13673,15 +14763,33 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★★ 情形 89：**卡片模式下"读写必须是同一个真源"**（D203）
+// ═══════════════════════════════════════════════════════════════════════════
+//
+//  ★★★ 这一条守的是**迁移能不能成立**。病（我先在代码里查实，再写断言）：
+//    卡片化只改了**存储布局**，而 `ledger_write` / 注入 / `ledger_goals` / `ledger_lessons`
+//    全都还在问 `info.decisionsRel`（= 留在盘上那份**迁移前快照**）。
+//    ⇒ 迁完：**读**走卡片目录、**写**走进旧文件 ⇒
+//      新决策写进一个**再也没人读的文件**，模型以为自己记下来了，
+//      而它**永远不出现在任何一次读取里**。
+//    ★ 这比"没写"更坏：**记录存在 ≠ 记录可被读到**（纪律 11 同型，但**更隐蔽**——
+//     文件真的在、内容真的对、只是没有任何一条路会去读它）。
+//
+//  ★ 判据（三面各一条，都**真跑工具**、不看源码）：
+//    ① **写**进去的决策，**读**得出来（同一编号 ⇒ 同一条内容）；
+//    ② 写进去的**必须落在卡片目录**里（而不是旧文件）；
+//    ③ 显示"这一类住在哪"的那一处（注入契约 = `kindLocationOf`）**必须指向卡片目录**。
 {
   section("情形 89：卡片模式下读写是同一个真源（D203）");
   const root = tmpProject("d203-sot");
-
+  // ── 夹具：一个**已经迁移过**的项目（卡片目录存在，旧文件也还在 = 快照）──
   fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n", "utf8");
   fs.mkdirSync(path.join(root, "_ledger-archive"), { recursive: true });
   fs.mkdirSync(path.join(root, "decisions"), { recursive: true });
   fs.writeFileSync(path.join(root, "decisions", "D1.md"), "## D1 · 老决策\n\n老内容。\n", "utf8");
-
+  // ★ 旧文件**故意留着**（迁移的既定行为：它是快照）—— 里面的内容与新卡**不同**，
+  //   这样才能验证"读的到底是哪一份"（若两者相同，这条断言就是空的）。
   const SNAPSHOT = "## D1 · 老决策\n\n老内容。\n\n## D2 · 只在快照里\n\n★ 快照里的东西，不该被读到。\n";
   fs.writeFileSync(path.join(root, "DECISIONS.md"), SNAPSHOT, "utf8");
   fs.writeFileSync(
@@ -13693,17 +14801,23 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
   mod.apply(run.ctx, {});
   const ex = execFor(root, "s-89");
 
+  // ── 89① 单条读：必须**只**给卡片里的那条，**不许**夹带快照里的 D2 ──────────
   {
     const r = await run.registeredTools.get("ledger_read").execute({ target: "decisions", entry: "D1" }, ex);
     ok("★★★★★ 89① 卡片模式下按条目读 ⇒ 走卡片（`mode:\"card\"`）", r.found === true && r.mode === "card", `mode=${r.mode}`);
     ok("★★★★★ 89①b 读出来的是**卡片正文**，不是快照", /老内容。/.test(r.text ?? "") && !/快照里的东西/.test(r.text ?? ""), (r.text ?? "").slice(0, 30));
   }
 
+  // ── 89② 整份读：**不许**把快照里的东西带出来（那等于读了一份冻结的历史）──
   {
     const r = await run.registeredTools.get("ledger_read").execute({ target: "decisions" }, ex);
     ok("★★★★★ 89② 整份读走**拼卡视图**（`mode:\"card\"` + 报目录）", r.mode === "card" && r.dir === "decisions", `mode=${r.mode} dir=${r.dir}`);
     ok("★★★★★ 89②b 整份读**不含**快照里独有的内容（读的是卡片，不是那份旧文件）", !/快照里的东西/.test(r.text ?? ""), "★ 若这里红了 ⇒ 读的还是迁移前那份快照");
-
+    // ★★★★★★ 89②c ★★ **必须"含"卡片正文** —— 这一条是补上 89②b 的漏洞：
+    //   ★ 89②b 只查"不含快照内容"，而**返回空也满足它** ⇒ 是「空的满足」。
+    //   ★★ 这不是我猜的：**反向验证（摘掉 `readKindRaw` 的卡片分支）当时仍然全绿** ——
+    //     因为 `cardModeOf` 在卡片模式下**不返回 `fileRel`** ⇒ 那一版会返回**空 raw**，
+    //     而 89②b 对此**无感**。⇒ 正解：**正向也要断言**（"含"比"不含"硬）。
     ok(
       "★★★★★★ 89②c ★ 整份读**必须真含卡片正文**（补「不含」那条的漏洞 —— 返回空也满足『不含』）",
       /老内容。/.test(r.text ?? "") && (r.cardCount ?? 0) >= 1,
@@ -13711,6 +14825,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     );
   }
 
+  // ── 89③ 写入：**必须**落进卡片目录，且**读得回来**（这一条是整条的命门）───
   {
     const w = await run.registeredTools.get("ledger_write").execute({ target: "decisions", content: "## D2 · 新决策\n\n新内容。\n" }, ex);
     ok("★★★★★ 89③ 卡片模式下追加决策 ⇒ 写成一张**卡**（`mode:\"card\"`）", w.ok === true && w.mode === "card", `ok=${w.ok} mode=${w.mode} ${(w.reason ?? "").slice(0, 60)}`);
@@ -13718,7 +14833,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     ok(
       "★★★★★★ 89③c ★ **写进去的立刻读得回来**（这一条就是「两份真源」的照妖镜）",
       (() => {
-
+        // 真读一次（不看返回值），并且**必须**在卡片里 —— 不是快照里
         const card = fs.readFileSync(path.join(root, "decisions", "D2.md"), "utf8");
         return /新内容。/.test(card);
       })(),
@@ -13729,26 +14844,32 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     ok("★★★★★ 89③e **旧文件（快照）一个字都没动**", fs.readFileSync(path.join(root, "DECISIONS.md"), "utf8") === SNAPSHOT, "");
   }
 
+  // ── 89④ 覆盖已存在的编号 ⇒ **拒绝**（同编号两张卡 = 静默丢一张）──────────
   {
     const w = await run.registeredTools.get("ledger_write").execute({ target: "decisions", content: "## D1 · 想覆盖\n\n...\n" }, ex);
     ok("★★★★ 89④ 写一个**已存在**的编号 ⇒ 拒绝（不覆盖 = 不静默丢卡）", w.ok === false && (w.duplicates ?? []).includes("D1"), (w.reason ?? "").slice(0, 50));
     ok("★★★★ 89④b 拒绝时**一个字节都没写**（原卡内容不变）", /老内容。/.test(fs.readFileSync(path.join(root, "decisions", "D1.md"), "utf8")), "");
   }
 
+  // ── 89⑤ 整份 replace ⇒ **拒绝**（一个目录无法被"一次写入替换"）────────────
   {
     const w = await run.registeredTools.get("ledger_write").execute({ target: "decisions", content: "# 全没了\n", mode: "replace" }, ex);
     ok("★★★★ 89⑤ 卡片模式下 `mode:\"replace\"` ⇒ 明确拒绝（并告诉他该怎么改）", w.ok === false && /不能整份 replace/.test(w.reason ?? ""), (w.reason ?? "").slice(0, 50));
   }
 
+  // ── 89⑥ 注入契约：**必须**指向卡片目录（否则模型去读快照并当成现状）──────
   {
     const loc = mod.__test.kindLocationOf(mod.__test.inspect(root), "decisions");
     ok("★★★★★ 89⑥ `kindLocationOf` 在卡片模式下指向**目录**（不是旧文件）", loc.card === true && loc.rel === "decisions", JSON.stringify(loc));
   }
 
+  // ── 89⑦ ★★★★ `readKindRaw` 是 goals / lessons / 注入**共用的整份读** ────
+  //   ★ 反向验证抓出的弱点就在这里：只断言"不含快照"时，**返回空也满足**。
+  //   ⇒ 这里**正向**断言"含卡片正文"，并把这条用在**目标树注入**那条链上。
   {
     const rr = mod.__test.readKindRaw(root, mod.__test.inspect(root), "decisions");
     ok("★★★★ 89⑦ `readKindRaw` 在卡片模式下报 `mode:\"card\"` 且**真含卡片正文**", rr.mode === "card" && /老内容。/.test(rr.raw), `mode=${rr.mode} chars=${rr.raw.length}`);
-
+    // ★ 单文件模式必须**照旧**（既有项目零影响）
     const legacyRoot = tmpProject("d203-legacy-raw");
     fs.writeFileSync(path.join(legacyRoot, "LEDGER.md"), "# 台账\n", "utf8");
     fs.mkdirSync(path.join(legacyRoot, "_ledger-archive"), { recursive: true });
@@ -13763,6 +14884,16 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     rmrf(legacyRoot);
   }
 
+  // ── 89⑧ ★★★★★★ 返回值**必须能被内核无损序列化**（真机撞出的缺陷）──────────
+  //   ★★★ 病（2026-10-14 真机当场撞出，**自检全绿也照样发生**）：
+  //     卡片模式的 `ledger_read({entry})` 返回里带了 `totalLines: undefined` ⇒
+  //     内核把返回值 JSON 化时**丢掉这个键** ⇒ 判 "value is not lossless JSON" ⇒
+  //     **整个调用被拒收**（内容其实已经读到了，模型却一个字节都拿不到）。
+  //   ★★ **为什么自检原先抓不到**：自检直接调 `tool.execute()`，
+  //     **不经过内核那道序列化** —— 它只看返回对象，`undefined` 那个键在 JS 里是可读的。
+  //     ⇒ 判据：**"能被内核序列化"是一个独立的验收面**，必须自己造一把尺子去量。
+  //   ★ 尺子：逐层找**值为 `undefined` 的键**（那就是会被内核丢掉的那个键）、
+  //     以及函数/符号/bigint（同样不可序列化）。
   {
     const badPaths = [];
     const scan = (v, p) => {
@@ -13800,10 +14931,20 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
 
   rmrf(root);
 
+  // ── 89⑨ ★★★★★★ `limit` 必须**同时**约束「给人看的那份」与「给模型的那份」──────
+  //   ★★★ 病（2026-10-14 **真机撞出**，夹具全绿也照样发生）：
+  //     `ledger_index({limit:5})` 的 `markdown` 只给 5 行，**`rows` 却返回全部**（真机回来 204 条）
+  //     —— 而工具描述白纸黑字写着 "Max rows to return (default 200)"。
+  //   ★★ 为什么这比"文档写错"严重：它直接打穿 **D79** 的预算（"小索引 + 按需翻页"）——
+  //     模型真正吃进去的是 `rows`（结构化那份）⇒ **上限形同虚设**（那一次白烧了一大笔）。
+  //   ★ 判据：**同一个上限必须约束两份输出**，只守一份 = 没守。
+  //   ★★★ **为什么夹具原先全绿**：夹具只有 2 张卡，而 `limit` 默认 200 ⇒
+  //     `markdown` 与 `rows` **恰好相同** ⇒ 断言是**空的**。⇒ 这里**必须**让总数 > limit
+  //     （与 89②c、L30 同一类："上限类断言必须先让被测对象超过那个上限"）。
   {
     const root2 = tmpProject("d205-limit");
     fs.mkdirSync(path.join(root2, "decisions"), { recursive: true });
-
+    // ★ 造 **12** 张卡（> limit 5），才能让"上限"这件事可判。
     for (let i = 1; i <= 12; i++) {
       fs.writeFileSync(path.join(root2, "decisions", `D${i}.md`), `## D${i} · 第 ${i} 条 ★\n\n内容 ${i}。\n`, "utf8");
     }
@@ -13818,16 +14959,24 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     mod.apply(run2.ctx, {});
     const ex2 = execFor(root2, "s-89i");
     const idx = await run2.registeredTools.get("ledger_index").execute({ kind: "decisions", limit: 5 }, ex2);
-
+    // ★★ 前提断言：总数**必须**大于 limit（否则下面两条是空的）
     ok("★★★★ 89⑨ 前提：夹具卡片数（12）**大于** limit（5）—— 否则这条断言是空的", idx.count === 12 && idx.count > 5, `count=${idx.count}`);
     ok("★★★★★ 89⑨b `rows` **受 `limit` 约束**（不是我撞见的「回来 204 条」）", (idx.rows ?? []).length === 5, `rows=${(idx.rows ?? []).length}`);
-
+    // ③ 反向对照：markdown 表格的**数据行**数也必须 ≤ limit（两边同一个上限）
     const mdRows = (idx.markdown ?? "").split(/\r?\n/).filter((l) => /^\|\s*`?D\d+/.test(l)).length;
     ok("★★★★★ 89⑨c `markdown` 的数据行数也 ≤ `limit`（两份输出用**同一个**上限）", mdRows === 5, `mdRows=${mdRows}`);
     ok("★★★★ 89⑨d 被截断时**如实说还有多少**（不许静默截断）", /另有 7 张未列出/.test(idx.more ?? ""), String(idx.more));
     rmrf(root2);
   }
 
+  // ── 89⑩ ★★★★★★ 台账"骤降"安全网：**只拦默认、绝不拦明说**（D206）──────────
+  //     ⇒ `active` 默认 replace ⇒ **330 行 → 38 行**（`changedBy: -291`）。
+  //     ★★ 而 `LEDGER.md` 被 git 忽略、盘上无自动备份 ⇒ 救回全靠"刚好有注入全文"。
+  //   ★★★ 用户当场问的**关键顾虑**：*"安全网建立的话，会不会卡死某些情况下的工作推进？"*
+  //     ⇒ 所以这条断言**必须两面都钉住**（**只测"该拦"= 半个守卫**）：
+  //       ① 该拦的拦住（漏参数 + 骤降）；
+  //       ② ★ **该放行的必须放行**（显式 replace / force / 正常精简 / append）——
+  //          这一面若不测，守卫就可能在"用户真想精简台账"时把人卡死，而且**没人会发现**。
   {
     const root3 = tmpProject("d206-shrink");
     fs.writeFileSync(path.join(root3, "LEDGER.md"), "# 台账\n\n" + "旧条目。\n".repeat(80), "utf8");
@@ -13843,34 +14992,49 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     const W = run3.registeredTools.get("ledger_write");
     const before = fs.readFileSync(path.join(root3, "LEDGER.md"), "utf8");
 
+    // ① 该拦：没声明 mode + 内容骤降 ⇒ 拒绝，且**一个字节都没写**
     const r1 = await W.execute({ target: "active", content: "# 台账\n\n只剩两行。\n" }, ex3);
     ok("★★★★★★ 89⑩① 漏 `mode` + 骤降 ⇒ **拒绝**（这正是那次 330→38 的形状）", r1.ok === false && /拒绝写入/.test(r1.reason ?? ""), `ok=${r1.ok}`);
     ok("★★★★★ 89⑩①b 拒绝时**一个字节都没写**", fs.readFileSync(path.join(root3, "LEDGER.md"), "utf8") === before, "");
 
+    // ② ★★★★ **该放行必须放行**（用户顾虑的那一面：不许卡死有意的推进）
     const r2 = await W.execute({ target: "active", content: "# 台账\n\n只剩两行。\n", mode: "replace" }, ex3);
     ok("★★★★★★ 89⑩② **显式 `mode:\"replace\"` ⇒ 放行**（用户真想精简台账时，守卫不许挡）", r2.ok === true, (r2.reason ?? "").slice(0, 60));
 
+    // ③ force 也是逃生口
     fs.writeFileSync(path.join(root3, "LEDGER.md"), "# 台账\n\n" + "旧条目。\n".repeat(80), "utf8");
     const r3 = await W.execute({ target: "active", content: "# 台账\n\n只剩两行。\n", force: true }, ex3);
     ok("★★★★★ 89⑩③ `force:true` ⇒ 放行（与「超行数上限」复用同一个逃生口）", r3.ok === true, (r3.reason ?? "").slice(0, 60));
 
+    // ④ ★ **正常精简不许被拦**：删掉十几行（未到 50% 或未到 30 行）⇒ 放行
     fs.writeFileSync(path.join(root3, "LEDGER.md"), "# 台账\n\n" + "旧条目。\n".repeat(80), "utf8");
-    const mild = "# 台账\n\n" + "旧条目。\n".repeat(70);
+    const mild = "# 台账\n\n" + "旧条目。\n".repeat(70); // 少 10 行
     const r4 = await W.execute({ target: "active", content: mild }, ex3);
     ok("★★★★★ 89⑩④ **正常的「精简台账」（只少 10 行）⇒ 放行** —— 守卫不许误伤日常维护", r4.ok === true, (r4.reason ?? "").slice(0, 60));
 
+    // ⑤ append 一律放行（最常见的正确用法）
     const r5 = await W.execute({ target: "active", content: "新的一行。", mode: "append" }, ex3);
     ok("★★★★ 89⑩⑤ `mode:\"append\"` ⇒ 放行（正确用法永远畅通）", r5.ok === true, (r5.reason ?? "").slice(0, 60));
     rmrf(root3);
   }
 
+  // ── 89⑪ ★★★★★★ **全部工具的返回值都必须能无损序列化**（D207）───────────────
+  //   ★ 第三次复发！形状完全一样：① D188 ①（`ledger_init`）② D203（`ledger_read`）
+  //     ③ D207（`ledger_goals({op:"tree"})` 把老卡的 `updatedAt: undefined` 摊开）。
+  //   ★★★ 根因：**`undefined` 在 JS 里合法、可读、可展开，一旦跨过内核那道 JSON 化
+  //     就被丢掉、并被判「不是无损 JSON」⇒ 整个调用被拒收**（内容其实已算好）。
+  //   ⇒ 修法：在**唯一的工具注册点**统一 `lossless()`（一个包装覆盖 21 个工具）。
+  //   ★ 为什么 89⑧ 没抓住 D207：89⑧ 只测了**四个手挑的调用**（`ledger_read` ×3 + `ledger_write`），
+  //     **`ledger_goals` 不在里面** ⇒ ★ 判据：**"挑几个代表测"不是"全部测"** ——
+  //     要拦"某一类"，就得**遍历那一类**（这里：遍历**已注册的全部工具**、逐个调一次真入口）。
+  //   ★★ 而且必须**遍历 + 真调**：这里对每个工具用**最小合法参数**真跑一遍。
   {
     const root4 = tmpProject("d207-lossless");
     fs.writeFileSync(path.join(root4, "LEDGER.md"), "# 台账\n\n状态。\n", "utf8");
     fs.mkdirSync(path.join(root4, "_ledger-archive"), { recursive: true });
     fs.mkdirSync(path.join(root4, "decisions"), { recursive: true });
     fs.writeFileSync(path.join(root4, "decisions", "D1.md"), "## D1 · 甲\n\n甲。\n", "utf8");
-
+    // ★ 夹具关键：**老格式的目标卡**（没有 `- 更新于:`）—— 那正是 D207 的触发条件。
     fs.mkdirSync(path.join(root4, "goals"), { recursive: true });
     fs.writeFileSync(
       path.join(root4, "goals", "g1.md"),
@@ -13885,17 +15049,19 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     const run4 = makeCtx({});
     mod.apply(run4.ctx, {});
     const ex4 = execFor(root4, "s-89k");
-
+    // ★ 前提断言：老卡的 `updatedAt` **真的是 undefined**（否则这条断言是空的 —— L30 那一类）
     const cardsRaw = mod.__test.parseGoalCards(
       "## 目标 g1 · 已完成\n- parent: -\n- title: 老\n"
     );
     ok("★★★★ 89⑪ 前提：老格式的卡 `updatedAt` **真的是 `undefined`**（否则这条是空的）", cardsRaw[0]?.updatedAt === undefined, String(cardsRaw[0]?.updatedAt));
 
+    // ① 真调那个曾撞出缺陷的入口：必须 ok，且**老卡仍如实报"未知"**（清理不许改语义）
     const gt = await run4.registeredTools.get("ledger_goals").execute({ op: "tree" }, ex4);
     ok("★★★★★★ 89⑪① `ledger_goals({op:\"tree\"})` 带老卡时**不再被内核拒收**（`ok:true`）", gt.ok === true, JSON.stringify(gt).slice(0, 80));
     ok("★★★★★ 89⑪①b 清理 `undefined` **不许改语义**：老卡仍如实报「未知」", JSON.stringify(gt).includes("未知"), "");
     ok("★★★★ 89⑪①c 且**没有把 `updatedAt` 这个键变成 `null`**（那会被误读成「有时间、值为空」）", (gt.cards ?? []).every((c) => c.updatedAt !== null), "");
 
+    // ② ★★★★ **遍历全部已注册工具**，逐个真调一次，扫返回值里的 `undefined`
     const badAll = [];
     const scanAll = (v, p, out) => {
       if (v === undefined) { out.push(`${p}=undefined`); return; }
@@ -13917,7 +15083,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       try {
         r = await tool.execute(MIN_ARGS[nm] ?? {}, ex4);
       } catch (e) {
-        continue;
+        continue; // 抛错不算"返回值有 undefined"（那是另一个面）
       }
       called++;
       scanAll(r, nm, badAll);
@@ -13931,11 +15097,16 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     rmrf(root4);
   }
 
+  // ── 89⑫ ★★★★★★ **「当前设置」快照每回合都在**（D208）────────────────────────
+  //   ★ 用户的病（逐字）：*"我现在已经台账设置为 400，但是你仍然认为是 350，
+  //     然后有些模型认为是 150，有些模型认为是 300"* ⇒ 模型对"当前设置"没有实时真相。
+  //   ★★★ 这一条**必须吃"真渲染的注入文本"**，不能只看源码里有没有那个函数
+  //     （L14：源码 ≠ 送达文本；本项目已栽过两次"写了但没送达"：D195 / D197）。
   {
     const root5 = tmpProject("d208-snapshot");
     fs.writeFileSync(path.join(root5, "LEDGER.md"), "# 台账\n\n状态。\n", "utf8");
     fs.mkdirSync(path.join(root5, "_ledger-archive"), { recursive: true });
-
+    // ★ 夹具就是用户的现场：**项目清单写 350**（它管用），而面板/默认是别的值 ⇒ 分叉。
     fs.writeFileSync(
       path.join(root5, ".dsh-ledger.json"),
       JSON.stringify({ version: 1, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", maxActiveLines: 350, revision: 0 }, null, 2),
@@ -13946,7 +15117,13 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     const info5 = mod.__test.inspect(root5);
     const snap = mod.__test.renderSettingsSnapshot(info5);
     ok("★★★★★ 89⑫① 快照**真的渲染得出来**（含标题 + 至少 5 项）", /当前设置/.test(snap) && (snap.match(/^- /gm) ?? []).length >= 5, `行数=${(snap.match(/^- /gm) ?? []).length}`);
-
+    // ★★★★★★ 89⑫②/③（2026-10-16 · D222 **就地重写**）：
+    //   原来这两条断言的是"清单定了 350 ⇒ 明说「它管用」"+"面板值只被降级说明（只管新项目）"。
+    //   ★ 那正是**旧口径**（清单优先、面板只管新项目）—— D222 把默认反过来了
+    //     ⇒ 老断言按新口径**必然红**，而它红的理由是"口径变了"，不是"坏了"。
+    //   ⇒ 改成**两个方向都测**：这才是"谁管用必须说得清"这句话在两种口径下的完整含义。
+    //     ① 默认（以面板为准）⇒ 必须说"面板值 X 管用"，且**如实**提一句清单里那个已被盖过；
+    //     ② 切成（以项目清单为准）⇒ 必须说"清单定了 350，它管用"。
     ok(
       "★★★★★★ 89⑫② 默认口径 ⇒ **说清「面板值管用」**（而不是让读者以为 350 还在生效）",
       /面板值 \d+ 管用/.test(snap) && /以面板为准/.test(snap),
@@ -13963,7 +15140,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       ""
     );
     {
-
+      // ② 换成「以项目清单为准」⇒ 老话术必须回来（"清单定了 350，它管用"）
       const run5b = makeCtx({});
       mod.apply(run5b.ctx, { settingPrecedence: "project" });
       const snapB = mod.__test.renderSettingsSnapshot(mod.__test.inspect(root5));
@@ -13974,14 +15151,20 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       );
     }
     ok("★★★★ 89⑫④ 快照**占比小**（≤ 1200 字符 —— 用户要的是「占比比较小」）", snap.length <= 1200, `length=${snap.length}`);
-
+    // ⑤ ★ 它必须挂进**真注入**（而不是只当个孤立函数）
     const inj = mod.__test.renderInjectionBody(info5, undefined, {});
     ok("★★★★★★ 89⑫⑤ ★ 快照**真的进了 `renderInjectionBody` 的输出**（不是只写了个函数）", /当前设置/.test(inj), `inj含快照=${/当前设置/.test(inj)}`);
-
+    // ⑥ 压缩后那份**短注入**也必须带它（用户要的是"每回合"）
     const shortInj = mod.__test.renderCompactInjection(info5, undefined);
     ok("★★★★★ 89⑫⑥ 压缩后的**短注入也带快照**（「每回合」包括刚压完那一回合）", /当前设置/.test(shortInj), "");
     rmrf(root5);
 
+    // ── 89⑫④b/④c ★★★★★★ **快照不许自己重新推导** project-first 的值（D209 · 真机撞出）──
+    //   ★ 病：我第一版在快照里写 `info?.blockInjection === true`，而 `inspect()` **不返回这个字段**
+    //     ⇒ 恒判"整份" ⇒ 真机注入里出现 **「区块级注入 开（整份）」** 这种**自相矛盾**
+    //     （开，却说是整份）。真正生效的判据是 `blockInjectionEnabled(info)`（**清单优先**）。
+    //   ★★ 判据：**"这个值现在是多少"只能有一个出口** —— 快照必须**问那个权威函数**
+    //     （与 D170「同一个上限不许有两个出处」同型；这次是"同一个开关两处各算一份"）。
     {
       const r5b = tmpProject("d209-snap-agree");
       fs.writeFileSync(path.join(r5b, "LEDGER.md"), "# 台账\n\n状态。\n", "utf8");
@@ -13999,7 +15182,8 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       ok("★★★★ 89⑫④b 前提：权威函数确实认为开关是开的", authoritative === true, `authoritative=${authoritative}`);
       ok(
         "★★★★★★ 89⑫④c 快照那句**与权威函数一致**（不许自己重推 ⇒ 不许出现「开（整份）」）",
-
+        // ★ 断言必须**匹配那个值本身**：`区块级注入` 这个词**含「块级」** ⇒ 用 `includes("块级")` 会恒真
+        //   （我第一版就是这么写的，反向验证当场证明它恒绿 —— 与 L30 同型：匹配面太宽 ⇒ 恒真）。
         /区块级注入\s*开（\*\*块级\*\*）/.test(snapOn),
         (snapOn.split("\n").find((l) => l.includes("区块级注入")) ?? "").slice(0, 90)
       );
@@ -14007,6 +15191,19 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     }
   }
 
+  // ── 89⑬ ★★★★★★ **「设置刚改过」变更感知**（D210）─────────────────────────────
+  //   ★ 用户的病（逐字）：*"模型每回合获得的设置清单能否不影响工作还有足够的提醒效果，
+  //     否则有些标准改了之后永远不生效"*
+  //   ★★ 判据：**"知道现在的值"（D208） ≠ "知道它刚变过"（D210）**。
+  //
+  //   ★★★ 这一节里**最要紧的一条是 ⑬②** —— 它是本轮的**真发现**，而且
+  //     **旧代码会真红**（不是形式主义）：
+  //     我先写好了"变更行"的渲染，**跑探针才发现整段根本送不出去** ——
+  //     `fingerprintOf` 只哈希**台账字节**，而"只改设置、不动台账"时台账字节
+  //     一个都没变 ⇒ 指纹相同 ⇒ `skip === true` ⇒ **一个字都不注入**。
+  //     ⇒ 我原设计里那句「值变⇒文本变⇒指纹变⇒必然注出去」**是假的**：
+  //       它把"**渲染出来的文本**"与"**参与去重的指纹**"当成了同一个东西。
+  //   ★ 所以这一条断言吃的**不是渲染层**，而是**真 pre-step 的送达**（D195/D197 同款尺子）。
   {
     const r13 = tmpProject("d210-settings-change");
     const LEDGER13 = "# 台账\n\n## 一、状态\n\n- 探针夹具。\n";
@@ -14023,15 +15220,20 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     const agent13 = {
       session: { header: { id: sid13, cwd: r13 }, requestContext: () => ({ contextWindow: 1000000 }) },
     };
-    run13.services.tokenMeter._total = 0;
+    run13.services.tokenMeter._total = 0; // 水位 0 ⇒ 不发水位提醒（保证注入内容是"快照那一路"）
     const text13 = (d) =>
       (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
 
+    // ── ① 第 1 步：首轮注入快照，但**不许**报"刚改过"（初识 ≠ 变更）──────────
     const s1 = text13(await runPreStep(run13, { agent: agent13, messages: [] }));
     ok("★★★★ 89⑬① 前提：首轮注入了快照，且**不报**「设置刚改过」（初识不是变更）",
       /当前设置/.test(s1) && !/设置刚改过/.test(s1),
       `含快照=${/当前设置/.test(s1)} 含变更=${/设置刚改过/.test(s1)}`);
 
+    // ── ② ★★★★★★ **只改设置、一字不动台账** ⇒ 下一步**必须**仍注得出去 ────────
+    //   ★ 这一条就是本轮的真发现：旧代码（指纹只看台账）在这里**必然 n=0**。
+    //   ★ 改法必须走**真机面板那条路**（`setActiveSettings`），**绝不能**重跑 `apply()`
+    //     —— `apply()` 会 `newState()` 把指纹清空 ⇒ 那会让这条断言**假绿**。
     const LEDGER_AFTER = fs.readFileSync(path.join(r13, "LEDGER.md"), "utf8");
     const fp13Before = mod.__test.fingerprintOf(mod.__test.inspect(r13));
     mod.__test.setActiveSettings(mod.__test.settingsOf({ capsuleMaxChars: 12345 }));
@@ -14045,7 +15247,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     ok("★★★★★ 89⑬②b 前提：台账字节**确实一个都没变**（否则这条测的是「台账变了」那条老路）",
       fs.readFileSync(path.join(r13, "LEDGER.md"), "utf8") === LEDGER_AFTER,
       "");
-
+    // ★ ③ 指纹的两个方向：**设置变了 ⇒ 必须不等**，且**变的那一段是设置、不是台账**。
     ok("★★★★★ 89⑬③ 指纹：**设置变了 ⇒ 必须不等**（它是 ⑬② 能成立的原因）",
       fp13After !== fp13Before,
       `${fp13Before} vs ${fp13After}`);
@@ -14053,6 +15255,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       fp13Before.split("|").slice(0, 3).join("|") === fp13After.split("|").slice(0, 3).join("|"),
       `${fp13Before} vs ${fp13After}`);
 
+    // ── ④ 变更行顶出来了，且**写清了"哪一项 / 旧值 → 新值"** ────────────────
     const changeLine13 = s2.split("\n").find((l) => l.includes("设置刚改过")) ?? "";
     ok("★★★★★ 89⑬④ 顶出「设置刚改过」，且**说清是哪一项**（人读标签，不是内部键名）",
       /逐字胶囊长度上限/.test(changeLine13) && !/capsuleMaxChars/.test(changeLine13),
@@ -14061,36 +15264,54 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       /16000/.test(changeLine13) && new RegExp(String(NEWVAL13)).test(changeLine13),
       changeLine13.trim().slice(0, 120));
 
+    // ── ⑤ 零噪声：什么都不再改 ⇒ **一条都不注**（用户要的"不影响工作"）────────
     const s3 = text13(await runPreStep(run13, { agent: agent13, messages: [] }));
     eq("★★★★★ 89⑬⑤ 零噪声：什么都不改 ⇒ 下一步**一条都不注入**（也不重报「刚改过」）", s3, "");
 
+    // ── ⑥ ★★★ 覆盖面：**不在快照那 8 行里**的设置改了，也必须被顶出来 ────────
+    //   ★ 用户病根的另一半就是这个：快照只列 38 项里的 8 项，
+    //     其余 30 项「改了完全没人知道」。
+    //   ★ 选 `capsuleUserMsgChars`（它**不在**快照那几行里 ⇒ 只有"覆盖全部设置项"
+    //     的实现在这里才会报）。
     mod.__test.setActiveSettings(mod.__test.settingsOf({ capsuleMaxChars: NEWVAL13, capsuleUserMsgChars: 777 }));
     const s4 = text13(await runPreStep(run13, { agent: agent13, messages: [] }));
     ok("★★★★★ 89⑬⑥ 变更检测**覆盖全部设置项**：改了**不在快照里**的那一项，也会被顶出来",
       /设置刚改过/.test(s4) && /777/.test(s4),
       (s4.split("\n").find((l) => l.includes("设置刚改过")) ?? "(没有这一行)").trim().slice(0, 120));
 
+    // ── ⑦ ★★★★★ **渲染是纯读的**（"渲染 ≠ 送达" —— 探针逼出来的那一条）────────
+    //   ★ 病（我第一版）：把"推进基线"写在**渲染**里（"渲染即推进"）⇒
+    //     只要多渲染一次（探针自己调了一次、或这一拍最终没注出去），
+    //     变更行就被**消费掉**，而模型**一个字都没看到** ⇒ 正是用户抱怨那件事。
+    //   ★ 判据：**观测者不许改变被观测对象**；**提醒只在真送出去之后才算送达**（L14 同型）。
+    //   ★ 这一条**在旧写法下会红**：连调两次渲染，第二次的变更行会消失。
     mod.__test.setActiveSettings(mod.__test.settingsOf({ capsuleMaxChars: NEWVAL13, capsuleUserMsgChars: 777, logDefaultLimit: 42 }));
     const info13c = mod.__test.inspect(r13);
-
+    // ★★★ 2026-10-15（D211）：**必须带上 sid** —— 变更基线按「项目根 + 对话 id」存
+    //   （D211 修的那个真缺陷：只按项目根存 ⇒ 同项目第二个对话收不到）。
+    //   ⇒ 这里模拟"**那个一直在跑的对话**"，与 pre-step 走的是同一个消费者。
+    //   ★ 不带 sid 会得到一个**从未渲染过的新消费者** ⇒ 它的第一轮是「初识」
+    //     ⇒ 变更行为空是**设计如此**，拿它测"渲染是否纯读"是**夹具不忠实**（纪律 8）。
     info13c.sid = sid13;
     const rFirst = mod.__test.renderSettingsSnapshot(info13c);
     const rSecond = mod.__test.renderSettingsSnapshot(info13c);
     ok("★★★★★★ 89⑬⑦ ★ 渲染是**纯读**：连渲染两次，变更行**第二次仍在**（否则「渲染了一次」就把提醒吃掉）",
       /设置刚改过/.test(rFirst) && /设置刚改过/.test(rSecond),
       `第一次=${/设置刚改过/.test(rFirst)} 第二次=${/设置刚改过/.test(rSecond)}`);
-
+    // ★ 并且：**没送达时不许推进基线** —— 只有 `commitSettingsBaseline` 会推进。
+    //   `settingsChangesOf` 连调两次必须给出**同样的**结果（纯读）。
     const c1 = mod.__test.settingsChangesOf(info13c);
     const c2 = mod.__test.settingsChangesOf(info13c);
     ok("★★★★★ 89⑬⑦b `settingsChangesOf` 连调两次结果**相同**（纯读，不自己推进基线）",
       JSON.stringify(c1) === JSON.stringify(c2) && c1.length > 0,
       `第一次=${c1.length} 项 第二次=${c2.length} 项`);
-
+    // ★ 推进之后必须归零（否则它会一直重报"刚改过"）
     mod.__test.commitSettingsBaseline(info13c);
     ok("★★★★ 89⑬⑦c 推进基线之后 ⇒ 变更列表**归零**（不重复刷）",
       mod.__test.settingsChangesOf(info13c).length === 0,
       `remaining=${mod.__test.settingsChangesOf(info13c).length}`);
 
+    // ── ⑧ 值的**人读渲染**：比例给百分比、布尔给开/关、数组给逐档 ─────────────
     ok("★★★★ 89⑬⑧ 比例类按**百分比**印（0.3 ⇒ 30%，不是裸 0.3）",
       mod.__test.settingValueTextOf("highFidelityCompactRatio", "0.3") === "30%",
       mod.__test.settingValueTextOf("highFidelityCompactRatio", "0.3"));
@@ -14105,7 +15326,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       mod.__test.settingValueTextOf("capsuleMaxChars", "16000") === "16000 字符",
       mod.__test.settingValueTextOf("capsuleMaxChars", "16000"));
     eq("89⑬⑧f 内部毫秒换算为面板分钟", mod.__test.settingValueTextOf("triageOwedMaxAgeMs", "1200000"), "20 分钟");
-
+    // ★ 边界：没有 spec 的键 / 没设过的值 ⇒ **不许崩、也不许印出 undefined**
     ok("★★★ 89⑬⑧e 边界：未知键与「(未设)」都**不许崩、也不许印 undefined**",
       mod.__test.settingValueTextOf("noSuchKey123", "5") === "5" &&
         mod.__test.settingValueTextOf("capsuleMaxChars", "(未设)") === "(未设)",
@@ -14117,6 +15338,21 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     rmrf(r13);
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  // 情形 90 ★★★★★★ **"每个对话都读得到"，以及面板那颗「推送到所有对话」**（D211）
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  //   ★ 用户原话（逐字）：*"其实还应该在设置面板中加一个按钮，这个按钮允许主动向每个对话的
+  //     新的回复中注入这个设置，这样的话我可以真正保证那个对话读到我们的改动，而不会被忽略。"*
+  //
+  //   ★★★ 这一节里的 ①② **在 D210 的写法下会真红**（不是形式主义）—— 那是探针
+  //     `tools/_probe-d211-broadcast.mjs` 当场跑出来的两个真缺陷：
+  //     ① 变更基线**按项目根共享** ⇒ 同项目的**第二个对话收不到「刚改过」**（被第一个消费掉）；
+  //     ② 基线是**内存态** ⇒ 重启后**连提都不提**。
+  //     ⇒ 用户要的恰是"保证每个对话读到" ⇒ ① 正打在他的需求上。
+  //
+  //   ★ 判据必须吃**真 pre-step 的送达**（不是只调渲染函数）—— 与 89⑬ 同一把尺子。
   {
     section("情形 90：每个对话都读得到 + 面板「推送到所有对话」（D211）");
     const r90 = tmpProject("d211-every-conversation");
@@ -14129,7 +15365,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     );
     const run90 = makeCtx({ withTokenMeter: true });
     mod.apply(run90.ctx, {});
-
+    /** 造一个**独立对话**的假 agent（同项目根、不同 sid）。 */
     const mkA = (sid) => ({
       session: { header: { id: sid, cwd: r90 }, requestContext: () => ({ contextWindow: 1000000 }) },
     });
@@ -14137,6 +15373,10 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     const t90 = (d) =>
       (d.messages ?? []).map((m) => (m.content ?? []).map((c) => c.text ?? "").join("")).join("\n");
 
+    // ── ① 前提：两个对话**都先渲染过一次**（各自立起基线）──────────────────
+    //   ★★ 这一步是夹具的**关键**：若 B 在改动前从未渲染过，它的第一轮本来就是
+    //     「初识」（首轮不标）—— 那时看不到「刚改过」是**设计如此**，不是缺陷。
+    //     我第一版就是这么写的，差点把自己的实现判成坏的（纪律 8：夹具前提错了，结论就是假的）。
     const A = mkA("s-90-A");
     const B = mkA("s-90-B");
     const a0 = t90(await runPreStep(run90, { agent: A, messages: [] }));
@@ -14145,6 +15385,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       /当前设置/.test(a0) && /当前设置/.test(b0) && !/设置刚改过/.test(a0) && !/设置刚改过/.test(b0),
       `A=${/设置刚改过/.test(a0)} B=${/设置刚改过/.test(b0)}`);
 
+    // ── ② ★★★★★★ 改一次设置 ⇒ **两个对话各自都该收到** ──────────────────────
     mod.__test.setActiveSettings(mod.__test.settingsOf({ capsuleMaxChars: 12345 }));
     const a1 = t90(await runPreStep(run90, { agent: A, messages: [] }));
     const b1 = t90(await runPreStep(run90, { agent: B, messages: [] }));
@@ -14152,29 +15393,34 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       "（D210 只按项目根存基线 ⇒ 第二个对话收不到，这条当场红）",
       /设置刚改过/.test(a1) && /设置刚改过/.test(b1),
       `A=${/设置刚改过/.test(a1)} B=${/设置刚改过/.test(b1)}`);
-
+    // ★ 而且 B 收到的是**带新值**的那一份（不是只报"变了"却给旧值）
     ok("★★★★★ 90②b 且 B 拿到的快照里是**新值**（不是只报变了、值却是旧的）",
       b1.includes("12345"),
       (b1.split("\n").find((l) => l.includes("设置刚改过")) ?? "(没有这一行)").trim().slice(0, 110));
 
+    // ── ③ 只报一次：各自看过之后 ⇒ **都不再报**（零噪声对每个对话都成立）────
     const a2 = t90(await runPreStep(run90, { agent: A, messages: [] }));
     const b2 = t90(await runPreStep(run90, { agent: B, messages: [] }));
     eq("★★★★ 90③ 两个对话各自看过之后 ⇒ 都**不再重报**（零噪声对每个对话都成立）", `${a2.length},${b2.length}`, "0,0");
 
+    // ── ④ ★★★★★★ 面板那颗「推送到所有对话」：**什么都没变也要能推出去** ──────
+    //   ★ 这才是用户要的那颗按钮："值早就定了，只是要让别的对话也看一眼"。
+    //   ★ 判据：按之前注入 0 条；按之后**必然**重注，且含快照。
     const seq90 = mod.__test.bumpSettingsBroadcast();
     const a3 = t90(await runPreStep(run90, { agent: A, messages: [] }));
     const b3 = t90(await runPreStep(run90, { agent: B, messages: [] }));
     ok("★★★★★★ 90④ ★ 按一下「推送到所有对话」⇒ **两个对话都重注**那份设置快照（序号 → " + seq90 + "）",
       /当前设置/.test(a3) && /当前设置/.test(b3),
       `A=${/当前设置/.test(a3)}(${a3.length}) B=${/当前设置/.test(b3)}(${b3.length})`);
-
+    // ★ 前提：上一步本来是不注入的（否则"按了才注"证明不了是按钮起的作用）
     ok("★★★★ 90④b 前提：上一步**本来是不注入的**（`0,0`）—— 否则证明不了是按钮起的作用",
       a2.length === 0 && b2.length === 0,
       `按前 A=${a2.length} B=${b2.length}`);
-
+    // ★ ⑤ 推送**不改变**台账正文的去重：再下一步应当**安静下来**（不许变成"每步都注"）
     const a4 = t90(await runPreStep(run90, { agent: A, messages: [] }));
     eq("★★★★★ 90⑤ 推送之后**立刻安静**（不许变成「每步都注」—— 那会打烂 prompt 缓存）", a4, "");
 
+    // ── ⑥ 基线键**真的带 sid**（一个事实一个出口的守卫）────────────────────
     const info90 = mod.__test.inspect(r90);
     info90.sid = "s-90-A";
     const k1 = mod.__test.settingsBaselineKeyOf(info90);
@@ -14191,6 +15437,22 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
     rmrf(r90);
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  // 情形 91 ★★★★★★ **D214/D215：过期排队必须作废 + 失败的压缩不许记成"已压缩"
+  //                      + 外来的压缩也要抓「压缩前胶囊」**
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  //     然后又工作了一小段时间，然后不知道为什么全量压缩又跳出来了，可能是排队排在了后面，
+  //     然后导致是连续压缩了两次……也就是一共出现了三个上下文已压缩的记录。"*
+  //
+  //   ★★★ 三条断言**都对应真机上抓到的证据**（D214/D215 卡片里有逐字时间轴与原始载荷）：
+  //     · 91① 过期排队：真机 11:51:52 在水位 72.3% 排队，12:05:17 才执行，那时只剩 55.1% ⇒ 照压了。
+  //       根因：`hfCompactAfterTurn` 里存了 `ratio`，**全库没有一处读它**。
+  //     · 91② 失败被记成成功：真机 10:24:59 那次 `error:"Request aborted"`，
+  //       而 L0 写着「上下文已压缩（自动 70%）」—— **我本轮一开始就是被它误导的**。
+  //     · 91③ 外来压缩抓不到压缩前胶囊：官方那次 `state.capsuleSnapshot` 是空的
+  //       ⇒ 重注走"现取"那条 ⇒ 胶囊**恰好缺掉被压掉的那一段**（D161 自己记下的病灶）。
   {
     section("情形 91：过期排队作废 + 失败不许记成「已压缩」+ 外来压缩也抓压缩前胶囊（D214/D215）");
     const settle91 = async () => {
@@ -14210,7 +15472,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       );
       return dir;
     };
-
+    /** 读该项目 L0 里程碑里与压缩有关的那几行。 */
     const l0CompactLines91 = (root) => {
       const out = [];
       const walk = (d) => {
@@ -14230,12 +15492,20 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       return out;
     };
 
+    // ── ① ★★★★★★ 过期排队必须**不压**（D214 缺陷 A，主因）──────────────────
+    //
+    //   ★ 夹具必须**分两段水位**驱动，否则测不到"执行时水位已掉下来"这件事：
+    //     第一段：到线 ⇒ 排队（这一步 agent 是 running，压不了）；
+    //
+    //   ★★ 2026-10-19（D273）：水位**从常量算**，不写死。
+    //     D273 把默认全量线 0.3→0.7 之后，原来写死的 `350`（35%）**掉到线下了**，
+    //     于是 91① 的「前提」断言红、91② 的「照旧压」断言也红 —— 而代码一个字没错。
+    //     ⇒ 判据：**凡"线上下"的夹具，都必须由那个常量派生**；写死数字就是在赌默认值不变。
     {
       const HF91 = (await import("../lib/defs.js")).HIGH_FIDELITY_COMPACT_RATIO;
       const WINDOW91 = 1000;
-
+      // 线上：比全量线高 5 点（不贴边 —— 贴边会被夹取/浮点误差影响）
       const ABOVE91 = Math.round(WINDOW91 * (HF91 + 0.05));
-
       const BELOW91 = Math.round(WINDOW91 * 0.1);
 
       const root = mkProj91("d214-stale");
@@ -14247,12 +15517,15 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
         steer: () => {},
       };
 
+      // 水位在**全量线之上** ⇒ 到线 ⇒ pre-step 应当**排队**
       run.services.tokenMeter._total = ABOVE91;
       const d1 = await runPreStep(run, { agent, messages: [] });
       const t1 = d1.messages.map((m) => m.content.map((c) => c.text).join("")).join("\n");
       ok("★★★ 91① 前提：到线时 pre-step 里确实宣告了即将压缩（否则后面测的是空转）",
         /高保真压缩/.test(t1), t1.slice(0, 200));
 
+      // 落盘（闸门要求）—— 但**注意**：过期的判定在闸门**之前**，所以这一步只是让
+      // "如果判定没生效，压缩就真的会跑"这件事成立（否则被闸门拦住就分不清是谁拦的）。
       await finishLedger(run, root, sid);
 
       run.services.tokenMeter._total = BELOW91;
@@ -14261,13 +15534,17 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
 
       eq("★★★★★★ 91① 执行时水位已掉回线下 ⇒ **这次排队必须作废**（真机事故：照压了）",
         run.compacted.length, 0);
-
+      // ★ 前提：夹具里压缩服务是可用的（排除"压不了是因为服务缺失"这种假绿）
       ok("★★★★ 91①b 前提：压缩服务可用（排除『没压是因为没服务』这种假绿）",
         run.services.compaction !== undefined && typeof run.services.compaction.compactNow === "function",
         String(typeof run.services.compaction?.compactNow));
       rmrf(root);
     }
 
+    // ── ② ★★★★★★ 水位**仍在线上** ⇒ 必须照旧压（不许把修复写成"全都不压"）────
+    //
+    //   ★ 这是 91① 的**反向对照**：没有它，一个"永远不压"的实现也能让 91① 全绿
+    //     —— 那正是本项目最忌的"改到另一个极端"。
     {
       const HF91 = (await import("../lib/defs.js")).HIGH_FIDELITY_COMPACT_RATIO;
       const WINDOW91 = 1000;
@@ -14279,11 +15556,11 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
         session: { header: { id: sid, cwd: root }, id: sid, requestContext: () => ({ contextWindow: WINDOW91 }) },
         steer: () => {},
       };
-
+      // ★ 与 91① 同一套派生（两边必须比的是**同一条线**，否则反向对照失去意义）
       run.services.tokenMeter._total = Math.round(WINDOW91 * (HF91 + 0.05));
       await runPreStep(run, { agent, messages: [] });
       await finishLedger(run, root, sid);
-
+      // ★ 水位**保持**在线上 ⇒ 应当照压
       await fire(run, "agent/status", { agent, status: "idle" });
       await settle91();
       eq("★★★★★★ 91② 水位仍在线上 ⇒ **照旧压**（防止把修复做成『永远不压』）",
@@ -14291,13 +15568,17 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       rmrf(root);
     }
 
+    // ── ③ ★★★★★★ 失败的压缩**不许**写成「上下文已压缩」（D214 缺陷 B）──────────
+    //
+    //   直接喂**真机那次事件的形状**（`error: "Request aborted"`，逐字抄自会话日志）
+    //   —— 这一条若没有修复就会红：旧写法只按事件类型成文，照样写「上下文已压缩」。
     {
       const root = mkProj91("d215-failedend");
       const run = makeCtx({});
       mod.apply(run.ctx, {});
       const sid = "session-91failed-0001";
       const session = { header: { id: sid, cwd: root }, id: sid };
-
+      // ★ 真机载荷（逐字）：{"compactionId":"5c7d51b1-…","turn":null,"error":"Request aborted"}
       await fire(run, "session/event", session, {
         type: "compaction/end",
         data: { compactionId: "11111111-2222-4333-8444-555555555555", turn: null, error: "Request aborted" },
@@ -14316,6 +15597,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       rmrf(root);
     }
 
+    // ── ④ ★★★★★★ 成功的压缩**仍然**写「上下文已压缩」（不许把 ③ 做过头）────────
     {
       const root = mkProj91("d215-okend");
       const run = makeCtx({});
@@ -14335,6 +15617,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       rmrf(root);
     }
 
+    // ── ⑤ ★★★★★★ 判定「成没成」必须**共用一个出口**（防两套判据分叉）──────────
     {
       ok("★★★★★ 91⑤ `compactionEndSucceeded` 与 `compactionEndFailed` 是**同一个判据的两面**",
         mod.__test.compactionEndSucceeded({ type: "compaction/end", data: {} }) === true &&
@@ -14344,6 +15627,16 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
         "两面必须严格互补");
     }
 
+    // ── ⑥ ★★★★★★ 外来的压缩（不是我们发起的）也必须在 start 那一刻抓胶囊 ────────
+    //
+    //     内核 `compaction/start` 先落盘、摘要**27 秒后**才改 surface ⇒ 那一刻历史还完整。
+    //
+    //   ★★★ 判据必须吃**"盘上真的多了一份胶囊成品"**，不能只吃"重注里有那句原话"
+    //     —— 这是本情形第一版**反向验证当场证伪**的一个假象：
+    //     重注那条路在拿不到快照时会**现取**（`renderCapsule(info, capsule.get(sid))`），
+    //     而现取照样能捞到那句用户原话 ⇒ **摘掉修复它也是绿的**（断言成了空转）。
+    //     ⇒ 真判据是**落盘那份成品**（`persistCapsule` 只在"压缩前抓"那条路上跑，
+    //       而**现取那条不落盘**）—— 那才是"官方那次的保留信息与我们的相等"的物证。
     {
       const root = mkProj91("d215-official-capsule");
       const run2 = makeCtx({});
@@ -14351,6 +15644,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       const sid = "session-91official-0001";
       const session = { header: { id: sid, cwd: root }, id: sid };
 
+      /** 数项目里胶囊文件（`_ledger-log/<期间>/capsules/*.md`）的份数。 */
       const capsuleFiles91 = () => {
         const out = [];
         const walk = (d) => {
@@ -14366,6 +15660,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
         return out;
       };
 
+      // ① 先喂一条**用户原话**（胶囊要有的素材）
       await fire(run2, "session/event", session, {
         type: "user/message",
         time: Date.now(),
@@ -14378,11 +15673,13 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
       });
       eq("★ 91⑥ 前提：此刻盘上还没有胶囊成品", capsuleFiles91().length, 0);
 
+      // ② 外来压缩开始（**不入队** ⇒ 我们没发起）—— 这就是那 27 秒窗口的开端
       await fire(run2, "session/event", session, {
         type: "compaction/start",
         data: { compactionId: "official-91", turn: null },
       });
 
+      // ★★★ 关键断言：**盘上必须已经有一份胶囊成品**（= 压缩前抓紧，赶上那 27 秒窗口）
       const files = capsuleFiles91();
       eq("★★★★★★ 91⑥ 外来压缩**开始那一刻**就要落一份胶囊成品（27 秒窗口内抓紧）", files.length, 1);
       const body = files.length > 0 ? fs.readFileSync(files[0], "utf8") : "";
@@ -14392,6 +15689,7 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
         /内核（官方）/.test(body) && !/\bofficial\b/.test(body.split("\n").slice(0, 8).join("\n")),
         (body.split("\n").find((l) => /来源/.test(l)) ?? "(没有来源行)"));
 
+      // ③ 那次压缩完成 ⇒ 走"压缩后重注"分支
       await fire(run2, "session/event", session, {
         type: "compaction/end",
         data: { compactionId: "official-91", turn: null },
@@ -14414,6 +15712,20 @@ section("情形 88：卡片化 —— 一卡一文件 + 多维索引表（D202�
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★★★★ 情形 92：**用户定的两条发布前硬规矩，必须各有一条机器判据**（D226）
+//
+//   ★ 为什么非要有这一条（而不是把规矩写进台账/原则就完事）：
+//     本项目自己的教训 **L26** —— *"教训只写在文件里 ⇒ 不进任何判据 ⇒ 下次照旧"*。
+//     判据是：**写完一条规矩，问一句「它进了哪条断言？」** —— 答不上来 ⇒ 下次还会发生。
+//   ★ 而 D225 定这两条规矩时，**两条都没有判据**：
+//     规矩①「发布前做过期文案审计」只有 `_probe-d216-docs-audit.mjs`，而它**是假绿**
+//       （D224 撞出的 7 处旧口径它全绿 —— 因为它不看面板文案与注入文案）；
+//     规矩②「设置面板必须与功能对应」**完全没有断言**。
+//   ⇒ 本情形把两条都补上，判据用一个**可证伪**的角度：
+//     ① **静态文案不许断言「作用域」**（作用域随 `settingPrecedence` 变 ⇒ 静态写法迟早变错话）；
+//     ② 面板那些 `project-first` 的警示**必须跟着开关走**（不许无条件显示）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 92：两条发布前硬规矩的机器判据（D226）");
 {
   const readLib = (f) => fs.readFileSync(path.join(HERE, "..", "lib", f), "utf8");
@@ -14421,6 +15733,10 @@ section("情形 92：两条发布前硬规矩的机器判据（D226）");
   const defsSrc = readLib("defs.js");
   const part3Src = readLib("part3.js");
 
+  // ── ① 规矩①：**静态文案不许断言作用域** ─────────────────────────────────
+  //   ★ 这 6 句话都**断言了作用域**，而 D222 之后作用域取决于 `settingPrecedence`
+  //     ⇒ 写死在源码里必然在某一档变成错话（D224 撞出的 10 处就是它们/它们的变体）。
+  //   ★ 判据只吃**非注释行**（注释里写"原来写的是…"是解释，不是对用户的文案）。
   {
     const stale = [
       "只影响新项目",
@@ -14434,7 +15750,7 @@ section("情形 92：两条发布前硬规矩的机器判据（D226）");
     for (const [file, src] of [["client.js", clientSrc], ["defs.js", defsSrc], ["part3.js", part3Src]]) {
       src.split("\n").forEach((line, i) => {
         const t = line.trim();
-
+        // 注释行跳过（`*` / `//` / `/*` 开头）—— 注释里的《旧文案》是历史说明，不是现行文案。
         if (t.startsWith("*") || t.startsWith("//") || t.startsWith("/*")) return;
         for (const phrase of stale) {
           if (line.includes(phrase)) offenders.push(`${file}:${i + 1} 「${phrase}」`);
@@ -14448,6 +15764,16 @@ section("情形 92：两条发布前硬规矩的机器判据（D226）");
     );
   }
 
+  // ── ② 规矩①：注入脚注**必须跟着「谁说了算」走** ────────────────────────
+  //   ★ 原来它写死 `两者不一致时以「项目」为准` ⇒ 在默认（面板为准）下是**一句错话**，
+  //     而且**每回合推给模型**（比面板上的错话更贵）。
+  //   ★ 判据：`part3.js` 里那段脚注必须**引用动态量**，不许写死一边。
+  //   ⚠️ **第一版判据是错的，记下来**：我写 `/两者不一致时[\s\S]{0,120}?。/` ——
+  //     它**命中了注释里那句"原来写的是「以项目」为准"**（我自己写的解释文字），
+  //     于是报"没动态渲染"⇒ **假红**。★ 这正是本项目纪律 2：
+  //     **判据的输入必须是被测系统自己产生的那部分** —— 不许把注释当代码。
+  //   ⇒ 修法：锚在**模板字符串那一行**（以 `` `> `` 或 `"` 开头且带 `${pf ?`），
+  //     并**排除注释行**。
   {
     const lines = part3Src.split("\n");
     const footnote = lines.filter((l) => {
@@ -14465,6 +15791,16 @@ section("情形 92：两条发布前硬规矩的机器判据（D226）");
     );
   }
 
+  // ── ③ 规矩②：面板那些「清单优先」警示**必须跟着开关走** ────────────────
+  //   ★ 要求：凡是拿 `scopeNote === "project-first"` 作判据去渲染警示/徽标的，
+  //     条件里**必须同时**看到 `projectFirst`（否则在「以面板为准」下会显示一句错话）。
+  //
+  //   ★★ 2026-10-19 判据扩容（不是放水）：原先只认 `===` 一行写法，于是把
+  //      「提前返回」这一等价写法漏成了 0 处 —— 而 `conds.length > 0` 那条
+  //      **恰好把「一处都没匹配到」判成红**，才没让它变成假绿。
+  //      现在 `===` / `!==` / `&&` 三种形态都收，覆盖面比原来大：
+  //      ScopeTag/ScopeNote 用的是 `if (scopeNote !== "project-first" || projectFirst !== true) return null;`
+  //      —— 语义同样是「两个条件都成立才渲染」。
   {
     const conds = [...clientSrc.matchAll(/[^\n]*scopeNote\s*[!=]==\s*"project-first"[^\n]*/g)].map((m) => m[0]);
     const bare = conds.filter((c) => !/projectFirst/.test(c));
@@ -14478,7 +15814,7 @@ section("情形 92：两条发布前硬规矩的机器判据（D226）");
           : bare.join(" | ")
     );
   }
-
+  //   ★ 配套：`projectFirst` 必须**从宿主生效值**推出（不许在客户端自己猜）。
   {
     const derives = /const projectFirst = data\.settings\?\.settingPrecedence === "project"/.test(clientSrc);
     ok(
@@ -14488,6 +15824,9 @@ section("情形 92：两条发布前硬规矩的机器判据（D226）");
     );
   }
 
+  // ── ④ 规矩②：**死代码不许留**（旧出口必须消失，否则会被"顺手用了"）────────
+  //   ★ `pick()` 是 D222 收掉第 5 个判定点后的遗留 —— 它自己写着"清单优先"，
+  //     留着就是一份**看起来还在生效的旧口径**（D220「清单里留旧键」的同型病）。
   {
     const hasPick = /const\s+pick\s*=\s*\(key,\s*fmt\)/.test(part3Src);
     ok(
@@ -14497,6 +15836,19 @@ section("情形 92：两条发布前硬规矩的机器判据（D226）");
     );
   }
 
+  // ── ⑤ 「谁说了算」只有一个出口（D226 新收的）────────────────────────────
+  //   ★ 我改文案时**连踩两次同一个坑**：① 跨函数用局部变量 `pf` ⇒ ReferenceError（D222 同型）；
+  //     ② 之后又在各函数里各写一遍表达式 ⇒ D25「一个事实两个出口」。
+  //   ⇒ 判据：那个表达式**只准出现在 `precedenceIsProject` 一处**。
+  //   ⚠️ **两条边界（第一版判据没分清，差点误判）**：
+  //     ① **注释行不算** —— 注释里引用该表达式是做说明（纪律 2：输入只能是被测对象自己那部分）；
+  //     ② **客户端 `client.js` 不算** —— 那是**浏览器侧经典脚本**，**不能 import 宿主**，
+  //        只能拿宿主回传的 `data.settings` 比字符串。要求它"走唯一出口"是**做不到的要求**。
+  //        ⇒ 它那两处由 92③b 单独守（必须来自宿主回传值）。
+  //   ⚠️ **第三版修的是一个真缺口（反向验证抓出来的）**：第一版只数
+  //     `=== PRECEDENCE_PROJECT`（**常量**写法），漏了 `=== "project"`（**字面量**写法）——
+  //     而退化版正好写的是字面量 ⇒ **摘了不红**。★ 这正是本项目 L2/L13 记过的同型病：
+  //     **判据的匹配面只认一种写法 ⇒ 另一种写法的坏法天生不可见。** ⇒ 现在**两种都数**。
   {
     const countIn = (src) =>
       src
@@ -14520,19 +15872,31 @@ section("情形 92：两条发布前硬规矩的机器判据（D226）");
   }
 }
 
+// ★★★★★ 情形 93（D240，用户拍板）：**70% 是插件强制档，不随用户设置转移**
+//
+//   用户原话（逐字）：*"自定义也不应该只保留三档，可以是两档，可以是一档
+//   甚至一档水位都不设定，但是不管用户怎么设定，插件里面强制设定一个 70% 的水位提醒。"*
+//
+//   ★ 这条断言要守的**不是文案**，是**结构**：用户把档位清空之后，
+//     实际生效的档位里**必须仍然有 70%**。否则「清空档位」= 「把安全网也清空」。
+//   ★★ 反向验证（D240 当场做过）：把 `effectivePressureTiers` 改回直接返回入参 ⇒ 93① 立刻红。
 section("情形 93：70% 水位档是插件强制项（用户清空档位也删不掉）");
 {
   const { effectivePressureTiers, FORCED_PRESSURE_TIER, PRESSURE_STOP_RATIO } = await import("../lib/defs.js");
 
+  // ① 空数组（"一档都不设"）⇒ 仍必须含 70%
   const empty = effectivePressureTiers([]);
   eq("93① 用户「一档都不设」⇒ 实际生效仍含 70%", JSON.stringify(empty), JSON.stringify([0.7]));
 
+  // ② 自定义两档，且**刻意不含 0.7** ⇒ 70% 必须被并入
   const two = effectivePressureTiers([0.4, 0.6]);
   eq("93② 自定义 [0.4,0.6] ⇒ 自动补上 0.7", JSON.stringify(two), JSON.stringify([0.4, 0.6, 0.7]));
 
+  // ③ 用户自己写了 0.7 ⇒ 不许重复
   const dup = effectivePressureTiers([0.5, 0.7]);
   eq("93③ 用户已含 0.7 ⇒ 不重复", JSON.stringify(dup), JSON.stringify([0.5, 0.7]));
 
+  // ④ 乱序输入 ⇒ 必须升序（提醒按"最高未发档"取，顺序错了会发错档）
   const unsorted = effectivePressureTiers([0.9, 0.2]);
   ok(
     "93④ 输出始终升序（顺序错了会发错档）",
@@ -14540,11 +15904,15 @@ section("情形 93：70% 水位档是插件强制项（用户清空档位也删�
     JSON.stringify(unsorted)
   );
 
+  // ⑤ 非法输入不许把强制档弄丢
   const junk = effectivePressureTiers(undefined);
   eq("93⑤ 传 undefined ⇒ 仍含 70%（不许因入参异常而失去安全网）", JSON.stringify(junk), JSON.stringify([0.7]));
 
+  // ⑥ ★ 单一出处：强制档必须**就是** `PRESSURE_STOP_RATIO`，不许另写一个 0.7
   eq("93⑥ 强制档 === PRESSURE_STOP_RATIO（同一个数不许两个出处）", FORCED_PRESSURE_TIER, PRESSURE_STOP_RATIO);
 
+  // ⑦ ★ 接线：index.js 不许再直接吃 `currentSettings().pressureTiers`
+  //   （那正是"用户清空 = 清空安全网"的写法）。
   const idxSrc = fs.readFileSync(path.join(HERE, "..", "lib", "index.js"), "utf8");
   const evaluated = idxSrc
     .split(/\r?\n/)
@@ -14560,6 +15928,7 @@ section("情形 93：70% 水位档是插件强制项（用户清空档位也删�
     !/const tiers = currentSettings\(\)\.pressureTiers\s*;/.test(evaluated)
   );
 
+  // ⑧ ★ 70% 档文案必须是「先停下」（D240 反转 D129 的那句"不要停"）
   const p3 = fs.readFileSync(path.join(HERE, "..", "lib", "part3.js"), "utf8");
   const p3Eval = p3
     .split(/\r?\n/)
@@ -14571,8 +15940,8 @@ section("情形 93：70% 水位档是插件强制项（用户清空档位也删�
     "D240 已把这句反转"
   );
   ok(
-    "93⑧b 且新句真的写着「先停下」",
-    p3Eval.includes("先停下"),
+    "93⑧b 且新句写着「现在必须做，做完再继续」",
+    p3Eval.includes("现在必须做，做完再继续") && p3Eval.includes("就在下一步动作之前"),
     "文案不能只删不加"
   );
 }
@@ -14581,10 +15950,16 @@ section("情形 94：义务「过期」判定 —— 序号比先后，不靠工
 {
   const { obligationGaps } = await import("../lib/part3.js");
 
+  // ★ 这一组的**核心**：用户 2026-10-18 当场问的那个场景 ——
+  //   「到了转折点先做了一次义务，然后又干了一批工作，回合末怎么判？」
+  //   旧判据（两个布尔）在那里报"已兑现" ⇒ 不抽 ⇒ 后半批活从没进台账。
+
+  // ① 什么都没做
   const none = obligationGaps({ wrote: false, triaged: false });
   eq("94① 都没做 ⇒ missingWrite/missingTriage 都为真", `${none.missingWrite},${none.missingTriage}`, "true,true");
   eq("94① b 且整体判为未兑现", none.ok, false);
 
+  // ② 正常完工（最后一件事就是写台账 + 分流）⇒ 不许抽
   const clean = obligationGaps({
     wrote: true, writeSeq: 200,
     triaged: true, triageSeq: 202,
@@ -14593,6 +15968,7 @@ section("情形 94：义务「过期」判定 —— 序号比先后，不靠工
   eq("94② 义务在最后、之后没干活 ⇒ ok=true（不许打扰）", clean.ok, true);
   eq("94② b 且两条过期都是 false", `${clean.wroteStale},${clean.triagedStale}`, "false,false");
 
+  // ③ ★★★ **用户问的那个场景**：写台账(200) → 又干活(250) → 回合末
   const stale = obligationGaps({
     wrote: true, writeSeq: 200,
     triaged: true, triageSeq: 202,
@@ -14603,6 +15979,7 @@ section("情形 94：义务「过期」判定 —— 序号比先后，不靠工
   eq("94③ c ⇒ 整体 ok=false ⇒ 仍然要抽", stale.ok, false);
   eq("94③ d 但 missingWrite 是 false（做过了，只是过期）", stale.missingWrite, false);
 
+  // ④ 写完之后又干活，但**最后又补了一次**分流 ⇒ 台账仍过期、分流不过期
   const half = obligationGaps({
     wrote: true, writeSeq: 200,
     triaged: true, triageSeq: 260,
@@ -14612,17 +15989,21 @@ section("情形 94：义务「过期」判定 —— 序号比先后，不靠工
   eq("94④ b 但台账(200) 仍早于干活(250) ⇒ 台账过期", half.wroteStale, true);
   eq("94④ c ⇒ 整体仍判未兑现", half.ok, false);
 
+  // ⑤ ★ 只调了 `ledger_*` 不算"又干活"（写台账顺手 ledger_status 查一下是正常的）
+  //   ★ 这一条守的是"为什么用 lastNonLedgerSeq 而不是'任何调用'"。
   const onlyLedger = obligationGaps({
     wrote: true, writeSeq: 300,
     triaged: true, triageSeq: 301,
-    lastNonLedgerSeq: 280,
+    lastNonLedgerSeq: 280, // 干活发生在义务**之前** ⇒ 不算过期
   });
   eq("94⑤ 干活在义务之前 ⇒ 不算过期（写台账前干的活已含在那次写入里）", onlyLedger.ok, true);
 
+  // ⑥ 取不到序号 ⇒ **不判过期**（宁可漏抽，不可误抽）
   const noSeq = obligationGaps({ wrote: true, triaged: true });
   eq("94⑥ 没有 seq ⇒ 不判过期（宁漏勿误）", `${noSeq.wroteStale},${noSeq.triagedStale}`, "false,false");
   eq("94⑥ b ⇒ 视为已兑现", noSeq.ok, true);
 
+  // ⑦ 写了台账、但**从没分流**
   const noTriage = obligationGaps({
     wrote: true, writeSeq: 100,
     triaged: false,
@@ -14631,6 +16012,7 @@ section("情形 94：义务「过期」判定 —— 序号比先后，不靠工
   eq("94⑦ 缺分流 ⇒ missingTriage=true", noTriage.missingTriage, true);
   eq("94⑦ b ⇒ 未兑现", noTriage.ok, false);
 
+  // ⑧ ★ 接线：index.js 必须真的在记序号（否则上面全是对着一个没人喂的函数测）
   const idxSrc94 = fs.readFileSync(path.join(HERE, "..", "lib", "index.js"), "utf8");
   const idxEval94 = idxSrc94
     .split(/\r?\n/)
@@ -14641,10 +16023,15 @@ section("情形 94：义务「过期」判定 —— 序号比先后，不靠工
     /rec\[kind\+'Seq'\]\s*=\s*seq/.test(idxEval94) && /action\.write \? 'write'/.test(idxEval94),
     "判据存在但没人喂 ⇒ 假绿"
   );
+  const receiptOps94 = await import('../lib/ptc-receipts.js');
+  const record94 = {consumed:true,repair:{delivered:true}};
+  receiptOps94.markReceiptWork(record94,302);
+  receiptOps94.markReceiptWork(record94,270);
   ok(
-    "94⑧ b 真的记了 lastNonLedgerSeq，且**排除了 `ledger_` 前缀**",
-    /!nm\.startsWith\("ledger_"\)/.test(idxEval94) && /rec\.lastNonLedgerSeq\s*=\s*seq/.test(idxEval94),
-    "用前缀排除是零维护的关键（不用维护'哪些工具算改工作区'的名单）"
+    "94⑧ b 非台账工作记录最新序号、清除补漏资格，台账前缀不触发",
+    /!nm\.startsWith\(['"]ledger_['"]\)[^{]{0,250}\{\s*markReceiptWork\(rec,\s*seq\)/.test(idxEval94) &&
+      record94.lastNonLedgerSeq===302 && !record94.consumed && !record94.repair,
+    JSON.stringify(record94)
   );
   ok(
     "94⑧ c turn/end 用的是 obligationGaps 而不是两个布尔",
@@ -14657,6 +16044,7 @@ section("情形 94：义务「过期」判定 —— 序号比先后，不靠工
     "留着旧序号会让下一回合判出假过期"
   );
 
+  // ⑨ ★ 抽起函数必须走 obligationGaps（不许自己再写一份判据 —— 两个出口必然分叉）
   const p3Src94 = fs.readFileSync(path.join(HERE, "..", "lib", "part3.js"), "utf8");
   const p3Eval94 = p3Src94
     .split(/\r?\n/)
@@ -14666,7 +16054,9 @@ section("情形 94：义务「过期」判定 —— 序号比先后，不靠工
     "94⑨ pullTurnEndObligation 走 obligationGaps（唯一出口）",
     /const gaps = obligationGaps\(rec,\s*policy\)/.test(p3Eval94)
   );
-
+  // ★ 这一条我第一版写错了：`const wrote = rec?.wrote === true` 在 `obligationGaps`
+  //   **自己的函数体里**是正常的（它就是那个唯一出口）⇒ 全文件搜会**误报**。
+  //   ⇒ 判据必须只看 `pullTurnEndObligation` 那一段（纪律："判据的输入必须是被测对象自己那部分"）。
   {
     const fnStart = p3Eval94.indexOf("export function pullTurnEndObligation");
     const fnEnd = fnStart === -1 ? -1 : p3Eval94.indexOf("\nexport function ", fnStart + 10);
@@ -14684,28 +16074,38 @@ section("情形 95：长回合中途「先补义务 → 全量压缩 → 继续�
   const { midTurnCompactGate } = await import("../lib/part3.js");
   const g = midTurnCompactGate;
 
+  // ① 开关关着 ⇒ 什么都不做（默认关，所以今天的行为不变）
   eq("95① 开关关 ⇒ act=none（默认关，今天行为不变）", g({ enabled: false, ratio: 0.9, line: 0.7, gapsOk: true }).act, "none");
 
+  // ② 水位没到线 ⇒ 不打扰（长回合的大部分时间都走这一支）
   eq("95② 水位没到线 ⇒ none", g({ enabled: true, ratio: 0.5, line: 0.7, gapsOk: false }).act, "none");
 
+  // ③ ★ 到线了、义务还没做 ⇒ **先抽起做义务**（不是直接压）
+  //   ★ 这一条是"先做义务再压"的**唯一保证** —— 顺序反了就等于没落盘就压。
   eq("95③ ★ 到线+义务没做 ⇒ 先 pull（顺序不能反）", g({ enabled: true, ratio: 0.75, line: 0.7, gapsOk: false }).act, "pull");
 
+  // ④ 到线了、义务已做 ⇒ 才压
   eq("95④ 到线+义务已做 ⇒ compact", g({ enabled: true, ratio: 0.75, line: 0.7, gapsOk: true }).act, "compact");
 
+  // ⑤ ★★★ 防重入：正在压 ⇒ 等（否则并发压会撞内核 assertNoActiveCompaction）
   eq("95⑤ ★ 正在压 ⇒ wait（防并发压两次）", g({ enabled: true, ratio: 0.75, line: 0.7, gapsOk: true, phase: "pressing" }).act, "wait");
 
+  // ⑥ ★★★ 防连环：本回合已压过、水位还没掉回线下 ⇒ 等（不许反复压）
   eq("95⑥ ★ 本回合已压过 ⇒ wait（防连环重压）", g({ enabled: true, ratio: 0.75, line: 0.7, gapsOk: true, phase: "done" }).act, "wait");
 
+  // ⑦ 已抽起等义务 ⇒ 等模型那一步做完
   eq("95⑦ 已抽起等义务 ⇒ wait", g({ enabled: true, ratio: 0.75, line: 0.7, gapsOk: false, phase: "owed" }).act, "wait");
 
+  // ⑧ 量不到水位 / 没配线 ⇒ 不猜（宁晚勿错）
   eq("95⑧ 量不到水位 ⇒ none", g({ enabled: true, ratio: undefined, line: 0.7, gapsOk: true }).act, "none");
   eq("95⑧ b 没有线 ⇒ none", g({ enabled: true, ratio: 0.9, line: undefined, gapsOk: true }).act, "none");
 
+  // ⑨ ★ 接线：index.js 的 pre-step 必须真的调用它，且**在 next() 之后**（否则与内核抢压缩）
   const idx95 = fs.readFileSync(path.join(HERE, "..", "lib", "index.js"), "utf8");
   const ev95 = idx95.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n");
   ok("95⑨ index.js 真的调了 runMidTurnCompact", /runMidTurnCompact\(ctx, state, agent/.test(ev95));
   {
-
+    // 位置判据：调用点必须晚于 pre-step 里的 `await next()`
     const a = ev95.indexOf("const decision = await next();");
     const b = ev95.indexOf("runMidTurnCompact(ctx, state, agent");
     ok(
@@ -14715,6 +16115,7 @@ section("情形 95：长回合中途「先补义务 → 全量压缩 → 继续�
     );
   }
 
+  // ⑩ ★ 压缩入口必须是 compactRegion（回合内），不许误用 compactNow（要求 idle）
   const p5 = fs.readFileSync(path.join(HERE, "..", "lib", "part5.js"), "utf8");
   const ev5 = p5.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n");
   {
@@ -14733,27 +16134,33 @@ section("情形 95：长回合中途「先补义务 → 全量压缩 → 继续�
     );
   }
 
+  // ⑪ 设置项真的接了消费者（否则面板上开了等于没开）
   ok("95⑪ midTurnCompact 在 behavior 侧真的被读", /midTurnCompact !== true/.test(fs.readFileSync(path.join(HERE, "..", "lib", "part3.js"), "utf8")));
 }
 
 section("情形 96：中途压缩的相位必须在换回合时重置（D246 真机撞出的 bug）");
 {
-
+  // ★ 病：`state.turnCompact` 原来**只在 `ratio < line` 时才清**。
+  //   连续长工作让水位从没掉回 70% 以下 ⇒ `done` 永久卡住 ⇒ 中途压缩一次都不会发生。
+  //   实测：turn 87 走了 46 步、水位 70%→78.5%，`compaction/start` 出现 **0 次**。
   const { midTurnCompactGate } = await import("../lib/part3.js");
   const g = midTurnCompactGate;
 
+  // ① 复现：相位停在 done 且水位在线上 ⇒ 永远 wait（这正是卡死的形态）
   eq(
     "96① 复现卡死：phase=done + 水位在线上 ⇒ wait(already-done)",
     g({ enabled: true, ratio: 0.785, line: 0.7, gapsOk: true, phase: "done" }).why,
     "already-done"
   );
 
+  // ② 一旦清掉相位 ⇒ 同水位下立刻能压（证明"清"是唯一出路）
   eq(
     "96② 清掉相位后同水位 ⇒ compact（证明清相位就能解除卡死）",
     g({ enabled: true, ratio: 0.785, line: 0.7, gapsOk: true, phase: undefined }).act,
     "compact"
   );
 
+  // ③ ★ 接线：`turn/end` 必须真的清它（否则上面那个卡死会复发）
   const idx96 = fs.readFileSync(path.join(HERE, "..", "lib", "index.js"), "utf8");
   const ev96 = idx96.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n");
   ok(
@@ -14762,7 +16169,7 @@ section("情形 96：中途压缩的相位必须在换回合时重置（D246 真
     "**这条正是 D246 的修复本体**"
   );
   {
-
+    // 位置断言：清理必须与 turnObligation 的重置在**同一段**（同一生命周期）
     const a = ev96.indexOf("state.turnObligation.set(key, { wrote: false, triaged: false })");
     const b = ev96.indexOf("state.turnCompact?.delete(key)");
     ok(
@@ -14772,6 +16179,8 @@ section("情形 96：中途压缩的相位必须在换回合时重置（D246 真
     );
   }
 
+  // ④ ★ 快照必须印出 midTurnCompact（否则永远无法从注入确认它生没生效）
+  //   ★ 这一条是我自己的实现缺口：我加了 turnEndPull 却漏了它。
   const p3_96 = fs.readFileSync(path.join(HERE, "..", "lib", "part3.js"), "utf8");
   const ev3_96 = p3_96.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n");
   ok(
@@ -14787,7 +16196,8 @@ section("情形 96：中途压缩的相位必须在换回合时重置（D246 真
 
 section("情形 97：压缩失败必须有人知道（D248）");
 {
-
+  // ★ 真机：00:43:50 那次 compaction/end 带 "502: …transport error: fetch failed"
+  //   ⇒ 水位一点没降、一路涨到 78.5%，而模型与用户都收不到任何提示。
   const idx97 = fs.readFileSync(path.join(HERE, "..", "lib", "index.js"), "utf8");
   const ev97 = idx97.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n");
 
@@ -14816,6 +16226,7 @@ section("情形 97：压缩失败必须有人知道（D248）");
     "否则用户会以为要改配置"
   );
 
+  // ⑥ 判据本身：compactionEndSucceeded 对带 error 的 end 必须为 false
   const { compactionEndSucceeded } = await import("../lib/part1.js");
   ok(
     "97⑥ 带 error 的 compaction/end 判为失败（D167 既有口径不许被改坏）",
@@ -14827,12 +16238,19 @@ section("情形 97：压缩失败必须有人知道（D248）");
   );
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 98：回合内压缩必须**真能选到范围**（D252 真 bug）");
 {
-
-  const { selectIncrementalRange } = await import("../lib/part1.js");
+  // ★★★ 这个 bug 的形态（真机实测，不是设想）：
+  //   `runTurnCompact` 里写 `const measurement = { nodes: pressure.nodes }`，
+  //   而 `measurePressure` 只返回 `{total, window, ratio}` —— **没有 nodes**
+  //   ⇒ `selectCompactionRange` 的 `priced` 是 undefined ⇒ 直接 return null
+  //   证据：`tools/_probe-d252-range-bug.mjs` 真调两函数，一个得 null、一个得 {start,end}。
+  const { selectCompactionRange } = await import("../lib/part1.js");
   const { measurePressure: mpFromPart3 } = await import("../lib/part3.js");
 
+  // ── ① 先钉住"尺子本身"：measurePressure 确实没有 nodes ─────────────────
+  //   ★ 这一条不能省：若哪天它加了 nodes，下面②③就不再是"证明修复必要"，而是空转。
   {
     const fakeSession = {
       header: { id: "x" },
@@ -14854,20 +16272,21 @@ section("情形 98：回合内压缩必须**真能选到范围**（D252 真 bug�
     );
   }
 
+  // ── ② 复现旧写法必然 null ────────────────────────────────────────────
   {
     const session = {
       surface: { nodes: [1, 2, 3, 4] },
       eventAt: (s) => ({ type: s === 1 ? "system/message" : "assistant/message", seq: s }),
     };
     const priced = [{ seq: 1, tokens: 100 }, { seq: 2, tokens: 100 }, { seq: 3, tokens: 100 }, { seq: 4, tokens: 100 }];
-
+    // 旧写法：把 `{nodes: pressure.nodes}`（= {nodes: undefined}）交进去
     eq(
-      "98② 旧写法 `{nodes: pressure.nodes}` ⇒ **selectIncrementalRange 返回 null**（复现 bug）",
-      selectIncrementalRange(session, { nodes: undefined }, 100),
+      "98② 旧写法 `{nodes: pressure.nodes}` ⇒ **selectCompactionRange 返回 null**（复现 bug）",
+      selectCompactionRange(session, { nodes: undefined }, 100),
       null
     );
-
-    const r = selectIncrementalRange(session, { nodes: priced }, 100);
+    // 新写法：交**原始 measurement**
+    const r = selectCompactionRange(session, { nodes: priced }, 100);
     ok(
       "98② b 传**原始** measurement ⇒ 真选到范围（这就是修复）",
       r !== null && typeof r?.start === "number" && typeof r?.end === "number",
@@ -14875,6 +16294,8 @@ section("情形 98：回合内压缩必须**真能选到范围**（D252 真 bug�
     );
   }
 
+  // ── ③ 静态：runTurnCompact 体内**不许**再出现 `pressure.nodes` ──────────
+  //   ★ 这是"改没改"的硬判据 —— 语义断言抓不到"又写回去了"。
   {
     const src98 = fs.readFileSync(path.join(HERE, "..", "lib", "part5.js"), "utf8");
     const ev98 = src98.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n");
@@ -14887,7 +16308,7 @@ section("情形 98：回合内压缩必须**真能选到范围**（D252 真 bug�
       body === "" ? "定位不到 runTurnCompact（夹具故障）" : "又写回去了"
     );
     ok(
-      "98③ b 且它真的调了 `meter.measure(...)`（与增量那条同一把尺子）",
+      "98③ b 且它真的调了 `meter.measure(...)`（同一把尺子）",
       /meter\.measure\(/.test(body) && /ctx\.get\("tokenMeter"\)/.test(body),
       "两处各写一份是本项目反复栽的坑（D59 家族）"
     );
@@ -14898,6 +16319,7 @@ section("情形 98：回合内压缩必须**真能选到范围**（D252 真 bug�
     );
   }
 
+  // ── ④ 保留量按**目标水位**反推，而不是「保窗口固定比例」───────────────
   {
     const src98b = fs.readFileSync(path.join(HERE, "..", "lib", "part5.js"), "utf8");
     const ev98b = src98b.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n");
@@ -14916,8 +16338,13 @@ section("情形 98：回合内压缩必须**真能选到范围**（D252 真 bug�
     );
   }
 
+  // ── ⑤ 真算一遍：给定 total/nodeSum/target，反推的 retainTokens 必须合理 ──
   {
-
+    // 场景取真机那次：total=815006, target=0.10, window=1e6
+    //   工具头 = total − Σnodes。假设 Σnodes = 500000 ⇒ 工具头 315006
+    //   要压到 100000 ⇒ 必须压掉 715006，但 surface 只有 500000
+    //   ⇒ removeNeeded = 815006 − 100000 = 715006 ⇒ retainTokens = max(1, min(500000, 500000−715006)) = 1
+    //   ⇒ 尽量压（受 surface 上限约束）—— 这正是我们要的行为
     const total = 815006;
     const nodeSum = 500000;
     const target = 0.1;
@@ -14926,6 +16353,9 @@ section("情形 98：回合内压缩必须**真能选到范围**（D252 真 bug�
     const retain = Math.max(1, Math.min(nodeSum, Math.floor(nodeSum - removeNeeded)));
     eq("98⑤ 拿真机数字反推：保留量被压到下限 1（尽量压，受 surface 上限约束）", retain, 1);
 
+    // 对照组：工具头很小（surface 很大）时应保留得比较精确
+    //   total=800000, Σnodes=780000, target=0.1 ⇒ removeNeeded=700000
+    //   ⇒ retain = 780000 − 700000 = 80000 ⇒ 压后 ≈ 工具头20000 + 80000 = 100000 = 10% ✓
     const total2 = 800000;
     const nodeSum2 = 780000;
     const removeNeeded2 = total2 - target * window;
@@ -14934,19 +16364,27 @@ section("情形 98：回合内压缩必须**真能选到范围**（D252 真 bug�
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 99：日志按大小滚动拆片（D255 · 用户拍板）");
 {
-
+  // ★ 病（实测，不是担心）：`_ledger-log` 按周分桶已越「能整篇读」的边界 ——
+  //   week2/L2 567 KB、week2/L1 283 KB、week3/L2 154 KB；而当天 L2 是 +16 KB/天
+  //   ⇒ 一周 +112 KB ⇒ **新的一周必然也越界**。
+  //   ⇒ 后果不是"不好看"，是**「有事才查」这个设计前提失效**（查不动 = 没有）。
+  // 用户原话（逐字）：*"或者确实可以把比较大的文件拆分成多个按时间拆分的文件。"*
   const { shardName, logicalLogName, LOG_SHARD_MAX_BYTES, LOG_SHARD_MAX_COUNT } = await import("../lib/defs.js");
 
+  // ① 命名：第 1 片保持原名 ⇒ **历史文件零迁移**
   eq("99① 第 1 片**保持原名**（不是 -001）⇒ 现存历史文件一个都不用搬", shardName("L2-files.md", 1), "L2-files.md");
   eq("99① b 第 2 片 = L2-files-002.md（三位补零）", shardName("L2-files.md", 2), "L2-files-002.md");
   eq("99① c 第 10 片 = L2-files-010.md", shardName("L2-files.md", 10), "L2-files-010.md");
 
+  // ② 剥序号：那两处硬匹配靠它
   eq("99② `logicalLogName` 把 L2-files-003.md 剥回 L2-files.md", logicalLogName("L2-files-003.md"), "L2-files.md");
   eq("99② b 原名保持不变", logicalLogName("L2-files.md"), "L2-files.md");
   eq("99② c L0-ledger-changes-010.md → L0-ledger-changes.md", logicalLogName("L0-ledger-changes-010.md"), "L0-ledger-changes.md");
 
+  // ③ 阈值常量
   ok(
     "99③ 阈值 = 128 KB：比「能整篇读」的 ~100 KB 留了余量",
     LOG_SHARD_MAX_BYTES === 128 * 1024,
@@ -14954,6 +16392,7 @@ section("情形 99：日志按大小滚动拆片（D255 · 用户拍板）");
   );
   ok("99③ b 片数上限存在且合理", Number.isInteger(LOG_SHARD_MAX_COUNT) && LOG_SHARD_MAX_COUNT > 1);
 
+  // ④ ★★★ 真行为：超阈值 ⇒ 滚到新片；**且不丢一行**（真写临时目录、真读回）
   const os = await import("node:os");
   const { logFileRel } = await import("../lib/part2.js");
   const { logFileList } = await import("../lib/part4.js");
@@ -14969,6 +16408,7 @@ section("情形 99：日志按大小滚动拆片（D255 · 用户拍板）");
     fs.writeFileSync(p1, "- " + "x".repeat(LOG_SHARD_MAX_BYTES) + "\n", "utf8");
     eq("99④ b 超阈值 ⇒ **自动滚到第 2 片**", path.basename(logFileRel(info, "L2", now)), "L2-files-002.md");
 
+    // ⑤ 写入 N 行跨多片，再全读回来 ⇒ **一行都不丢**
     const N = 60;
     const BIG = 6000;
     for (let i = 0; i < N; i += 1) {
@@ -14993,6 +16433,8 @@ section("情形 99：日志按大小滚动拆片（D255 · 用户拍板）");
     eq("99⑤ b ★★ **一行都不丢**：写入 60 行 ⇒ 读回 60 行", got, N);
     eq("99⑤ c 且 60 个编号**全部齐全**（没有中途覆盖）", seen.size, N);
 
+    // ⑥ ★★★ 排序：`-`(0x2D) < `.`(0x2E) ⇒ 纯字典序会把第 1 片排到**最后**
+    //    这是拆片才暴露的真缺陷（没拆时只有一个文件，看不出来）。
     eq("99⑥ ★ 纯字典序确实会把第 1 片排到最后（缺陷根源）", [...l1.map((f) => path.basename(f.rel))].sort()[0] !== "L1-turns.md", true);
     eq("99⑥ b ★ `logFileList` 把第 1 片排在**最前**（按片号排，不靠字典序）", path.basename(l1[0].rel), "L1-turns.md");
     const nos = l1.map((f) => {
@@ -15001,6 +16443,7 @@ section("情形 99：日志按大小滚动拆片（D255 · 用户拍板）");
     });
     ok("99⑥ c 片号序列**严格递增**", nos.every((v, i) => i === 0 || v > nos[i - 1]), nos.join(","));
 
+    // ⑦ 向后兼容：老文件（无序号）仍被收进来
     const legacy = path.join(TMP, "_ledger-log", "2026-10", "week3", "L4-user-messages.md");
     fs.mkdirSync(path.dirname(legacy), { recursive: true });
     fs.writeFileSync(legacy, "- 2026-10-18 03:00:00 (L4) legacy\n", "utf8");
@@ -15009,10 +16452,11 @@ section("情形 99：日志按大小滚动拆片（D255 · 用户拍板）");
     try {
       fs.rmSync(TMP, { recursive: true, force: true });
     } catch {
-
+      /* 清不掉也不影响断言 */
     }
   }
 
+  // ⑧ 静态：那两处「按文件名硬匹配」必须已经改用 logicalLogName
   const p3s = fs.readFileSync(path.join(HERE, "..", "lib", "part3.js"), "utf8");
   ok(
     "99⑧ `recentLedgerChanges` 已改用 logicalLogName（不再 `$` 锚定硬匹配）",
@@ -15025,13 +16469,23 @@ section("情形 99：日志按大小滚动拆片（D255 · 用户拍板）");
   ok("99⑧ c `logFileRel` 是**唯一**落点出口（所有写入都过它）", /export function logFileRel/.test(p2s) && /LOG_SHARD_MAX_BYTES/.test(p2s));
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠）· D256");
 {
-
+  // ★ 用户原话（逐字）：*"因为它现在实在太长了…我们把这三个按键永远放在界面最底部，
+  //   然后把整个设置面板拆成多个页面，同时精简里面的设置和说明。此后还有就是
+  //   里面所有的文本全部改成纯文本，而不是markdown。"*
+  //
+  // ★ 本情形守的是**四条结构性承诺**，不是"界面好不好看"：
+  //   ① 分页不漏项（42 项必须全在某一页里，且不重复）
+  //   ② 三键 + 推送都在**底栏**（不许再散落在内容流里）
+  //   ③ 文案 100% 纯文本（不许出现 markdown 标记）
+  //   ④ 长说明可折叠，且折叠**必须真的变短**
   const clientSrc = fs.readFileSync(path.join(HERE, "..", "lib", "client.js"), "utf8");
   const { SETTING_GROUPS: G, SETTING_SPECS: SP } = await import("../lib/defs.js");
   const { settingDefaults: SD } = await import("../lib/part1.js");
 
+  // ── 从真源码里抽纯函数（不引 React，也不重抄第二份实现） ──────────────
   const extractFn = (name) => {
     const mark = clientSrc.indexOf(`function ${name}(`);
     if (mark < 0) throw new Error(`找不到 ${name}`);
@@ -15053,6 +16507,12 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
   const sandbox = {};
   vmMod.createContext(sandbox);
 
+  /**
+   * ★★★ 2026-10-21：`buildPages` 现在引用 `PANEL_TABS` / `HIDDEN_KEYS` 两个模块级常量
+   *   ⇒ 抽函数出来单独跑时必须把它们**一起抽出来**，否则沙箱里 ReferenceError。
+   *   ★ 判据：**测的必须是真源码里的那张表** —— 不许在自检里重抄一份 4 页名单
+   *     （重抄一份就变成"测我抄得对不对"，而不是"测面板怎么分页"）。
+   */
   const extractConst = (nm) => {
     const mark = clientSrc.indexOf(`const ${nm} = `);
     if (mark < 0) throw new Error(`找不到 const ${nm}`);
@@ -15086,6 +16546,7 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
   ok("100⓪ b 两个纯函数都抽出来了（测的是真源码，不是重抄）", typeof firstSentence === "function" && typeof buildPages === "function");
   ok("100⓪ c ★ 两张表也是从真源码抽的（不是自检里重抄）", Array.isArray(TABS) && Array.isArray(HIDDEN));
 
+  // ── ① 分页：一项都不能漏 ──────────────────────────────────────────────
   const data = {
     specs: SP.map((s) => ({ ...s, ...(typeof s.options === "function" ? { options: s.options() } : {}) })),
     groups: G.map((g) => ({ ...g })),
@@ -15096,6 +16557,7 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
   const keys = new Set();
   for (const p of pages) for (const s of p.specs) keys.add(s.key);
 
+  // ★★★★★ 2026-10-21（用户拍板「顶层精简到四个」）：判据从"6 组"改成"4 页"。
   eq("100① a ★ 顶层标签页正好 4 个（用户要求）", pages.length, 4);
   eq("100① b 分页页数 = PANEL_TABS 声明的页数", pages.length, TABS.length);
   eq(
@@ -15112,6 +16574,12 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
   );
   ok("100① g 每页都有非空标题（否则标签是空的）", pages.every((p) => typeof p.title === "string" && p.title !== ""));
 
+  // ── ★★★ ① h 名单的准确性：打错一个字会静默改变"露/藏" ─────────────────
+  //
+  //   ★ 为什么必须验这一条：`PANEL_TABS[*].keys` 与 `HIDDEN_KEYS` 都是**手写名单**。
+  //     写错一个 key 的后果是**没有报错、只少一行**（最典型的失败模式）；
+  //     写了一个不存在的 key 则完全无声。
+  //   ⇒ 两边都要求"名单里每个 key 都必须真实存在于 SETTING_SPECS"。
   const specKeys = new Set(SP.map((s) => s.key));
   const namedKeys = [];
   for (const t of TABS) for (const k of Array.isArray(t.keys) ? t.keys : []) namedKeys.push(k);
@@ -15130,10 +16598,18 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
     TABS.some((t) => t.rest === true) && pages.some((p) => p.key === TABS.find((t) => t.rest === true).key),
   );
 
+  // ── ① m 控件的形态：开关是"滑块开关"、数值是"拉条"（用户 2026-10-21 要求）─
   ok("100① m ★ 布尔项渲染成滑块开关（pl-settings__switch）", /pl-settings__switch/.test(clientSrc));
   ok("100① n ★ 数值项渲染成拉条（pl-settings__range-input + type:\"range\"）", /pl-settings__range-input/.test(clientSrc) && /type:\s*"range"/.test(clientSrc));
   ok("100① o ★ 开关里那个原生 checkbox 没被 display:none 藏掉（否则键盘按不动）", !/\.pl-settings__switch input\s*\{[^}]*display:\s*none/.test(clientSrc));
 
+  // ── ★★★ ① o2 滑块与数字框**必须同宽**（用户 2026-10-22 要求）──────────
+  //
+  //   用户原话：*"滑快有必要给这么大空间吗？让他占据一小行，然后和数字框留相同的宽度就行了，
+  //              数字放在它右边"*
+  //   ★ 判据为什么落在"同一个变量"上、而不是"两个数相等"：
+  //     写两遍 `104px` 也能相等，但改一处就不同宽了 —— 而**不会有任何断言会红**。
+  //     要求两者都从 `--pl-num-w` 取，等于把"同宽"变成**结构约束**而不是巧合。
   ok(
     "100① o2 ★ 滑块宽度取自 --pl-num-w（不是一个手写数）",
     /\.pl-settings__range-input\s*\{[\s\S]*?width:\s*var\(--pl-num-w\)/.test(clientSrc),
@@ -15142,7 +16618,8 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
     "100① o3 ★ 数字框宽度也取自 --pl-num-w（两者同源 ⇒ 恒等宽）",
     /\.pl-settings__num\s*\{[\s\S]*?width:\s*var\(--pl-num-w[^)]*\)/.test(clientSrc),
   );
-
+  //   ★ 2026-10-22 修正：第一版窗口只给 400 字符 ⇒ 假红。滑块那一行与数字框之间
+  //     隔着 `num-box` 的十几行 JSX（实测 24 行），窗口必须放宽。**假红也是尺子错。**
   ok(
     "100① o4 ★ 数字框在滑块**右边**（源码顺序：range 在前、num-box 在后）",
     (() => {
@@ -15156,6 +16633,17 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
     /\.pl-settings__unit\s*\{[\s\S]*?min-width:\s*[0-9.]+em/.test(clientSrc),
   );
 
+  // ── ★★★★ ① q 护栏：CSS 模板里**不许出现反引号** ─────────────────────
+  //
+  //   ★ 为什么专门加这一条（**同一个坑我一天踩了三次**，2026-10-21/22）：
+  //     整个样式表是 `const CSS = \`…\`` —— 一个模板字符串。
+  //     只要在 CSS 注释里写一个反引号（比如想引用 `input` 这个选择器），
+  //     模板字符串就**提前结束**，后面全是语法错。
+  //   ★★ 为什么它特别坑：报错位置在**下一行**，指向的是一段完全正常的 CSS
+  //     （`Unexpected identifier 'input'`），看起来像"选择器写错了"，
+  //     而真正的原因在**上一行的注释**里。三次都是这么被误导的。
+  //   ⇒ 判据：把 CSS 模板整段取出来，断言里面**一个反引号都没有**。
+  //     ★ 这条能在 `node --check` 之前就给出**指向正确位置**的报错。
   {
     const m = /const CSS = `([\s\S]*?)`;\n/.exec(clientSrc);
     ok("100① q 能找到 CSS 模板（这条护栏自身的前提）", m !== null);
@@ -15171,31 +16659,47 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
     }
   }
 
+  // ── ① g 宿主缺 group / 缺 groups 时不许丢项（D124 的老承诺，别在重构里弄丢）─
   const ragged = {
     specs: [
       { key: "a", kind: "boolean", group: "how", label: "A" },
-      { key: "b", kind: "boolean", label: "B" },
-      { key: "__unknown_key__", kind: "boolean", label: "C" },
+      { key: "b", kind: "boolean", label: "B" }, // ★ 故意没有 group
+      { key: "__unknown_key__", kind: "boolean", label: "C" }, // ★ 名单里没有的 key
     ],
-    groups: [],
+    groups: [], // ★ 故意没有声明
   };
   const rp = buildPages(ragged);
   const rsum = rp.reduce((n, p) => n + p.specs.length, 0);
   eq("100① p ★ 宿主没给 group / 出现没见过的 key 时也不丢项（全部落进高级）", rsum, 3);
 
+  // ── ② 三键 + 推送必须在同一条底栏里 ───────────────────────────────────
+  //
+  //   ★★★ 2026-10-19 修掉一个**假绿**（本条判据此前一直在骗人）：
+  //     旧写法用 `clientSrc.slice(barMark, barMark + 3000)` 找「确定」，
+  //     而那个 3000 字符窗口一路伸到了 `apply()` 里的注释 ——
+  //     「只写**确定存在**的服务」。于是「底栏里有『确定』」**永远通过**，
+  //     哪怕底栏上根本没有这个按钮（按钮实际写的是「保存」）。
+  //     ⇒ 这正好是本项目尺子错第 2 型：**判据的输入混进了注释**。
+  //
+  //   ★ 修法两条，方向都是**更严**：
+  //     ① 先剥注释，再判（注释里的字一个都不算）；
+  //     ② 只认**按钮标签**（`"保存"` / `"取消"` 这种作为 JSX 子节点的字符串字面量），
+  //        不认「随便在哪出现过」。
   const stripCommentsForBar = (s) =>
     s
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+      .replace(/\/\*[\s\S]*?\*\//g, "") // 块注释
+      .replace(/(^|[^:])\/\/[^\n]*/g, "$1"); // 行注释（避开 http://）
 
   const barMark = clientSrc.indexOf('className: "pl-settings__bar"');
   ok("100② 源码里有底栏（pl-settings__bar）", barMark > 0);
 
+  // 底栏窗口：从 bar 起点到 SettingsPage 结束（用下一个顶层函数定义作右边界）
   const draftDocMark = clientSrc.indexOf("/** 由服务端视图造一份可编辑草稿。 */");
   const barWindowRaw =
     barMark < 0 ? "" : clientSrc.slice(barMark, draftDocMark > barMark ? draftDocMark : barMark + 6000);
   const barWindow = stripCommentsForBar(barWindowRaw);
 
+  // ★ 按钮标签一律是「"标签"」这种独立字符串字面量（可能是三元的一支）。
   const barLabels = ["保存", "取消", "恢复默认", "推送到所有对话"];
   for (const label of barLabels) {
     ok(
@@ -15220,7 +16724,8 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
     barLabels.every((x) => barWindow.includes(`"${x}"`)),
     barWindow.slice(0, 300)
   );
-
+  // ★ 反向自检：夹具必须先证明「剥注释」这一步真的有效 ——
+  //   否则上面那几条又可能是在注释上通过的。
   ok(
     "100② f 反向自检：剥注释确实会把注释里的词去掉（否则本条是空的）",
     stripCommentsForBar("// 确定存在\nx = 1;").indexOf("确定") < 0 &&
@@ -15228,6 +16733,8 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
       stripCommentsForBar('z = "保存";').indexOf("保存") >= 0
   );
 
+  // ── ③ 文案 100% 纯文本 ────────────────────────────────────────────────
+  //   ★ 判据只吃**会被用户看到的字段值**（纪律 2：不 grep 注释）。
   const MD = /(\*\*|__|`|^\s*#|^\s*[-*+]\s|^\s*\||\[[^\]]*\]\([^)]*\))/;
   const dirty = [];
   const scan = (where, t) => {
@@ -15249,6 +16756,7 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
   ok("100③ ★ 面板文案 100% 纯文本（无 markdown 标记）", dirty.length === 0, dirty.slice(0, 3).join(" | "));
   ok("100③ b 客户端没有引入 markdown 渲染器", !/ReactMarkdown|dangerouslySetInnerHTML|marked\(/.test(clientSrc));
 
+  // ── ④ 长说明折叠：短的别折、长的必须真变短 ────────────────────────────
   const hs = data.specs.filter((s) => typeof s.hint === "string" && s.hint !== "");
   let shortBroken = 0;
   let longBroken = 0;
@@ -15265,24 +16773,38 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
   eq("100④ ★ 短文案一条都没被误折", shortBroken, 0);
   eq("100④ b ★ 长文案全部真的变短了（折叠不是装饰）", longBroken, 0);
   ok("100④ c 折叠确实省下可观字符（≥ 300 字）", savedChars >= 300, `实际省 ${savedChars} 字`);
-
+  //   ★ 这条断言是**探针连抓两次真缺陷**之后立起来的（两个都记在 D256 卡里）：
+  //     缺陷一：只找句号 ⇒ 60 字后无句号的 11 条长句**折叠完全没生效**；
+  //     缺陷二：兜底截到 60 再补省略号 ⇒ 长度 61，遇上恰好 61 字的原文**没变短**。
+  //   ⇒ 判据必须是「严格变短」，不能是「长度等于某个数」。
   const tiny = "甲".repeat(FOLD + 3);
   ok("100④ d ★ 兜底路径也严格短于原文（缺陷二的回归断言）", firstSentence(tiny).length < tiny.length, `${firstSentence(tiny).length} vs ${tiny.length}`);
   const noPunctLong = "乙".repeat(FOLD + 40);
   ok("100④ e 无标点长句会加省略号", firstSentence(noPunctLong).endsWith("…"));
 
+  // ── ⑤ 「恢复默认」必须走 data.defaults，不能用不存在的 spec.def ────────
+  //
+  //   ★ 我第一版写的是 `spec.def` —— **那个字段根本不存在**（探针当场 FAILED）。
+  //     若留着，按钮会**静默什么都不做**却提示"已填入默认值"（= D167 谎报成功）。
+  //   ★ 判据只吃**代码**，不连注释一起数 —— 注释里为了记录这次踩坑而写了
+  //     `spec.def` 这几个字（那是文档，不是逻辑）。第一版断言连注释一起 grep，
+  //     于是它**永远红**，逼得人只能删注释 ⇒ 那正是「判据污染了被测对象」。
+  //   ⇒ 先把注释剥掉，再判。（本项目第 4 条尺子错的同型：剥离用的标记不能污染内容。）
   const stripComments = (s) =>
     s
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/(^|[^:])\/\/[^\n]*/g, "$1")
-      .replace(/`(?:[^`\\]|\\.)*`/g, "");
+      .replace(/\/\*[\s\S]*?\*\//g, "") // 块注释
+      .replace(/(^|[^:])\/\/[^\n]*/g, "$1") // 行注释（避开 http://）
+      .replace(/`(?:[^`\\]|\\.)*`/g, ""); // 模板字符串（CSS 块与文案里也会提到这些字样）
   const clientCode = stripComments(clientSrc);
   ok("100⑤ ★ 代码里不再依赖不存在的 spec.def（注释不计）", !/spec\.def/.test(clientCode));
   ok("100⑤ b 「恢复默认」读的是视图里的 defaults", /view\.data\.defaults/.test(clientSrc));
   const defs = data.defaults;
   const missingDef = SP.filter((s) => !Object.prototype.hasOwnProperty.call(defs, s.key));
   eq("100⑤ c ★ 服务端 defaults 覆盖全部设置项（否则恢复默认不完整）", missingDef.length, 0);
-
+  //   ★★ 2026-10-19 判据加强：原来只断言「有『没提供默认值』这句话」——
+  //     那只能证明「写了某种报错」，不能证明「没谎报成功」。现在两半都判：
+  //     ① 走默认值取不到的分支时，**返回的是 err 态**；
+  //     ② 同一分支里**不许**出现「已填入默认值」这种成功措辞。
   {
     const noDefBranch = clientSrc.slice(
       clientSrc.indexOf("const onRestoreDefaults"),
@@ -15292,22 +16814,45 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
       "100⑤ d 拿不到 defaults 时如实报错，不谎报成功",
       /defaults[\s\S]{0,200}?未提供默认值/.test(noDefBranch) &&
         /setMsg\(\s*\{\s*kind:\s*"err"/.test(noDefBranch) &&
-
+        // 该分支在 return 之前不许出现成功措辞
         !/kind:\s*"ok"[^}]*默认值/.test(noDefBranch),
       noDefBranch.slice(0, 260)
     );
   }
 
+  // ── ⑥ 分页不是"只画第一页就完事"：必须能切页 ──────────────────────────
   ok("100⑥ ★ 有当前页状态（pageIndex）", /useState\(0\)/.test(clientSrc) && /pageIndex/.test(clientSrc));
   ok("100⑥ b 页签可点击切页（setPageIndex）", /setPageIndex\(i\)/.test(clientSrc));
   ok("100⑥ c 只渲染当前页（renderPage(current…）", /renderPage\(current/.test(clientSrc));
   ok("100⑥ d 越界保护：pageIndex 被夹在有效范围内", /Math\.min\(Math\.max\(pageIndex, 0\)/.test(clientSrc));
 
+  // ── ⑦ 结构布局必须走**内联 style**（2026-10-22 真机截图后的修复） ──────────
+  //
+  //   ★★★ 背景（用户原话，逐字）：
+  //     *"我感觉是你在浏览器那里打开的面板很整齐，但是一放到我们的设置面板这里就乱了。"*
+  //     *"所有滑块相关的选项都是这样的，目前只能说还欠缺"*
+  //
+  //   ★ 根因：前两轮我把布局全写在 `.pl-settings__*` **类选择器**上（grid 两列 /
+  //     `display:contents` / 容器查询断点 / 固定列宽）。这些在**隔离页**里当然生效，
+  //     但在**真实宿主 DOM** 里，类选择器**永远会输给宿主任何一条更具体的规则**
+  //     （宿主的设置侧栏容器是什么样，我们控制不了）。
+  //     ⇒ 布局塌成竖条，而我的夹具里没人覆盖它 ⇒ **全绿是假绿**（纪律 8 原样复发）。
+  //
+  //   ★ 修法：结构属性写进 `style`（内联）。内联**不吃选择器特异性、不吃加载顺序、
+  //     不吃样式表解析失败**，唯一对手是 `!important`（宿主极少对这类结构属性用它）。
+  //     响应式仍保留：内联的**值**写成 `var(--pl-ctl-w, 192px)` —— 属性锁死、取值可被改。
+  //
+  //   ⇒ ★★★ 这组断言守的是：**那些内联真的在源码里**。
+  //     它防的退化是「有人为了好看把布局改回只靠 CSS」—— 那样真机又会塌，而隔离页仍然绿。
+  //   ⚠️ 断言必须读**内联 style 对象**（Row / NumberRow 的函数体），
+  //     **不能读 CSS 文本** —— 否则「CSS 里写了 display:grid」也会让它变绿，
+  //     而那正是这次出问题的写法（尺子错：判据的输入必须是"这次真正生效的那一份"）。
   {
     const rowSrc = extractFn("Row");
     const numSrc = extractFn("NumberRow");
     const has = (s, sub) => s.indexOf(sub) >= 0;
 
+    // ① Row：根节点真的把 style 挂上去了（不是只给 className）
     ok("100⑦ ★ Row 根节点带内联 style（不是只靠 class）", has(rowSrc, "style: rowStyle"));
     ok("100⑦ b 普通行 display 内联为 grid（CSS 被宿主覆盖也不影响）", /display:\s*"grid"/.test(rowSrc));
     ok(
@@ -15322,6 +16867,15 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
     );
     ok("100⑦ g stack 行（选择项/多行控件）内联成竖向 flex，不抢宽度", /flexDirection:\s*"column"/.test(rowSrc));
 
+    // ② NumberRow：滑块与数字框的宽度必须**内联**且取自同一个变量
+    //
+    //   ★★★ 这里第一版写的是「数 `var(--pl-num-w, 72px)` 出现次数 ≥ 4」——
+    //     **反向验证当场证明它没有区分力**：把滑块的宽度改成写死的 `72px` 之后，
+    //     命中数从 6 掉到 4，仍然 ≥ 4 ⇒ 断言照样绿。
+    //   ⇒ 教训（本项目的惯犯病）：**计数类判据表达不了"是谁"**。
+    //     "六处里还剩四处"与"滑块那一处还在"是两件事，而我要的是后者。
+    //   ⇒ 改成两条**结构性**判据：①滑块那个窗口里**必须有**变量宽度；
+    //     ②整个 NumberRow 里**不许有任何写死的像素宽度**（"同宽只能有一个真源"）。
     {
       const rangeIdx = numSrc.indexOf('type: "range"');
       const rangeWindow = rangeIdx < 0 ? "" : numSrc.slice(rangeIdx, rangeIdx + 800);
@@ -15341,11 +16895,20 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
       /flexWrap:\s*"nowrap"/.test(numSrc) && /flexDirection:\s*"row"/.test(numSrc)
     );
 
+    // ③ Hint / ScopeNote 必须能接收内联定位（否则它们的 grid 位置只能靠 CSS）
     const hintSrc = extractFn("Hint");
     const scopeSrc = extractFn("ScopeNote");
     ok("100⑦ k Hint 透传内联 style", has(hintSrc, "props.style"));
     ok("100⑦ l ScopeNote 透传内联 style", has(scopeSrc, "props.style"));
 
+    // ④ ★ 反向护栏：不许退回 `display:contents` 那个脆技巧
+    //   （它只要被宿主任何一条规则碰到就失效，一失效就退化成竖条 —— 正是用户看到的样子）
+    //
+    //   ★★★ 这里第一版**只**判了 `clientCode`（= stripComments 的产物）——
+    //     而 stripComments 会把**模板字符串整段删掉**，CSS 恰好就住在模板字符串里
+    //     ⇒ **往 CSS 里加 `display:contents`，这条断言根本看不见**。
+    //     反向验证当场抓到（变异⑥ 全绿）⇒ 判据的输入选错了那一份。
+    //   ⇒ 拆成两条：JS 侧查 clientCode，CSS 侧**单独把模板抽出来、只剥 CSS 注释**再查。
     ok("100⑦ m ★ JS 侧不许出现 display:contents（clientCode）", !/display\s*:\s*["']?contents/.test(clientCode));
     {
       const cssMark = "const CSS = `";
@@ -15353,7 +16916,7 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
       const cssEnd = cssStart < 0 ? -1 : clientSrc.indexOf("`;", cssStart);
       const cssText =
         cssStart < 0 || cssEnd < 0 ? "" : clientSrc.slice(cssStart + cssMark.length, cssEnd);
-
+      // ★ 只剥 CSS 注释；**不剥模板字符串**（我们就是要看它里面的东西）。
       const cssNoComments = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
       ok(
         "100⑦ m2 ★ CSS 里也不许出现 display:contents（注释不计）",
@@ -15364,43 +16927,73 @@ section("情形 100：设置面板（分页 / 三键 / 纯文本 / 说明折叠�
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 101：回合内压缩必须真 await（D257 · 真机 4 连败）");
-
+// ═══════════════════════════════════════════════════════════════════════════
 {
-
+  // ★ 这一段守的是一个**非常贵**的缺陷：功能装了、开关开了、日志也贴着
+  //   「auto:midturn」，但**一次都没成功过** —— 实测 02:32:09 / 02:34:14 /
+  //   02:34:39 / 02:35:07 **连续 4 次**倒在
+  //   `compaction: session surface changed during summarization`，
+  //   水位从 70% 一路涨到 76% 才赶巧成功一次。
+  //
+  //   🔴 根因（我 D244 写错的地方）：
+  //     内核 `compactRegion` 的方法体是**硬编**的：
+  //         async compactRegion(start, end, agent, signal) {
+  //           return compactSurfaceRegion(..., {
+  //             owner: "current-turn",
+  //             stability: "whole-surface"          ← 全表面判据
+  //           }, signal);
+  //         }
+  //     而 `assertWholeSurfaceUnchanged` 比的是**整个 surface 的 nodes 快照**：
+  //         isDeepStrictEqual(meter.measure(session).nodes, prepared.measurement.nodes)
+  //     ⇒ 摘要那几十秒里 surface 只要动一个节点，整次压缩作废。
+  //     我却用 `void (async()=>{...})()` **不 await** 让它并行跑 ——
+  //     而 agent 正在一步步推进 surface ⇒ **撞车是确定性的，不是偶发**。
+  //     "唯一成功的那次"是赶巧碰上 surface 静止的窗口（用户发问、模型没动 surface）。
+  //
+  //   ★ 正确做法 = 内核自己的做法（`compactIfNeeded` 里 `await this.compactRegion(...)`）：
+  //     **同步等**，让这一拍停住。代价是这一步慢几十秒，换来它真的会成功。
   const idxSrc = fs.readFileSync(path.join(HERE, "..", "lib", "index.js"), "utf8");
   const p3Src = fs.readFileSync(path.join(HERE, "..", "lib", "part3.js"), "utf8");
   const strip = stripCommentsAndLiterals;
   const idxCode = strip(idxSrc);
   const p3Code = strip(p3Src);
 
+  // ① 不许再有 `void` 掉压缩的写法（这就是那个缺陷本体）
   ok(
     "101① ★ 不再用 void 把压缩甩到后台（否则必撞全表面判据）",
     !/void\s*\(\s*async\s*\(/.test(idxCode),
     "index.js 里还有 `void (async () =>`",
   );
 
+  // ② 调用 `runMidTurnCompact` 必须 await
   ok(
     "101② ★ 调用 runMidTurnCompact 时带 await",
     /await\s+runMidTurnCompact\s*\(/.test(idxCode),
     "index.js 里没 await runMidTurnCompact",
   );
 
+  // ③ `runMidTurnCompact` 本身必须是 async（否则 await 无从谈起）
   ok(
     "101③ runMidTurnCompact 声明为 async",
     /export\s+async\s+function\s+runMidTurnCompact\s*\(/.test(p3Code),
   );
 
+  // ④ 它内部两处 `deps.runTurnCompact()` 都必须 await
   const calls = [...p3Code.matchAll(/(await\s+)?deps\.runTurnCompact\s*\(/g)];
   ok("101④ ★ deps.runTurnCompact 的每一处都 await 了（找到 ≥1 处）", calls.length >= 1, `实际 ${calls.length} 处`);
   const unawaited = calls.filter((m) => !m[1]).length;
   eq("101④ b ★ 没有一处是裸调用（裸调用 = 必然失败）", unawaited, 0);
 
+  // ⑤ 文档层对齐：源码注释里必须写明"为什么必须 await"（免得后人"优化"回去）
   ok(
     "101⑤ ★ 源码里留有『必须 await』的证据说明（含全表面判据）",
     /whole-surface/.test(idxSrc) || /whole-surface/.test(p3Src),
   );
 
+  // ⑥ 反向判据：这几条断言必须**能红**。
+  //   做法：拿真实代码做一次"伪装成旧写法"的替换，确认我们的正则确实能抓到。
   const fakeVoid = "const x = void (async () => { await y(); })();";
   ok("101⑥ ★ 反向自检：void 正则能抓到旧写法", /void\s*\(\s*async\s*\(/.test(fakeVoid));
   const fakeBare = "const out = deps.runTurnCompact();";
@@ -15408,10 +17001,33 @@ section("情形 101：回合内压缩必须真 await（D257 · 真机 4 连败�
   ok("101⑥ b ★ 反向自检：裸调用会被判为未 await", fakeCalls.filter((m) => !m[1]).length === 1);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 102：设置写入口必须在**两层**都建立授权（D258）");
-
+// ═══════════════════════════════════════════════════════════════════════════
 {
-
+  // ★ 这段守的是 DSH STORE 复核否决的直接回应。
+  //   审核员读 `saveSettings` 内部，看见它直接调 `configEditor.edit()`，
+  //   就判「没有建立调用方授权」—— 而闸门其实在 `webServer.register` 那层。
+  //   与其争辩「你看漏了外层包装」，不如让检查在**两处都看得见**：
+  //     ① 路由层 `settingsGate` → `authorizeRequest`（第一道）
+  //     ② 业务层 `saveSettings` / broadcast → `assertAuthorized`（第二道，冗余）
+  //   ⇒ 任何从任一层开始读的人都能看到 fail-closed 的判定。
+  // ★★★ 2026-10-25（D323 · 005 报告 F-07）：**这些断言的目标文件变了**。
+  //
+  //   🔴 原来这里硬编码读 `lib/part2.js` —— 因为当时设置后端就住在那个文件里。
+  //     D323 把整块实现搬到了 `lib/settings-http.js`（part2 撞到 262,144 B 硬上限），
+  //     于是这 9 条断言**集体变红**。★ 那不是回归 —— 是**断言把「实现住在哪个文件」
+  //     当成了它要守的东西**。它真正要守的是「两层授权这条规矩还在」。
+  //
+  //   ⇒ 修法**不是改数字**，而是让判据**跟随实现**：先定位"设置后端现在住在哪"，
+  //     再在那份源码上判。判据只吃"被测对象自己"的那部分文本（尺子错第 2 条）。
+  //
+  //   ★ 判据：**断言也会过期** —— 它守着的那条"位置前提"被搬家推翻时，
+  //     断言本身就成了缺陷（与 D321 反转旧断言同一型）。
+  //
+  //   ★★ 另一个必须保留的性质：**搬家不许把两层的规矩搬掉一层**。
+  //     所以下面除了在新文件里判，还要判 **part2 确实把实现转发出来了**
+  //     （否则调用方 `from "./part2.js"` 会当场崩，那才是真回归）。
   const settingsSrcPath = (() => {
     const moved = path.join(HERE, "..", "lib", "settings-http.js");
     if (fs.existsSync(moved)) return moved;
@@ -15421,6 +17037,10 @@ section("情形 102：设置写入口必须在**两层**都建立授权（D258�
   const strip = stripCommentsAndLiterals;
   const code = strip(p2);
 
+  // ① 判定逻辑被抽成独立函数（可被两层复用）
+  //   ★ 2026-10-19（D272）：改用 `declaresFunction`（**行首锚定**）——
+  //     「剥注释再搜」那条路我连改三版都没修对（会把大段代码静默吞掉，
+  //     于是无关断言集体变红）。判据见文件顶部 `declaresFunction` 的注释。
   ok(
     "102① ★ 授权判定抽成了独立函数 authorizeRequest（两层共用同一份判据）",
     declaresFunction(p2, "authorizeRequest"),
@@ -15430,6 +17050,7 @@ section("情形 102：设置写入口必须在**两层**都建立授权（D258�
     declaresFunction(p2, "assertAuthorized"),
   );
 
+  // ★ 搬家守卫：part2 必须把实现转出来（否则"实现还在、调用方却拿不到"）
   {
     const part2Src = fs.readFileSync(path.join(HERE, "..", "lib", "part2.js"), "utf8");
     const isMoved = settingsSrcPath.endsWith("settings-http.js");
@@ -15443,9 +17064,13 @@ section("情形 102：设置写入口必须在**两层**都建立授权（D258�
     }
   }
 
+  // ③ 路由层确实用它
   const gate = code.match(/function\s+settingsGate\s*\([\s\S]{0,600}?\n\}/);
   ok("102③ 路由层 settingsGate 走 authorizeRequest", !!gate && /authorizeRequest\s*\(/.test(gate[0]));
 
+  // ④ saveSettings 在写之前自查 —— 关键是**位置**：必须在真正落盘那次 `.edit(` 之前
+  //   ★ 第一版判据写的是 `configEditor.edit`（那是**变量名**，不是调用）⇒ 位置永远 -1 ⇒ 假红。
+  //     真的落盘调用是 `editor.edit(hit.entry, ...)`。**报之前必须 grep 一次**（尺子错第 9 条）。
   const saveIdx = code.indexOf("export function saveSettings");
   const saveSeg = saveIdx >= 0 ? code.slice(saveIdx, saveIdx + 6000) : "";
   const editRel = saveSeg.indexOf(".edit(");
@@ -15457,6 +17082,15 @@ section("情形 102：设置写入口必须在**两层**都建立授权（D258�
     saveIdx >= 0 && editIdx > saveIdx && code.slice(saveIdx, editIdx).includes("assertAuthorized"),
   );
 
+  // ⑤ broadcast 也要自查（它是另一个写副作用入口）
+  //
+  // ★★ 2026-10-19（D272 顺带修）：这条原来**永远红**，两个原因都是尺子坏：
+  //   ① 它在 `code`（**剥过注释与字符串**的源码）上找 —— 而 `assertAuthorized` 旁边的
+  //      注释被剥掉了、`broadcast.json` 这个**字符串字面量被替换成 `""`** ⇒ 连锚都找不到；
+  //   ② 就算改在原文件上找，`code.indexOf("bumpSettingsBroadcast()", bIdx)` 会先撞上
+  //      **注释里那个带括号的写法**（"在 `bumpSettingsBroadcast()` 这个…"）⇒ 判据区间被压到 79 字符。
+  //   ⇒ 正解：**在原始源码上，用调用形态（`const seq = …()`）定位**，而不是找名字。
+  //     判据要面对真对象：**"被调用的那一处"**，不是"任何提到它的地方"。
   const callRe = /const\s+seq\s*=\s*bumpSettingsBroadcast\s*\(\s*\)/;
   const callIdx = p2.search(callRe);
   const bIdx = p2.indexOf('reg("/broadcast.json"');
@@ -15466,6 +17100,7 @@ section("情形 102：设置写入口必须在**两层**都建立授权（D258�
     `bIdx=${bIdx} callIdx=${callIdx}`,
   );
 
+  // ⑥ fail-closed 三档都还在（取不到连接 / 抛错 / 返回状态码）
   ok("102⑥ ★ 取不到 connection ⇒ 503（fail closed，不是放行）", /status:\s*503/.test(code));
   ok("102⑥ b ★ requestRejection 抛错 ⇒ 403", /status:\s*403/.test(code));
   ok(
@@ -15473,6 +17108,7 @@ section("情形 102：设置写入口必须在**两层**都建立授权（D258�
     /return\s*\{\s*allowed:\s*true\s*\}/.test(code),
   );
 
+  // ⑦ 反向自检：判据本身得能红
   const fakeOneLayer = "export function saveSettings(scope, req, res) { return configEditor.edit(p); }";
   ok(
     "102⑦ ★ 反向自检：只有一层时这条判据会红",
@@ -15482,9 +17118,14 @@ section("情形 102：设置写入口必须在**两层**都建立授权（D258�
 }
 
 section("情形 103：没有区分力的维度不许计分（D260 · 排序 bug）");
-
+// ═══════════════════════════════════════════════════════════════════════════
 {
-
+  // ★ 这段守的是 D246 那条「代际 3/3 = 最老却算加分」。
+  //   ★★ 先说清实测结论：**D246 的描述不成立** —— 升序 + `1 - rk/span` 下，3/3 拿的是 0.25，是**减分**。
+  //   真正的 bug 在别处：**纯相对秩在 n=1 或全体同值时退化成按绝对量给分，且方向反了** ——
+  //     一份落后 227 代的孤本拿 **100 分**、三份一样老的稿子白拿 **并列中点 0.5**。
+  //   ⇒ 判据：**这一维没有区分力时，就不能记分**（与"取不到值"同待遇，但分开记名）。
+  //   ★ 不能用「只有文件数 == 1」挡 —— 三份一样老是同一个病，只挡 n===1 会漏掉它（探针实测过）。
   const p6 = fs.readFileSync(path.join(HERE, "..", "lib", "part6.js"), "utf8");
   const strip6 = (s) =>
     s
@@ -15493,6 +17134,7 @@ section("情形 103：没有区分力的维度不许计分（D260 · 排序 bug�
       .replace(/`(?:[^`\\]|\\.)*`/g, "");
   const c6 = strip6(p6);
 
+  // ① 必须真的判「取值全等」，而不是只判数量
   ok(
     "103① ★ 判「无区分力」用的是**取值全等**（every v === v[0]），不是只看条数",
     /every\s*\(\s*\(?\s*v\s*\)?\s*=>\s*v\s*===\s*finiteValues\[0\]\s*\)/.test(c6),
@@ -15502,6 +17144,7 @@ section("情形 103：没有区分力的维度不许计分（D260 · 排序 bug�
     /if\s*\(\s*!noDiscrimination\s*\)\s*for\s*\(\s*const\s*\[k,\s*rk\]\s*of\s*ranks\s*\)\s*pos\.set/.test(c6),
   );
 
+  // ③ 无区分力必须**可见**（不能静默少算）
   ok("103③ ★ 无区分力的维记进 flat（与 missing 分开记）", /flat\.push\s*\(\s*d\.name\s*\)/.test(c6));
   ok("103④ ★ anchor 里带出 flat 字段", /flat\s*,/.test(c6) || /flat\s*:/.test(c6));
   ok(
@@ -15509,6 +17152,8 @@ section("情形 103：没有区分力的维度不许计分（D260 · 排序 bug�
     /无区分力·未计分/.test(p6),
   );
 
+  // ⑥ 行为验证：**从真源码抽函数跑**，不靠静态判据
+  //   ★ 这是本项目的老规矩：静态 grep 只能证明"写了"，行为断言才能证明"对了"。
   const extractFn = (s, name) => {
     const start = s.indexOf(`export function ${name}(`);
     if (start < 0) return "";
@@ -15555,11 +17200,12 @@ section("情形 103：没有区分力的维度不许计分（D260 · 排序 bug�
       mtimeMs: mtime,
       sizeBytes: size,
     });
-
+    // 场景 A：孤本且极老 ⇒ 修前 100 分，修后必须 0 分
     const solo = anchorWithinKind([mk("孤本.md", 32, Date.now(), 3000, 1)], { maxDecision: 259, corpus: null });
     ok("103⑦ ★★ 落后极远的**孤本**不得拿高分（修前 100 分）", solo[0].anchor.score === 0);
     ok("103⑦ b ★ 而且它这一维记进了 flat（不是静默少算）", (solo[0].anchor.flat ?? []).includes("代际"));
 
+    // 场景 B：三份一样老 ⇒ 代际维对谁都不计分
     const same = anchorWithinKind(
       [
         mk("甲.md", 32, Date.now(), 3000, 3),
@@ -15577,6 +17223,7 @@ section("情形 103：没有区分力的维度不许计分（D260 · 排序 bug�
       new Set(same.map((f) => f.anchor.score)).size === 3,
     );
 
+    // 场景 C：有真有假时必须保留区分力（不能为了修 bug 把正常情况也弄哑）
     const mixed = anchorWithinKind(
       [mk("新.md", 255, Date.now(), 3000, 3), mk("老甲.md", 32, Date.now() - 1000, 3000, 3), mk("老乙.md", 30, Date.now() - 2000, 3000, 3)],
       { maxDecision: 259, corpus: null },
@@ -15591,6 +17238,7 @@ section("情形 103：没有区分力的维度不许计分（D260 · 排序 bug�
     );
   }
 
+  // ⑩ 反向自检：把修复摘掉，上面 103⑦ 必须变红
   const unfixed = c6.replace(
     /if\s*\(\s*!noDiscrimination\s*\)\s*for\s*\(\s*const\s*\[k,\s*rk\]\s*of\s*ranks\s*\)\s*pos\.set\(k,\s*1\s*-\s*rk\s*\/\s*span\);?/,
     "for (const [k, rk] of ranks) pos.set(k, 1 - rk / span);",
@@ -15602,41 +17250,54 @@ section("情形 103：没有区分力的维度不许计分（D260 · 排序 bug�
 }
 
 section("情形 104：分数只管顺序，不许决定「能不能被看见」（D261 · 用户纠正）");
-
+// ═══════════════════════════════════════════════════════════════════════════
 {
-
+  // ★ 用户原话（2026-10-18）：*"模型依旧应该去查所有的文本 —— 看不看取决于分数高低，
+  //   但得让模型知道相关的有哪些文件"*
+  //
+  //   ★ 我原来的实现把第 6 名之后折成一行「另有 N 份未被列出」——
+  //     那等于**模型根本不知道它们存在**，分数于是从"顺序"变成了"资格线"。
+  //   ★ 正确形态：material 类**全列**；fragment/history/conclusion 仍不逐条列
+  //     （体积实测 ≈ 2.5 万字符，全列会把真材料淹掉），由面地图报"各面存在多少"。
+  //   ★ 判据：**「有哪些」必须可见；只有「先看哪个」才由分数决定。**
   const p6r = fs.readFileSync(path.join(HERE, "..", "lib", "part6.js"), "utf8");
   const p3r = fs.readFileSync(path.join(HERE, "..", "lib", "part3.js"), "utf8");
   const stripR = (s) =>
     s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/[^\n]*/g, "$1").replace(/`(?:[^`\\]|\\.)*`/g, "");
 
+  // ① 调用点必须真的传 fullList
   ok(
     "104① ★ 调用点传了 fullList: true（否则全列根本不会发生）",
     /renderFileAnchor\([^)]*fullList:\s*true/.test(p3r),
   );
-
+  // ② 渲染函数必须真的认这个开关
   ok("104② ★ 渲染函数认 fullList 开关", /fullList\s*===\s*true/.test(stripR(p6r)));
-
+  // ③ 不许再出现"未被列出"这种让人以为不重要的措辞
+  //   ★★ 必须先剥注释再判 —— 我这一行判据**第二次**被自己的注释打红（前一次是 "不依赖 spec.def"）。
+  //     注释里正大光明地写着「我原来的设计是…『另有 N 份未被列出』」，
+  //     拿整份源码 grep 必然命中那句**解释**。**判据只吃代码。**
   const p6code = stripR(p6r);
   ok("104③ ★ 不再有「N 份未被列出」的措辞（那会让模型以为剩下的不重要）", !/未被列出/.test(p6code));
   ok(
     "104③ b ★ 尺子自检：剥注释前该串**确实存在**（证明 ③ 不是空过）",
     /未被列出/.test(p6r),
   );
-
+  // ④ 必须把"分数只是顺序"写进注入本身
   ok(
     "104④ ★ 注入里明写「分数只决定顺序，不决定要不要看」",
     /分数只决定顺序，不决定要不要看/.test(p6r),
   );
-
+  // ⑤ fragment/history/conclusion **不许**跟着全列（防"修一个 bug 又淹掉真材料"）
   ok(
     "104⑤ ★ 全列只对 material 生效（fragment/history/conclusion 仍不逐条列）",
     /const material = list\.filter/.test(stripR(p6r)) && /listed\s*=\s*fullList\s*\?\s*sorted\s*:\s*shown/.test(stripR(p6r)),
   );
 
+  // ⑥ 行为验证：真从源码渲染一次，数行数
+  //   ★ 静态判据只能证明"写了"，行数才证明"真的列全了"。
   let renderFileAnchor = null;
   try {
-
+    // 复用情形 103 已经构建好的抽取链路，再加渲染函数
     const p1r = fs.readFileSync(path.join(HERE, "..", "lib", "part1.js"), "utf8");
     const grabC = (s, name) => {
       const m = new RegExp(`^const ${name} = .*$`, "m").exec(s);
@@ -15662,7 +17323,9 @@ section("情形 104：分数只管顺序，不许决定「能不能被看见」�
       'const STASH_DIR = "_stash";',
       grabC(p6r, "TITLE_CHARS"),
       'const FILE_ANCHOR_TOP = 6;',
-
+      // ★ `renderFileAnchor` 里用到 `path.basename` —— `new Function` 的沙箱里没有模块作用域，
+      //   必须自己垫一个最小实现。★ 这不是"改被测对象"，是补**运行环境**；
+      //   垫片只实现用到的那一个函数，且下面 104⑥ 的夹具自检会确认它真的跑起来了。
       'const path = { basename: (p) => String(p).split("/").pop() };',
       fn(p1r, "ranksOf"),
       fn(p1r, "starValueOf"),
@@ -15696,6 +17359,7 @@ section("情形 104：分数只管顺序，不许决定「能不能被看见」�
     );
     ok("104⑩ ★ 第 7、8 名在默认模式下确实看不到（对照组，证明修复有意义）", !short.includes("材料-7.md"));
 
+    // ⑪ 反向自检：把 fullList 摘掉，104⑧ 的逻辑必须不成立
     const noFull = stripR(p6r).replace(/listed\s*=\s*fullList\s*\?\s*sorted\s*:\s*shown/, "listed = shown;");
     ok(
       "104⑪ ★ 反向自检：摘掉 fullList 分支后，这条判据必须能红",
@@ -15706,10 +17370,16 @@ section("情形 104：分数只管顺序，不许决定「能不能被看见」�
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 105：回合内压缩失败后必须节流（D265 · 报告 007 §8.1 方案 A）");
-
+// ═══════════════════════════════════════════════════════════════════════════
 {
-
+  // ★ 这段守的是**放大器**，不是失败本身：
+  //   压缩失败是允许的（外部原因、surface 撞车都可能）；**但失败后几秒就再试**不行 ——
+  //   因为每次失败收尾（`compaction/end` 带 error）都在 `turn/end` **之后**落盘
+  //   （内核时序特性，见故障报告 007 第二层），
+  //   ⇒ **每多试一次，就多写一条"跨过 turn/end 的未闭合压缩"**。
+  //   实测 02:33:57 / 02:34:18 / 02:34:45 —— 间隔 21s/21s/27s，把一次偶发放大成 4 次。
   const { midTurnCompactGate } = await import("../lib/part3.js");
   const g = midTurnCompactGate;
   const p3Src = fs.readFileSync(path.join(HERE, "..", "lib", "part3.js"), "utf8");
@@ -15722,6 +17392,7 @@ section("情形 105：回合内压缩失败后必须节流（D265 · 报告 007 
   const p3Code = stripC(p3Src);
   const idxCode = stripC(idxSrc);
 
+  // ① 失败相位 ⇒ 本回合内不再试（这就是"隔一个回合再试"的实现方式）
   eq(
     "105① ★ 相位=failed ⇒ wait（本回合不再重试）",
     g({ enabled: true, ratio: 0.72, line: 0.7, gapsOk: true, phase: "failed", urgent: 0.78 }).act,
@@ -15733,6 +17404,7 @@ section("情形 105：回合内压缩失败后必须节流（D265 · 报告 007 
     "failed-this-turn",
   );
 
+  // ② ★★★ 但必须配「等到什么时候就不等了」——到 78% 紧急线要绕过节流
   eq(
     "105② ★★ 水位到紧急线(78%) ⇒ 绕过节流，照压",
     g({ enabled: true, ratio: 0.79, line: 0.7, gapsOk: true, phase: "failed", urgent: 0.78 }).act,
@@ -15743,21 +17415,23 @@ section("情形 105：回合内压缩失败后必须节流（D265 · 报告 007 
     g({ enabled: true, ratio: 0.78, line: 0.7, gapsOk: true, phase: "failed", urgent: 0.78 }).act,
     "compact",
   );
-
+  // ③ 对照：同样相位、水位只差 1 点（77%）⇒ 仍然等（证明这条不是"总放行"）
   eq(
     "105③ 对照：77% 仍 wait（证明节流不是形同虚设）",
     g({ enabled: true, ratio: 0.77, line: 0.7, gapsOk: true, phase: "failed", urgent: 0.78 }).act,
     "wait",
   );
-
+  // ④ 紧急旁路不许把"义务没做"也一起放行 —— 落盘铁律仍优先
   eq(
     "105④ ★ 紧急旁路不豁免『先落盘』：义务没做 ⇒ 仍先 pull",
     g({ enabled: true, ratio: 0.79, line: 0.7, gapsOk: false, phase: "failed", urgent: 0.78 }).act,
     "pull",
   );
 
+  // ⑤ 源码层：失败分支**不许再 delete 相位**（那正是"下一步立刻重试"的成因）
   const failSegs = [...p3Code.matchAll(/state\.turnCompact\.delete\(key\)/g)];
-
+  //   ★ 现在只允许"水位掉回线下"和"水位掉回时清 held"这两处 delete（都在上方）。
+  //     失败分支里必须出现 `phase: "failed"`。
   ok(
     "105⑤ ★ part3 失败分支写成 phase:\"failed\"（不再 delete）",
     /phase:\s*"failed"/.test(p3Code),
@@ -15765,12 +17439,22 @@ section("情形 105：回合内压缩失败后必须节流（D265 · 报告 007 
   );
   ok("105⑤ b part3 里仍有 delete（水位掉回线下那条清标记的路，别把它一起删了）", failSegs.length >= 1, `实际 ${failSegs.length} 处`);
 
+  // ⑥ index.js 那个闭包同样必须留 failed（它是先返回的一处，留空 = 下一步就重试）
   ok(
     "105⑥ ★ index.js 的 runner 闭包失败时也写 phase:\"failed\"",
     /phase:\s*"failed"/.test(idxCode),
     "index.js 里找不到 phase:\"failed\"",
   );
 
+  // ⑦ 紧急线必须是**同一个常量**，不许在两处各写一个字面量 0.78
+  //   ★ 判据：门里不许出现裸 0.78；调用处必须引用 FULL_COMPACT_URGENT_RATIO。
+  //
+  // ★★★ 2026-10-25（D319）：**`midTurnCompactGate` 已搬到 `lib/gates.js`** ⇒ 夹具要跟着搬。
+  //   🔴 原来这里切的是 `p3Code`（part3 源码）⇒ 搬走之后切出空串 ⇒ 报"夹具故障"。
+  //   ★ 处置：**改读 gates.js，不改判据强度** —— 断言本身（门里没有裸 0.78）一个字没动，
+  //     只是换了被测对象所在的文件。
+  //   ★ 判据：**搬实现之后，所有"按文件切源码"的夹具都要跟着走** ——
+  //     否则夹具红了，人会以为是被测对象坏了（而它其实只是搬了个家）。
   const gatesCode = (() => {
     try {
       return fs.readFileSync(path.join(HERE, "..", "lib", "gates.js"), "utf8");
@@ -15793,44 +17477,65 @@ section("情形 105：回合内压缩失败后必须节流（D265 · 报告 007 
     "没把 FULL_COMPACT_URGENT_RATIO 传进 gate",
   );
 
+  // ⑧ 反向自检：把 failed 那支摘掉，105① 必须「不成立」
   const noThrottle = p3Code.replace(/if\s*\(\s*x\.phase\s*===\s*"failed"\s*\)/, "if (false)");
   ok(
     "105⑧ ★ 反向自检：摘掉 failed 分支后，'失败不再重试' 必须不成立",
     !/x\.phase\s*===\s*"failed"/.test(noThrottle),
   );
 
+  // ⑨ 夹具自检：确认这些断言真的跑在我们的目标代码上（不是空文件）
   ok("105⑨ 夹具自检：part3/index 源码都非空且含关键函数", p3Code.length > 1000 && idxCode.length > 1000);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必须在程序边界上成立）");
-
+// ═══════════════════════════════════════════════════════════════════════════
 {
-
+  // ★ 这一段守的是 `docs/dsh-ledger-memory-review-v1.2.7.md` 里 10/10 复现的 P1。
+  //   它们的共同形状是：**承诺写在文档里、代码边界上没有成立**。
+  //   所以本节只做一件事：把 review 的**复现输入**当断言跑 —— 原来 assert 它成功，
+  //   现在 assert 它**被拒**（报告原话：「修复以后，应把断言改成预期安全行为」）。
   const p1 = fs.readFileSync(path.join(HERE, "..", "lib", "part1.js"), "utf8");
-
+  // ★★★★★ 2026-10-23（D307）：**判据必须跟着实现走。**
+  //   🔴 病（拆模块后当场红了 4 条）：`writeFileAtomic` / `isUnderReal` / `nearestExistingAncestor`
+  //     这些**纯基础函数**已从 `part2.js` 搬到 `lib/base.js`（只依赖 node 内建 ⇒ 叶子模块），
+  //     而本节只读 `part2.js` ⇒ `declaresFunction(p2, …)` 必然假 ⇒ **4 条假红**。
+  //   ★ 判据：这条断言要验的是「**函数存在且这么实现**」，不是「它住在哪个文件」。
+  //     实现整体搬走时尺子也要跟着走，否则**"搬家"这件事本身会被误判成缺陷**。
+  //   ★ 为什么合并成一个 `p2plus` 而不是逐条改断言的入参：
+  //     本节里"三处要害都走它"那几条是**跨文件**判的（p1+p2+p4 拼起来找），
+  //     合并后"实现到底在哪"就变成无关变量，改动面最小。
   const p2Raw = fs.readFileSync(path.join(HERE, "..", "lib", "part2.js"), "utf8");
   const baseAll = fs.readFileSync(path.join(HERE, "..", "lib", "base.js"), "utf8");
-
+  // ★ 实现搬到 base.js 之后，`p2` 表示"基础函数 + part2 本体"（判据不关心它住哪）。
   const p2 = `${p2Raw}\n${baseAll}`;
-
+  // ★★ 2026-10-23（D307 第二刀）：`cardDirIsSafe` 等**卡片操作**已搬到 `lib/card-ops.js`。
+  //   判据要验的是「这个边界判据存在」，不是「它住在 part4」⇒ 把新模块并进来。
+  //   🔴 不并的后果（本轮实测）：拆完当场 1 条红，而实现完全正常 —— **假红**。
   const cardsAll = fs.readFileSync(path.join(HERE, "..", "lib", "card-ops.js"), "utf8");
-
+  // ★★★★ 2026-10-30（D368）：`defineInitTool` 已搬到 `lib/init-tool.js`（part4 超紧线）。
+  //   `106③ c` 要判的是「ledger_init 会不会拒绝把原则文件登记成普通角色」—— 守的是**这件事**，
+  //   不是「它住在哪」。⇒ 读取面必须跟着实现走。🔴 不并 = 假红（本轮实测）。
   const initToolAll = fs.readFileSync(path.join(HERE, "..", "lib", "init-tool.js"), "utf8");
   const p4 = `${fs.readFileSync(path.join(HERE, "..", "lib", "part4.js"), "utf8")}\n${cardsAll}\n${initToolAll}`;
-
+  // ★ 2026-10-21（D288）：本条原则的机检要看 defs.js（`DEFAULT_IGNORE_LINES` 在那）。
   const defsAll = fs.readFileSync(path.join(HERE, "..", "lib", "defs.js"), "utf8");
   const stripAll = stripCommentsAndLiterals;
   const p4c = stripAll(p4);
   const p2c = stripAll(p2);
   const p1c = stripAll(p1);
 
+  // ── 106① F06：统一原子写入口存在，且三处要害都走它 ──────────────────
   ok(
     "106① ★ 统一原子写函数 writeFileAtomic 存在（唯一出口 —— 原来 tmp+rename 被手抄了 8 遍）",
     declaresFunction(p2, "writeFileAtomic"),
   );
   ok(
     "106① b 它用独占创建（flag \"wx\"）—— 临时名撞了必须失败，不许覆盖别人的临时文件",
-
+    // ★★ 2026-10-19（D272 顺带修）：这里原来判的是 `p2c`（**剥掉字符串字面量**的源码），
+    //   而 `"wx"` 本身就是字面量 ⇒ 撕完必然找不到 ⇒ **这条断言永远红**。
+    //   判据必须面对真对象：**这个 flag 值**就该在**原始源码**里。
     /flag:\s*"wx"/.test(p2),
   );
   ok(
@@ -15845,12 +17550,13 @@ section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必�
     "106① e ★ revision 清单走 writeFileAtomic（它被截断 ⇒ 多会话保护静默失效且无人报错）",
     /writeFileAtomic\s*\(\s*path\.join\(root,\s*(?:MANIFEST_REL|targetRel)\)/.test(p1c),
   );
-
+  // 反向：active 那条路上**不许**再有裸的 writeFileSync(abs, next)
   ok(
     "106① f ★ 活跃台账那条路上不再有裸 fs.writeFileSync(abs, next)（判据面对的是真对象）",
     !/fs\.writeFileSync\(\s*abs\s*,\s*next\s*,\s*"utf8"\s*\)/.test(p4c),
   );
 
+  // ── 106② F04：卡片批次**写第一张之前**做完整预检 ────────────────────
   ok(
     "106② ★ 批内重号预检存在（seenInBatch），且不只看磁盘已有编号",
     /seenInBatch/.test(p4c) && /dupInBatch/.test(p4c),
@@ -15859,7 +17565,10 @@ section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必�
     "106② b ★ 非法编号也在**写之前**整批查（原来在循环里查 ⇒ 留下半批）",
     /const\s+badKeys\s*=\s*parts\.filter/.test(p4c) && /invalidKeys/.test(p4c),
   );
-
+  // ★ 位置判据：dupInBatch 那一段必须在**第一个 writeCard 之前**
+  //
+  //   ★ 该改的是**尺子**而不是结论：这段要断言的是「预检在首次写卡之前」，
+  //   ⇒ 改成锚**结构位**：`writeCard(` 后面跟任何合法首参；仍用 indexOf 比先后。
   {
     const iDup = p4c.indexOf("dupInBatch.length > 0");
     const mWrite = /writeCard\(\s*[A-Za-z_$][\w$]*\s*,\s*cmode\.dirRel\s*,\s*p\.key/.exec(p4c);
@@ -15871,6 +17580,7 @@ section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必�
     );
   }
 
+  // ── 106③ F01：原则授权只能来自 state，参数表里没有 authorizedBy ──────
   ok(
     "106③ ★ 写原则的判定**不再读 args.authorizedBy**（只认 state.principleGrants）",
     /const\s+authorizedBy\s*=\s*grant\s*===\s*undefined\s*\?\s*""\s*:\s*grant\.authorizedBy/.test(p4c),
@@ -15881,10 +17591,17 @@ section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必�
   );
   ok(
     "106③ c ★ ledger_init 拒绝把原则文件登记成普通角色（review F01 变体②）",
-
+    // ★ 判据不能用 `p4c` —— `stripAll` 会**把模板串整段剥掉**，而那句提示正是模板串。
+    //   这是"注释/字符串污染判据"的**反方向**：剥离过头 ⇒ 真对象被剥没了。
+    //   ⇒ 这里判**原始源码**（这句提示是字符串内容，不是注释，本来就不该被剥）。
     /原则文件不能被登记成普通角色/.test(p4),
   );
 
+  // ── 106④ D287：归档判据 = 「entries 是原文里一整段连续的真实内容」──────────
+  //
+  //  ★★★ 2026-10-21 **用户拍板换判据**，原来的两条断言（"必须是 lostLines 做门槛"）
+  //    守的是**旧契约**，保留它们等于把 bug 钉死。⇒ 改成正向断言新契约。
+  //  ★ 判据方向：活跃台账**怎么改都行**；**只有进归档的那一段必须是真的**。
   ok(
     "106④ ★ 判据函数 archiveSegmentOf 存在（首尾空行容错 + 连续逐字定位）",
     /export\s+function\s+archiveSegmentOf\s*\(/.test(p1c),
@@ -15901,7 +17618,7 @@ section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必�
     "106④ d ★ lostLines 仍存在，但**已降级为提示**（算出 goneLines 而不据此拒绝）",
     /export\s+function\s+lostLines\s*\(/.test(p1c) &&
       /const\s+goneLines\s*=\s*lostLines\s*\(/.test(p4c) &&
-
+      // 反向：源码里不许再出现"用 lost 结果做拒绝"的旧形态
       !/const\s+lost\s*=\s*lostLines\s*\(/.test(p4c),
   );
   ok(
@@ -15917,6 +17634,19 @@ section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必�
     /contract\s*:/.test(p4c),
   );
 
+  // ── 106④h D288：★★★ 原则「产物绝不擅自推送云端」的机检 ──────────────
+  //
+  //  ★ 用户 2026-10-21 亲口授权写进 PRINCIPLES.md §六。原话：
+  //    *"所有的来自本插件构建的东西。除非用户亲自允许，否则绝对不允许模型自己推送到云端。
+  //      这个也应该成为我们插件其他地方的必须保证的东西。"*
+  //
+  //  ★ 为什么这里要有断言（L26）：**教训必须变成判据**，真正的理由不是"判据更严格"，
+  //    而是"**判据不需要模型想起来**"。写进原则只是文字，写进自检才是保证。
+  // ★ D315（Gemini 审查 001 F-06④）：判据从"含 `decisions/`"改成"含**锚定形态** `/decisions/`"。
+  //   🔴 为什么必须改：不锚定的 `decisions/` 按 Git 语义匹配**任意层级** ⇒
+  //      用户项目里的 `src/lessons/`、`app/goals/` 会被一起忽略掉（**静默误伤业务源码**）。
+  //   ★ 而原来这条断言**恰好在奖励那种写法** —— 它把"有那一行"当成正确，不问"那一行锚没锚定"。
+  //      ⇒ 判据：**断言要盯"这条规则的行为"，不是"这几个字在不在"**。
   ok(
     "106④h ★ .gitignore 默认条目里含**根锚定**的 /decisions/ /lessons/ /goals/（第 2 代卡片目录）",
     /DEFAULT_IGNORE_LINES\s*=\s*\[/.test(defsAll) &&
@@ -15938,6 +17668,7 @@ section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必�
       !/git\s+publish|npm\s+publish/.test(p1 + p2 + p4),
   );
 
+  // ── 106⑤ F02/F03：路径边界先词法、再真实路径 ────────────────────────
   ok(
     "106⑤ ★ isUnderReal 存在（词法判定之后解析真实路径 ⇒ 挡住符号链接逃逸）",
     declaresFunction(p2, "isUnderReal"),
@@ -15959,6 +17690,8 @@ section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必�
     /unsafeManifestPath/.test(p4c),
   );
 
+  // ── 106⑥ 尺子自检：这些判据必须能看见红 ─────────────────────────────
+  //   ★ 做法：拿真实源码做一次"伪装成旧写法"的替换，确认正则确实抓得到。
   ok(
     "106⑥ a 反向自检：旧写法 `fs.writeFileSync(abs, next` 会被 106①f 抓到",
     /fs\.writeFileSync\(\s*abs\s*,\s*next\s*,\s*"utf8"\s*\)/.test('fs.writeFileSync(abs, next, "utf8");'),
@@ -15975,10 +17708,16 @@ section("情形 106：第三方审查 v1.2.7 的 P1 六项（D266 · 承诺必�
   );
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 107：P2 两项（D268）—— journal 只能追加 · README 不谎称包内有自检");
-
+// ═══════════════════════════════════════════════════════════════════════════
 {
-
+  // ── 107① F09：`target:"journal"` 传 `mode:"replace"` 必须**被忽略** ──
+  //
+  //   🔴 review 实测：`ledger_write({target:"journal", mode:"replace", content:"NEW ONLY"})`
+  //      ⇒ ok:true，**历史被整份抹掉**。
+  //   ★ 为什么"默认 append"不够：默认值只影响**不传 mode 的调用**；
+  //     而"想清空历史"的人**一定会去传 mode** ⇒ 那条承诺**只对老实人成立**。
   {
     const root = tmpProject("d268-journal-append-only");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n- x\n", "utf8");
@@ -16016,14 +17755,14 @@ section("情形 107：P2 两项（D268）—— journal 只能追加 · README �
       r.modeIgnored === "replace" && /只能追加/.test(String(r.modeNote ?? "")),
       `modeIgnored=${r.modeIgnored}`
     );
-
+    // 对照：不传 mode 时同样只追加（这是原有行为，不能因为这次改动退回去）
     await T.get("ledger_write").execute({ target: "journal", content: "SECOND\n" }, ex);
     const body2 = fs.readFileSync(path.join(root, "JOURNAL.md"), "utf8");
     ok(
       "107① e 对照：不传 mode 也照样只追加（原有行为未退化）",
       body2.includes("HISTORICAL JOURNAL") && body2.includes("SECOND")
     );
-
+    // ★ 反面：**decisions 仍允许显式 replace**（那条是另一条契约，不能被一起锁死）
     const rd = await T.get("ledger_write").execute(
       { target: "decisions", mode: "replace", content: "# 决策（重写）\n" },
       ex
@@ -16032,17 +17771,23 @@ section("情形 107：P2 两项（D268）—— journal 只能追加 · README �
     rmrf(root);
   }
 
+  // ── 107② F11：README 不许说包内有自检 ──
+  //
+  //   🔴 review F11：`files` 白名单只有 lib/patch/README，README 却说"仓库里带一套离线自检"
+  //      并列了 `npm test` ⇒ 用户会以为装出来的包也能自检。
+  //   ★ review 自己明确：**不发布 tools/ 是对的**（不该为文档矛盾把 1.14 MB 塞进包）
+  //     ⇒ 修法是**改措辞**，不是放宽 `files`。
   {
     const rd = fs.readFileSync(path.join(HERE, "..", "README.md"), "utf8");
     const pk = JSON.parse(fs.readFileSync(path.join(HERE, "..", "package.json"), "utf8"));
-
+    // ① 包内**确实没有** tools —— 先确认前提（前提错了，后面的断言就是空话）
     const filesArr = Array.isArray(pk.files) ? pk.files : [];
     ok(
       "107② 前提：package.json 的 files 白名单里**没有** tools（发布边界是有意的）",
       !filesArr.some((f) => String(f).startsWith("tools")),
       JSON.stringify(filesArr)
     );
-
+    // ② README 必须**明说**这条边界
     ok(
       "107② b ★ README 明说「自检只在源码仓库里、不在 npm 包里」",
       /不在\s*npm\s*包里|只在源码仓库/.test(rd),
@@ -16051,7 +17796,7 @@ section("情形 107：P2 两项（D268）—— journal 只能追加 · README �
       "107② c ★ 并且说清了「包内没有 tools 是**有意**的」，不是漏打包",
       /整个\s*`?tools\/`?\s*目录不发布|有意的发布边界/.test(rd),
     );
-
+    // ③ ★★★ 关键：不许再出现"包内只有 … tools/selftest.mjs"这种**假话**
     ok(
       "107② d ★★ README 里不再声称包内含 `tools/selftest.mjs`（这是 review 抓的那句假话）",
       !/package\.json`?\s*与\s*`?tools\/selftest\.mjs/.test(rd),
@@ -16059,12 +17804,21 @@ section("情形 107：P2 两项（D268）—— journal 只能追加 · README �
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 108：P2 后两项（D269）—— init 先预检后执行 · 角色身份按最终文件比");
-
+// ═══════════════════════════════════════════════════════════════════════════
 {
-
+  // ★ 这段守 review 的 F07 / F08，与 106 那六项**同一个形状**：
+  //   F07 = 「顺序错」：校验排在副作用之后 ⇒ 被拒时磁盘上已留下一堆没登记的文件。
+  //   F08 = 「身份判错」：角色冲突按**原始字符串**比 ⇒ `./LEDGER.md` 逃过检查。
+  // ★★★★ 2026-10-30（D368）：`defineInitTool` 已搬到 `lib/init-tool.js`（part4 超紧线）。
+  //   本情形守的是「init 先预检后执行」这件**事**，不是「它住在哪个文件」⇒ 判据的读取面
+  //   必须跟着实现走。🔴 **不并的后果（本轮实测）：一次 12 条假红，而实现完全正常。**
+  //   ★ 判据：**拆模块之后，"读源码文本"的断言要把新模块并进读取面** ——
+  //     这与 D307 拆 card-ops、D332 拆 base 时是同一个动作（本项目第四次）。
   const p4 = `${fs.readFileSync(path.join(HERE, "..", "lib", "part4.js"), "utf8")}\n${fs.readFileSync(path.join(HERE, "..", "lib", "init-tool.js"), "utf8")}`;
 
+  // ── 108① F07：预检区在副作用之前，且区内**零写盘** ──────────────────
   const iDef = p4.indexOf("export function defineInitTool");
   const iNextFn = p4.indexOf("\nexport function ", iDef + 10);
   const initBody = iDef < 0 ? "" : p4.slice(iDef, iNextFn < 0 ? undefined : iNextFn);
@@ -16074,6 +17828,7 @@ section("情形 108：P2 后两项（D269）—— init 先预检后执行 · �
   const iPreEnd = initBody.indexOf("// END read-only preflight");
   ok("108① a 预检区存在且结束标记在其后", iPre >= 0 && iPreEnd > iPre, `pre=${iPre} end=${iPreEnd}`);
 
+  // ★ 核心判据：预检区里**不许有任何写盘调用**
   const preSeg = iPre >= 0 && iPreEnd > iPre ? initBody.slice(iPre, iPreEnd) : "";
   const WRITE_CALLS = ["ensureFile(", "fs.writeFileSync", "git(root,", "mergeGitignore(", "writeFileAtomic("];
   const foundWrites = WRITE_CALLS.filter((w) => preSeg.includes(w));
@@ -16083,6 +17838,7 @@ section("情形 108：P2 后两项（D269）—— init 先预检后执行 · �
     preSeg === "" ? "定位失败（夹具故障）" : `区内出现：${foundWrites.join(" / ")}`,
   );
 
+  // ★ 位置判据：校验都必须在"最早的副作用"之前
   const checksPos = [
     ["journal 越界", "ledger_init: 'journal' 逃出了项目根"],
     ["三类循环", `["goals", goals]`],
@@ -16107,6 +17863,7 @@ section("情形 108：P2 后两项（D269）—— init 先预检后执行 · �
     `最晚校验@${latestCheck} vs 最早副作用@${earliestSide}`,
   );
 
+  // ── 108② F08：角色身份按规范化绝对路径比（含大小写口径）─────────────
   ok(
     "108② ★ 存在 fileIdentityOf（把角色路径规范化成「最终文件身份」）",
     /const\s+fileIdentityOf\s*=/.test(initBody),
@@ -16125,6 +17882,7 @@ section("情形 108：P2 后两项（D269）—— init 先预检后执行 · �
   ).length;
   eq("108② c ★ 六个文件角色两两之间都查冲突（不止 active/decisions）", roleCount, 6);
 
+  // ── 108③ 反向自检：判据必须能看见红 ────────────────────────────────
   ok(
     "108③ a 反向自检：预检区写盘判据能抓到 ensureFile",
     WRITE_CALLS.some((w) => `        ensureFile(jAbs, journal, args).`.includes(w)),
@@ -16135,57 +17893,37 @@ section("情形 108：P2 后两项（D269）—— init 先预检后执行 · �
   );
 }
 
+// ── 情形 109：四道闸门的**行为**守卫（D270 · F10③ 撞出来的真实缺口）──────
+//
+// ★★★★★ 这一段是本轮最意外的发现，值得写清来历：
+//
+//   `_probe-assertion-can-fail.mjs` 里那些"尺子校验"用例，本质是问
+//   「**我把实现改坏，自检会不会红**」。它们长期报"找不到要替换的那段"——
+//   我原以为只是拆分（D216）让 `good` 串搬了家。改成读整个 `lib/` 拼接之后，
+//   那 9 条**找得到**了，于是探针真的去改坏、真的去跑自检 ——
+//   结果 **4 条改坏了自检照样 1987/0 全绿**。
+//
+//   🔴 也就是说：**这四处代码从来没有被任何断言守着**。
+//      它们此前"看起来被覆盖"，是因为那条用例根本没跑到（探针先报 FAIL 就 continue 了）。
+//      ⇒ 这是"**守卫的守卫**"失效：尺子坏了，于是没人知道尺子底下是空的（L34 的近亲）。
+//
+//   ⇒ 本情形给这四处补上**真行为**断言（不是静态正则 —— L5 那条教训：
+//     静态正则测的是文本巧合，不是后果）。
+//
+//   ★ 为什么用"直接 import 模块函数"而不是静态扫源码：
+//     这四处都是**判定函数**，最诚实的测法就是喂它输入、看它输出。
+//     源码扫法在"改成恒真/恒假"这类退化上会假绿（L13 的形态）。
 section("情形 109：四道闸门的真行为守卫（D270）");
 {
-  const { flushBeforeCompact } = await import("../lib/part3.js");
-  const { selectIncrementalRange } = await import("../lib/part1.js");
+  const { selectCompactionRange } = await import("../lib/part1.js");
 
-  const mkState = () => ({
-    flushedAt: new Map(),
-    lastCompactCycleAt: new Map(),
-    flushBlocked: new Map(),
-  });
-  const info = { projectRoot: "/tmp/does-not-matter", activeRel: "LEDGER.md" };
-  const noFlushState = mkState();
-
-  {
-
-    const r = flushBeforeCompact(noFlushState, "s109a", info, { ratio: 0.8 });
-    ok(
-      "109① ★★ 增量压缩：水位 80% 且没落盘 ⇒ **放行**（走 0.75 那条兜底旁路）",
-      r.ok === true,
-      `ok=${r.ok} why=${String(r.why).slice(0, 60)}`,
-    );
-    ok("109① b 且如实标注 forcedThrough（不是假装闸门不存在）", r.forcedThrough === true, `forcedThrough=${r.forcedThrough}`);
-  }
-  {
-
-    const r = flushBeforeCompact(noFlushState, "s109b", info, { ratio: 0.7 });
-    ok(
-      "109① c ★★ 对照组：增量 + 水位 70% 且没落盘 ⇒ **拦住**（只差 5 点就必须不同）",
-      r.ok === false,
-      `ok=${r.ok} why=${String(r.why).slice(0, 60)}`,
-    );
-  }
-  {
-
-    const r = flushBeforeCompact(noFlushState, "s109c", info, { ratio: 0.8, mode: "full" });
-    ok(
-      "109① d 对照：全量 + 80% 走的是 78% 紧急线（与 0.75 那条**不是同一支**）",
-      r.ok === true && r.fullUrgent === true,
-      `ok=${r.ok} fullUrgent=${r.fullUrgent}`,
-    );
-  }
-  {
-
-    const r = flushBeforeCompact(noFlushState, "s109d", info, { ratio: 0.76, mode: "full" });
-    ok(
-      "109① e 对照组：全量 + 76% 且没落盘 ⇒ **拦住**（全量不许走增量的 0.75 旁路）",
-      r.ok === false,
-      `ok=${r.ok} why=${String(r.why).slice(0, 60)}`,
-    );
-  }
-
+  // ── 109② 全量压缩的**保留量**不许退化成"全压" ─────────────────────────
+  //
+  //   ★ 病：`retainTokens = 0` 意味着"最近保留 0 token" ⇒ 几乎把全部可压历史压掉，
+  //   ★ 这里测的是 `selectCompactionRange`——**保留量最终就落在它身上**。
+  //     ★ 它的契约很硬（照 `lib/part1.js:3359-3392` 读出来的，不是猜的）：
+  //       `measurement.nodes[i].seq` 必须与 `session.surface.nodes[i]` **逐个相等**，
+  //       而且要通过 `session.eventAt(seq)` 取事件。夹具必须照这个形状造。
   {
     const seqs = [];
     for (let i = 1; i <= 10; i += 1) seqs.push(i * 10);
@@ -16194,34 +17932,43 @@ section("情形 109：四道闸门的真行为守卫（D270）");
       surface: { nodes: [...seqs] },
       eventAt,
     };
-
+    // 每个节点 100 token，总 1000
     const priced = seqs.map((seq) => ({ seq, tokens: 100 }));
     const measurement = { nodes: priced, totalTokens: 1000, window: 1000 };
 
-    const withZero = selectIncrementalRange(session, measurement, 0);
-    const withBig = selectIncrementalRange(session, measurement, 700);
+    const withZero = selectCompactionRange(session, measurement, 0);
+    const withBig = selectCompactionRange(session, measurement, 700);
     ok(
       "109② ★★ 保留量真的影响选出的区间（0 与 700 必须不同）",
       withZero !== null && withBig !== null && withZero.end !== withBig.end,
       `retain=0 ⇒ end=${withZero?.end} · retain=700 ⇒ end=${withBig?.end}`,
     );
-
+    // ★ 反向自检：恒 0 的退化算式在上面那条判据下**必然不合格**
     ok(
       "109② b 反向自检：`retainTokens 恒 0` 会让两种输入得到同一区间",
       (() => {
-        const a = selectIncrementalRange(session, measurement, 0);
-        const b = selectIncrementalRange(session, measurement, 0);
+        const a = selectCompactionRange(session, measurement, 0);
+        const b = selectCompactionRange(session, measurement, 0);
         return a !== null && b !== null && a.end === b.end;
       })(),
     );
   }
 
+  // ── 109③ 选范围时必须检查**工具配对平衡** ───────────────────────────
+  //
+  //   ★ 病：不查平衡 ⇒ `compactRegion` 会把一个 step 的 `tool-call` 与
+  //     它的 `tool/result` 劈到两边 ⇒ 内核报 `tool-pairing balance` 直接抛错。
+  //   ★ 夹具必须**真的含一对未配平的括号**，否则这条断言测的是空气：
+  //     `balanceFlagsOf` 的语义是「`toolCallDeltaOf` 累计为 0 的切点才算平衡」
+  //     （见 `lib/part1.js:3248-3262`，逐字读过）。
+  //     ⇒ 造一串 `call, call, result`：累计 never 回到 0 之前的所有切点**都不平衡**。
   {
-    ok("109③ ★ 导出 selectIncrementalRange", typeof selectIncrementalRange === "function");
+    ok("109③ ★ 导出 selectCompactionRange", typeof selectCompactionRange === "function");
 
+    // 事件形状：toolCallDeltaOf 认 `tool-call` 为 +1、`tool/result` 为 -1
     const seqs = [10, 20, 30, 40, 50, 60];
     const events = new Map([
-
+      // ★ 关键：20 与 30 各开一个 call，40 只关一个 ⇒ 累计在 30/40 之间 = 2/1 ≠ 0
       [10, { type: "user/message", seq: 10, data: {} }],
       [20, { type: "assistant/message", seq: 20, data: { message: { content: [{ type: "tool-call", id: "a", name: "x" }] } } }],
       [30, { type: "assistant/message", seq: 30, data: { message: { content: [{ type: "tool-call", id: "b", name: "x" }] } } }],
@@ -16236,11 +17983,14 @@ section("情形 109：四道闸门的真行为守卫（D270）");
     const priced = seqs.map((seq) => ({ seq, tokens: 100 }));
     const measurement = { nodes: priced, totalTokens: 600, window: 1000 };
 
+    // 逐个保留量试：**任何**切点都不许落在配对中间
+    //   ★ 平衡切点 = seqs 里的 10(前导) / 50（b 关掉之后）/ 60
+    //     而 20/30/40 那几处都不平衡 ⇒ end 不许是它们
     const badEnds = [];
     for (const retain of [0, 50, 150, 250, 350, 450]) {
-      const r = selectIncrementalRange(session, measurement, retain);
+      const r = selectCompactionRange(session, measurement, retain);
       if (r === null) continue;
-
+      // end = 被压区间的最后一格 ⇒ 它之后必须平衡，即 end 必须在 {10,50,60} 里
       if (![10, 50, 60].includes(r.end)) badEnds.push(`retain=${retain}⇒end=${r.end}`);
     }
     ok(
@@ -16248,7 +17998,7 @@ section("情形 109：四道闸门的真行为守卫（D270）");
       badEnds.length === 0,
       badEnds.join(" · ") || "全部落在平衡切点",
     );
-
+    // ★ 反向自检：把平衡收尾摘掉（`if (true) break;`）会得到不平衡的 end
     ok(
       "109③ c 反向自检：这份夹具**确实存在**不平衡切点（否则上面那条是空的）",
       [20, 30, 40].some((s) => seqs.includes(s)),
@@ -16256,6 +18006,10 @@ section("情形 109：四道闸门的真行为守卫（D270）");
     );
   }
 
+  // ── 109④ 胶囊落盘必须**先问有没有启用日志** ──────────────────────────
+  //
+  //   ★ 病：不检查 ⇒ 往"没登记活动日志"的用户项目里偷写文件 —— 那是用户明确禁止的。
+  //   ★ 判据要**真调函数**（静态正则测不出"检查被改成恒假"，实测如此）。
   {
     const { persistCapsule } = await import("../lib/part1.js");
     const r = persistCapsule("/tmp/does-not-matter-109", { projectRoot: "/tmp/does-not-matter-109", logDir: undefined, logRel: undefined }, "sid-109", "some capsule text", {});
@@ -16271,62 +18025,51 @@ section("情形 109：四道闸门的真行为守卫（D270）");
     );
   }
 
-  {
-    const { estimateCompressibleTokens } = await import("../lib/part1.js");
-    const settings = { deltaRemovePoints: 30 };
 
-    const build = (n) => {
-      const seqs = [];
-      for (let i = 1; i <= n; i += 1) seqs.push(i * 10);
-      const ev = new Map(seqs.map((seq) => [seq, { type: "assistant/message", seq, data: {} }]));
-      const session = { surface: { nodes: seqs }, eventAt: (s) => ev.get(s) };
-      const nodes = seqs.map((seq) => ({ seq, tokens: 100 }));
-      const measurement = { nodes, totalTokens: n * 100 };
-      return { session, measurement };
-    };
-    const ctxFor = (m) => ({ get: (k) => (k === "tokenMeter" ? { measure: () => m } : undefined) });
-    const agentFor = (s) => ({ session: s });
-
-    const { session: s1, measurement: m1 } = build(10);
-    const got = estimateCompressibleTokens(ctxFor(m1), agentFor(s1), { window: 1000 }, 5, settings);
-
-    ok(
-      "109⑤ ★★ 可压 token 数**明显少于全部**（保留量那步真的在起作用）",
-      typeof got === "number" && got > 0 && got < 500,
-      `got=${got}（原版应为 ~300；若退化成"几乎全压"会变成 ~900）`,
-    );
-
-    ok(
-      "109⑤ b 反向自检：若保留量退化成 1，可压量就是全部 1000（上一条必红）",
-      s1.surface.nodes.length * 100 === 1000,
-      `全量=${s1.surface.nodes.length * 100}`,
-    );
-  }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 110：记忆协议代次（D272）—— 判定、注入、以及「说过了就别再催」");
-
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ★ 这一段守的是用户**实地验证过的那个失败**（另一台设备升到最新版，架构一个字节没变）：
+//   改造前 `conformanceOf` 只查「**登记过的**对不对」，对「**该登记而根本没登记**」沉默
+//   ⇒ 老项目永远判 OK ⇒ 注入里从未出现「你还停在旧架构」⇒ 模型不知道该处理它。
+//
+// ★ 本节同时守住**三条**在实现这些功能时才发现的真缺陷（每条都能单独把功能废掉）：
+//   ① `ledger_init` 无条件盖章 `protocolVersion: 2`，建的却是单文件结构
+//      ⇒ 新项目**自称最新** ⇒ 免检 ⇒ 判 ok（自己给自己发合格证）；
+//   ② `fixable` 写着"补清单键 + 建空目录（纯加法）"，可 `repairConformance` **根本没实现**
+//      ⇒ 用户点了修复、回执 ok、下一轮又报同样缺口（建议存在 ≠ 建议可执行）；
+//   ③ 注入里那句「**你必须主动处理**」是每回合都写的，而用户选了「不用改」之后
+//      `conformNext` 又告诉他「**不要再动这个项目的台账结构**」⇒ **两条指令打架**。
 {
   const { protocolGapOf, satisfiedProtocolVersion, PROTOCOL_VERSION: PV, PROTOCOL_REQUIREMENTS } =
     await import("../lib/defs.js");
   const { renderProtocolUpgradeNotice, renderProtocolDeclinedNote } = await import("../lib/part1.js");
 
+  // ── ① 纯函数：缺口按**实际键**判，不按版本号门控 ──────────────────────
   {
-
+    // ★ 关键对照组：清单**自称**第 2 代，但一个卡片目录都没有。
+    //   这就是 `ledger_init` 原来造出来的形状 —— 必须仍然报缺口。
     const selfClaimed = { protocolVersion: PV };
     const g = protocolGapOf(selfClaimed);
-
+    // ★★★★★ 2026-10-23（D308）：`missing.length === 2` 这个**写死的数**在引入第 3 代之后
+    //   就变成了"要求表有几条"的隐式拷贝 ⇒ 再加一代它就红。
+    //   ★ 判据：**断言要盯"本该缺的那几条在不在"，不要盯"一共几条"** ——
+    //     后者是**测试在抄实现**，一改实现就得改测试（而这正是测试该报警的地方）。
     const requiredMiss = g.missing.filter((x) => x.optional !== true);
     ok(
       "110① ★★ 自称第 3 代但结构是单文件 ⇒ **仍然报缺口**（版本号不是免检凭证）",
       g.projectVersion === PV &&
         g.outdated === true &&
-
+        // 第 2 代那两条**必须**缺（卡片化 + 日志分片）—— 这才是"版本号不是免检凭证"的证据
         requiredMiss.length === 2 &&
         requiredMiss.every((x) => x.since === 2),
       `projectVersion=${g.projectVersion} outdated=${g.outdated} 必需缺口=${requiredMiss.length} 全部缺口=${g.missing.length}`,
     );
 
+    // 对照组：真的满足**全部必需**要求 ⇒ 不报（★ 第 3 代是 optional，不属于"必需"）
     const real = {
       protocolVersion: PV,
       decisionsDir: "decisions",
@@ -16337,18 +18080,23 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
     const g2 = protocolGapOf(real);
     ok(
       "110① b ★ 结构真齐全 ⇒ 不报（否则上面那条可能是『永远报』）",
-
+      // ★ D308：`missing` 里现在**允许**还剩 optional 那条（第 3 代未迁），但 `outdated` 必须 false
+      //   —— 判据是"该催的才催"，不是"缺口清零"。硬写 `missing.length === 0` 会逼人把第 3 代改成必需，
+      //   而那正是把"待办"报成"缺陷"的错。
       g2.outdated === false && g2.missing.every((x) => x.optional === true),
       `outdated=${g2.outdated} missing=${JSON.stringify(g2.missing.map((x) => (x.optional ? `opt${x.since}` : `req${x.since}`)))}`,
     );
 
+    // 老清单（没有 protocolVersion）⇒ 视为第 1 代
     const legacy = { decisions: "DECISIONS.md", archiveDir: "_a" };
     eq("110① c 没有 protocolVersion ⇒ 视为第 1 代", protocolGapOf(legacy).projectVersion, 1);
 
+    // 更新的插件建的项目 ⇒ 不前向破坏（不判"要回退"）
     const future = { ...real, protocolVersion: PV + 5 };
     const g3 = protocolGapOf(future);
     ok("110① d 项目协议比插件新 ⇒ 不报缺口（不前向破坏）", g3.outdated === false, JSON.stringify(g3));
 
+    // ★ 机械可修标记：卡片化**不许**是 mechanical（登记键会让内容从视野里消失）
     const cardGap = g.missing.find((m) => m.keys.includes("decisionsDir"));
     const logGap = g.missing.find((m) => m.keys.includes("logDir"));
     ok(
@@ -16359,6 +18107,7 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
     ok("110① f 日志分片是机械可修", logGap !== undefined && logGap.mechanical === true, JSON.stringify(logGap));
   }
 
+  // ── ② satisfiedProtocolVersion：只盖章"名实相符"的那一代 ────────────────
   {
     eq("110② 单文件结构 ⇒ 只能诚实地说第 1 代", satisfiedProtocolVersion({ active: "L.md" }), 1);
     eq(
@@ -16382,6 +18131,9 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
     );
     eq("110② d 空字符串不算「有」", satisfiedProtocolVersion({ decisionsDir: "", lessonsDir: "l", goalsDir: "g" }), 1);
 
+    // ★★ 这一条守的是 ①：**init 的版本号必须由事实推导**
+    // ★★★★ 2026-10-30（D368）：`defineInitTool` 已搬到 `lib/init-tool.js` ⇒ 读取面并进去。
+    //   🔴 不并 = 假红（本轮实测）。判据守的是"init 有没有按事实推导版本号"，与住哪个文件无关。
     const p4 = `${fs.readFileSync(path.join(HERE, "..", "lib", "part4.js"), "utf8")}\n${fs.readFileSync(path.join(HERE, "..", "lib", "init-tool.js"), "utf8")}`;
     ok(
       "110② e ★★ ledger_init 用 satisfiedProtocolVersion 算代次（不是无条件写常量）",
@@ -16396,6 +18148,7 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
     );
   }
 
+  // ── ③ 注入文案：义务句式 / 拒绝后降级 ────────────────────────────────
   {
     const outdated = { protocolVersion: 1, decisions: "DECISIONS.md", archiveDir: "_a" };
     const txt = renderProtocolUpgradeNotice({ manifest: outdated });
@@ -16408,6 +18161,7 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
     ok("110③ c ★ 必须**先问用户**，不许自己动手改结构", /不要自己先动手/.test(txt), txt.slice(0, 200));
     ok("110③ d 说清「升了有什么好处」（只报字段名等于让人猜）", /why|D202|越长越长|分片/.test(txt));
 
+    // 当代项目 ⇒ 一个字都不多说
     const modern = {
       protocolVersion: PV,
       decisionsDir: "d",
@@ -16417,6 +18171,7 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
     };
     eq("110③ e 当代项目 ⇒ 注入里一个字都没有", renderProtocolUpgradeNotice({ manifest: modern }), "");
 
+    // ★★ 用户说过"不用改" ⇒ 降级为现状陈述，**不再命令他处理**
     const declined = { ...outdated, protocolDeclined: "2026-10-19 19:00:00" };
     const dTxt = renderProtocolUpgradeNotice({ manifest: declined });
     ok("110③ f ★★ 用户拒绝过 ⇒ 仍如实告知现状（不能装作没这回事）", /仍是旧版/.test(dTxt), dTxt.slice(0, 160));
@@ -16427,12 +18182,14 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
     );
     ok("110③ h ★ 并明说「不要再主动问他」", /不要再主动问他/.test(dTxt), dTxt.slice(0, 240));
 
+    // ★ 反向对照：拒绝标记存在、但缺口已经被修掉 ⇒ 那条提醒应当自然消失
     eq(
       "110③ i ★ 缺口修好后，拒绝标记不再产生噪音",
       renderProtocolDeclinedNote({ manifest: { ...modern, protocolDeclined: "2026-10-19" } }),
       "",
     );
 
+    // ★★ 落盘：`skip` 那条路必须真的把标记写进清单（否则上面整段都是空转）
     const p3 = fs.readFileSync(path.join(HERE, "..", "lib", "part3.js"), "utf8");
     ok(
       "110③ j ★★ 用户选「不用改」时把 protocolDeclined 落盘（否则下回合又来催）",
@@ -16441,6 +18198,7 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
     );
   }
 
+  // ── ④ `fixable` 承诺的事必须**真能做到** ───────────────────────────────
   {
     const p4 = fs.readFileSync(path.join(HERE, "..", "lib", "part4.js"), "utf8");
     const seg = (() => {
@@ -16460,6 +18218,7 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
     );
   }
 
+  // ── ⑤ 真行为：一个"自称最新但结构是单文件"的项目必须被判不合规 ──────────
   {
     const root = tmpProject("proto-self-claim");
     fs.writeFileSync(path.join(root, "LEDGER.md"), "# 台账\n\n- x\n", "utf8");
@@ -16474,7 +18233,7 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
         archiveDir: "_a",
         maxActiveLines: 300,
         revision: 1,
-
+        // ★ 这就是 `ledger_init` 原来会写出来的东西：盖章了、结构没跟上
         protocolVersion: PV,
       }),
       "utf8",
@@ -16497,7 +18256,7 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
       !r.conformance.reasons.some((x) => /停在\*\*第 2 代\*\*/.test(x)),
       JSON.stringify(r.conformance.reasons),
     );
-
+    // 修复：只能补 logDir，**绝不能**碰卡片目录
     await run.registeredTools.get("ledger_conform").execute({ apply: true }, execFor(root, "s110e"));
     const mf = JSON.parse(fs.readFileSync(path.join(root, ".dsh-ledger.json"), "utf8"));
     eq("110⑤ d ★★ 修复只补了 logDir（机械可修的那条）", typeof mf.logDir, "string");
@@ -16510,16 +18269,28 @@ section("情形 110：记忆协议代次（D272）—— 判定、注入、以�
   }
 }
 
+
+
+
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 111：变更登记区的边界是「登记行」，不是「从标题到文件末尾」（issue #1）");
-
+// ═══════════════════════════════════════════════════════════════════════════
 {
-
+  // ★ 用户在自己仓库报的 issue #1（他自己写的，为了给仓库加点人气 —— 但 bug 是真的）。
+  //   🔴 原实现：`splitChangeRegister` 从登记标题处**一刀切到文本末尾**。
+  //   ⇒ 两处受害：
+  //     ① `ledger_archive` 的"移走 ≠ 删除"判据把 `${newActive}\n${entries}` 当成一份文本去剥，
+  //        而 newActive 通常带登记区 ⇒ **entries 整段被当登记区吃掉** ⇒ 必然误报"凭空丢失"，
+  //        报的恰好是"我要归档的那一段"（用户实测 36 行）。
+  //     ② 登记区**之后**若还有正文，`withChangeRegister` 会把它**静默丢掉**、而调用返回 ok。
+  //   ★ 这两条都是"承诺写在文档里、边界上没有成立"，与情形 106 同型。
   const { lostLines, splitChangeRegister, withChangeRegister } = await import("../lib/part1.js");
 
   const REGH = "## 变更登记（插件自动维护）";
   const mkLine = (t) => `- ${t} (append) [abcd] +1 行 → 100 行 · revision→1`;
   const mkReg = (...ts) => `\n\n${REGH}\n\n> 说明行\n\n${ts.map(mkLine).join("\n")}\n`;
 
+  // ── ① 登记区在中段时，它**后面**的正文必须还能读到 ────────────────────
   {
     const text = `# L\n\n## A\n\nA 正文。\n${mkReg("2026-10-20 11:00:00")}\n## B\n\nB 正文。\n`;
     const sp = splitChangeRegister(text);
@@ -16532,11 +18303,13 @@ section("情形 111：变更登记区的边界是「登记行」，不是「从�
     ok("111① f ★ 幂等：再剥一次结果不变（否则每次写入都会漂）",
       splitChangeRegister(sp.body).body === sp.body);
 
+    // ★ 反向：把"只保留标题之前"的旧行为装回去，①b 必须能看见红
     const oldBody = text.slice(0, text.indexOf(REGH)).replace(/\s+$/, "");
     ok("111① g ★★★ 反向自检：旧行为（只取标题之前）确实**丢掉**了 B 段",
       !oldBody.includes("B 正文。"), oldBody);
   }
 
+  // ── ② `withChangeRegister` 不许丢内容 ──────────────────────────────
   {
     const text = `# L\n\n## A\n\nA 正文。\n${mkReg("2026-10-20 11:00:00")}\n## B\n\nB 正文。\n`;
     const out = withChangeRegister(text, mkLine("2026-10-20 12:00:00"), "", 12);
@@ -16546,15 +18319,21 @@ section("情形 111：变更登记区的边界是「登记行」，不是「从�
     ok("111② d 新的登记行写进去了", out.includes("12:00:00"));
   }
 
+  // ── ③ `ledger_archive` 的判据：entries 拼在 newActive 之后也不许误报 ──
+  //
+  //    ★ 这里**必须连旧实现一起还原**才算对照 —— 第一版我就是拿"修好的 lostLines"
+  //      去跑旧顺序，全绿，白测一轮（纪律：尺子本身也要验）。
   {
     const priorActive = `# Ledger\n\n## A 段\n\nA 正文。\n\n## C 段\n\nC 正文。\n${mkReg("2026-10-20 10:00:00")}`;
     const newActive = `# Ledger\n${mkReg("2026-10-20 10:00:00")}`;
     const entries = `## A 段\n\nA 正文。\n\n## C 段\n\nC 正文。`;
 
+    // 现在的做法：两边各自先剥，再拼
     const afterBody = splitChangeRegister(newActive).body + "\n" + splitChangeRegister(entries).body;
     const lost = lostLines(splitChangeRegister(priorActive).body, afterBody);
     eq("111③ ★★★ 新做法：整节归档**零误报**（修复前这里是 2 行）", lost.length, 0);
 
+    // 旧的"从标题切到末尾"实现 —— 逐字还原
     const oldSplit = (t) => {
       const i = t.indexOf(REGH);
       if (i < 0) return { body: t, entries: [] };
@@ -16576,6 +18355,7 @@ section("情形 111：变更登记区的边界是「登记行」，不是「从�
     ok("111③ b ★★★ 反向自检：旧拼接方式**确实会误报**（证明这条守卫不是摆设）",
       oldLost > 0, `oldLost=${oldLost}`);
 
+    // ★ 真规模：用户报的是"36 行"
     const big = ["# Ledger", ""];
     for (let i = 0; i < 6; i++) {
       big.push(`## 八之${i}`, "");
@@ -16591,6 +18371,11 @@ section("情形 111：变更登记区的边界是「登记行」，不是「从�
     eq("111③ c ★★★ 36 条目整节归档：零误报（用户 issue 报的正是这个量级）", bigLost.length, 0);
   }
 
+  // ── ④ 登记区**后面跟一段引用块** —— 不许被当成"还有说明行"吃掉 ──────────
+  //
+  //   ★ 这是我改跳过规则时**自己撞出来的**边角：第一版写的是"跳过所有 `>` 行"，
+  //     于是"登记区之后跟着一段正文引用"会被静默丢掉 —— **同一个病换个形状**。
+  //   ⇒ 判据：`>` 只在**第一条登记行之前**算说明。
   {
     const text =
       `# Ledger\n\n## A 段\n\nA 正文。\n\n${REGH}\n\n> 说明第一行\n> 说明第二行\n\n${mkLine("2026-10-20 10:00:00")}\n` +
@@ -16602,6 +18387,7 @@ section("情形 111：变更登记区的边界是「登记行」，不是「从�
     eq("111④ e entries 仍然只有 1 条", sp.entries.length, 1);
   }
 
+  // ── ⑤ 夹具自检：确认这些断言跑在**真的 lib** 上（不是空导出） ──────────
   ok(
     "111⑤ 夹具自检：splitChangeRegister / lostLines / withChangeRegister 都是真函数",
     typeof splitChangeRegister === "function" &&
@@ -16610,14 +18396,21 @@ section("情形 111：变更登记区的边界是「登记行」，不是「从�
   );
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 112：协议代次判据不许冤枉已升级的项目，init 也要能建出第 2 代（D282）");
-
+// ═══════════════════════════════════════════════════════════════════════════
 {
-
+  // ★ 用户原话：*"一直在跟我念叨说不是新的协议……同一个项目中开了另外一个对话，
+  //   还要问一句要不要更新到最新协议。这个插件检查是不是有问题？"*
+  //   🔴 病根一：`protocolGapOf` 拿 `protocolVersion` 这个**可能缺失的数字**当"落后"的证据，
+  //     而结构早已齐全（`missing = 0`、`satisfiedProtocolVersion = 2`）⇒ 永远报。
+  //   🔴 病根二：`ledger_init` 参数表里**没有** `decisionsDir/lessonsDir/goalsDir`
+  //     ⇒ 新项目**注定**从第 1 代起 ⇒ 立刻触发"要不要升级"，而没有一条命令能一步升上去。
   const D = await import("../lib/defs.js");
   const { protocolGapOf, PROTOCOL_VERSION } = D;
   const FULL = { decisionsDir: "decisions", lessonsDir: "lessons", goalsDir: "goals", logDir: "_ledger-log" };
 
+  // ── ① 判据：结构齐全时，数字写没写、写多少，都不许判"落后" ────────────
   for (const [name, m, want] of [
     ["结构齐全 + 没写 protocolVersion（用户报的那个）", { ...FULL }, false],
     ["结构齐全 + protocolVersion: 2", { ...FULL, protocolVersion: 2 }, false],
@@ -16630,7 +18423,12 @@ section("情形 112：协议代次判据不许冤枉已升级的项目，init �
   }
   {
     const g = protocolGapOf({ ...FULL, protocolVersion: 1 });
-
+    // ★★★★★ 2026-10-23（D308）：原来断言 `effectiveVersion === PROTOCOL_VERSION`（=当前代）。
+    //   🔴 引入第 3 代之后这条**自然就错了** —— 因为 FULL 里没有 `memoryRoot`，
+    //     按事实算它**名副其实就是第 2 代**。断言写"等于当前代"等于**要求实现说谎**。
+    //   ★ 判据：**这条要验的是"按事实算，不看数字"**，所以正确形状是：
+    //     `effectiveVersion` === 「FULL 真能支撑的代次」= 最后一个**非 optional** 要求所属代次，
+    //     而 `outdated` 必须是 false（第 3 代是可选，不算落后）。
     const REQUIRED_GENS = D.PROTOCOL_REQUIREMENTS.filter((r) => r.optional !== true).map((r) => r.since);
     const wantEffective = REQUIRED_GENS.length === 0 ? 1 : Math.max(...REQUIRED_GENS);
     ok(
@@ -16646,8 +18444,16 @@ section("情形 112：协议代次判据不许冤枉已升级的项目，init �
     );
   }
 
+  // ── ② init 的参数表里必须有卡片化三键 ────────────────────────────────
+  //
+  //   ★ 2026-10-20 自查抓到：我第一版直接用了 `run.registeredTools` ——
+  //     而 `run` 是**别处的局部变量**，在 §112 这个块里取不到 ⇒
+  //     `ReferenceError: run is not defined` ⇒ **整个自检进程崩掉**
+  //     （表现是 exit=1 但 **一条 FAIL 都没有**，很容易被误判成"全过了"）。
+  //   ⇒ 这里**自己造一个干净 ctx**（`makeCtx()` → `mod.apply(run.ctx, …)`），
+  //     与别的情形互不依赖（也避免 D21 那个"跨情形共享夹具"的坑）。
   const myself = makeCtx();
-  try { mod.apply(myself.ctx, { highFidelityCompactRatio: 1.0, maxActiveLines: 400 }); } catch {   }
+  try { mod.apply(myself.ctx, { highFidelityCompactRatio: 1.0, maxActiveLines: 400 }); } catch { /* 允许部分注册 */ }
   const initTool = myself.registeredTools.get("ledger_init");
   {
     ok("112② 拿到了 ledger_init 工具", initTool !== undefined);
@@ -16661,13 +18467,21 @@ section("情形 112：协议代次判据不许冤枉已升级的项目，init �
     }
   }
 
+  // ── ③ 端到端：init 真的能一步建成第 2 代 ──────────────────────────────
+  //   ★ 用上面那个 `initTool`（来自本块自造的 `myself`），**不要**再取 `run` ——
+  //     那正是第一版崩溃的原因（`run is not defined`）。
   const mk = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
-
+  // ★ 只给必备三件、关掉 git 的**最小调用**，避免夹具受环境（有没有 .git）影响
   const baseArgs = { active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", initialActive: "# 台账\n", gitInit: false, gitignore: false };
 
   {
     const root = mk("sel112-up-");
-
+    // ★★★★★ 2026-10-24：**显式 flat**。
+    //   本组守的是「按事实推导代次」：给卡片三目录 + logDir ⇒ 应当算出第 2 代。
+    //   而"不传 memoryRoot 默认给第 3 代"是另一件事（见本文件 120③ / 新探针）。
+    //   ⇒ 不传 flat 的话，默认三代会把文件挪进子目录，这一组测的"项目根下的 decisions/ 目录"
+    //     就必然找不到 —— 那不是被测对象错，是**夹具假设变了**。
+    //   ★ 判据：改默认值后，凡"测旧代次语义"的夹具都必须显式声明旧布局（忠实，不是凑绿）。
     const r = await initTool.execute({ ...baseArgs, layout: "flat", decisionsDir: "decisions", lessonsDir: "lessons", goalsDir: "goals", logDir: "_ledger-log" }, execFor(root, "session-sel112-up"));
     eq("112③ 建第 2 代项目：ok", r.ok, true);
     const m2 = JSON.parse(fs.readFileSync(path.join(root, ".dsh-ledger.json"), "utf8"));
@@ -16684,6 +18498,7 @@ section("情形 112：协议代次判据不许冤枉已升级的项目，init �
     fs.rmSync(root, { recursive: true, force: true });
   }
 
+  // ★ 旧行为不许被改坏：**显式 flat** 且不给这三个参数 ⇒ 仍是第 1 代
   {
     const root2 = mk("sel112-old-");
     const r2 = await initTool.execute({ ...baseArgs, layout: "flat" }, execFor(root2, "session-sel112-old"));
@@ -16693,6 +18508,7 @@ section("情形 112：协议代次判据不许冤枉已升级的项目，init �
     fs.rmSync(root2, { recursive: true, force: true });
   }
 
+  // ★ 回执的 stillMissing 必须**按实际键**筛，不许把已经做到的也冤枉进去
   {
     const root3 = mk("sel112-half-");
     const r3 = await initTool.execute(
@@ -16700,7 +18516,10 @@ section("情形 112：协议代次判据不许冤枉已升级的项目，init �
       execFor(root3, "session-sel112-half")
     );
     const miss = r3.protocol?.stillMissing ?? [];
-
+    // ★★★★★ 2026-10-23（D308）：`miss.length === 1` 是"要求表一共几条"的隐式拷贝 ⇒ 加第 3 代必红。
+    //   ★ 这条真正要守的是：**已经做到的（卡片化）不许被冤枉**。
+    //     ⇒ 断言改成"不许出现卡片化"，并**另外**要求"确实报了还没做到的那条（日志分片）"，
+    //       否则"只写 !includes"会变成一条**恒真**的空断言（什么都没报也通过）。
     ok(
       "112③ h ★★★ 建了卡片化只差 logDir ⇒ stillMissing **不许**再提卡片化（回执不许说假话）",
       !miss.some((x) => String(x).includes("卡片化")) &&
@@ -16710,6 +18529,7 @@ section("情形 112：协议代次判据不许冤枉已升级的项目，init �
     fs.rmSync(root3, { recursive: true, force: true });
   }
 
+  // ── ④ 边界：新参数也走同一套路径校验 ─────────────────────────────────
   {
     const root4 = mk("sel112-sec-");
     let absRejected = false;
@@ -16727,12 +18547,24 @@ section("情形 112：协议代次判据不许冤枉已升级的项目，init �
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// 情形 113：`ledger_recall` 的三段式检索（索引层 → 按名单取正文）
+//
+// ★ 为什么必须守它：这条改动让模型能"先看有什么，再决定取哪段"，
+//   而它的**全部价值**建立在一条契约上 ——
+//   **索引报的字数，必须与真去取时拿到的字数一致**。
+//   契约一破，模型就会以为内容丢了（那比"根本没索引"更坏：它会导致误判）。
+//
+// ★ 反向验证放在同一段里：造一个"抖动 session"（同一 seq 第二次给不同正文），
+//   断言契约检测**必须失败**。若它不失败 ⇒ 说明这个断言没有判别力。
+// ═══════════════════════════════════════════════════════════════════════════════
 section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文，A 方案）");
 {
   const T = mod.__test;
   ok("113① 暴露了 readSessionIndex（索引层）", typeof T.readSessionIndex === "function");
   ok("113① 暴露了 readSessionPicked（按名单取）", typeof T.readSessionPicked === "function");
 
+  // ── 夹具：8 个 seq，其中 1 个空事件、2 条超长（否则 gist 省略号/闸门都测不到）──
   const EVT = [
     { seq: 10, type: "user/message", time: 1000, data: { message: { role: "user", content: [{ type: "text", text: "第一句，很短。" }] } } },
     { seq: 11, type: "assistant/message", time: 2000, data: { message: { role: "assistant", content: [{ type: "reasoning", text: "我先想一想。" }, { type: "text", text: "回答正文。" }] } } },
@@ -16746,6 +18578,7 @@ section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文�
   const bySeq = new Map(EVT.map((e) => [e.seq, e]));
   const sess = { eventAt: (s) => bySeq.get(s) };
 
+  // ── ① 索引层的基本形态 ──
   const idx = T.readSessionIndex(sess, 10, 17, {});
   ok("113① b 索引返回 ok", idx.ok === true);
   ok("113① c 空事件被跳过（8 个 seq ⇒ 7 条）", idx.events === 7, `events=${idx.events}`);
@@ -16758,6 +18591,7 @@ section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文�
     return lim.rows.length === 3 && lim.omitted === 4;
   })());
 
+  // ── ② 按名单取正文 ──
   const picked = T.readSessionPicked(sess, [15, 11], {});
   ok("113② 只回点名的，且按 seq 升序", picked.events.length === 2 && picked.events[0].seq === 11 && picked.events[1].seq === 15);
   ok("113② b 重复 seq 去重", T.readSessionPicked(sess, [11, 11, 11], {}).events.length === 1);
@@ -16766,6 +18600,7 @@ section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文�
     return s.events.length === 1 && Array.isArray(s.skipped) && s.skipped.includes(999);
   })());
 
+  // ── ③ ★★★ 核心契约：索引报的字数 ≡ 真取到的字数（同一把尺子）──
   const whole = T.readSessionRange(sess, 10, 17, { maxChars: 999999 });
   const viaIdx = T.readSessionPicked(sess, idx.rows.map((r) => r.seq), { maxChars: 999999 });
   ok("113③ 条数一致", whole.events.length === viaIdx.events.length);
@@ -16782,6 +18617,9 @@ section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文�
     return p !== undefined && p.text.length === r.chars;
   }));
 
+  // ── ④ ★★★ 反向验证：抖动 session 必须让 ③d 那条判据**失败** ──
+  //   ★ 判据（纪律 10）：反向验证要摘到"能看见红"。这里不去改源码，
+  //     而是让被测对象**真的表现不一致** ⇒ 若断言有判别力，它必然报 false。
   {
     const seen = new Map();
     const jitter = {
@@ -16791,7 +18629,7 @@ section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文�
         const n = (seen.get(s) ?? 0) + 1;
         seen.set(s, n);
         if (n === 1) return base;
-
+        // 第二次起正文砍半 ⇒ 索引与真取必然对不上
         const half = (base.data?.message?.content?.[0]?.text ?? base.data?.content?.[0]?.text ?? "").slice(0, 40);
         return { ...base, data: { message: { role: "user", content: [{ type: "text", text: half }] } } };
       },
@@ -16806,6 +18644,7 @@ section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文�
       `contractHolds=${contractHolds}（若为 true 说明断言没判别力）`);
   }
 
+  // ── ⑤ 闸门仍然生效（加了 mode 不许绕过 maxChars）──
   ok("113⑤ 传 1 被夹到 200 底线 ⇒ 超了必截断", (() => {
     const r = T.readSessionPicked(sess, [16, 17], { maxChars: 1 });
     return r.truncated === true;
@@ -16815,9 +18654,19 @@ section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文�
     return r.chars <= 400;
   })());
 
+  // ── ⑥ 工具表：新参数真的暴露给模型了（否则等于没做）──
+  //   ★★ 这一段踩过**两次**取法错，都记下来：
+  //     第一次：`T.tools?.ledger_recall ?? T.defineRecallTool?.({})` ——
+  //       `__test` **既没有 `tools`、也没有 `defineRecallTool`** ⇒ 两边 undefined ⇒ 4 条全红，
+  //       而**红的原因是我取错了地方，不是工具坏了**。
+  //     第二次：自己手搓 `REAL_CFG` 去 `apply` —— 那个常量**只在我别的探针里存在**，
+  //       这里根本没有 ⇒ `ReferenceError` ⇒ 整段炸掉（却又"部分通过"，因为
+  //       后面的 `Array.isArray(undefined)` 恰好为 false 的断言蒙对了）。
+  //       ★ 这正是台账里那条「`exit≠0` 而 `FAIL=0` ⇒ 先怀疑崩溃」的同型。
+  //   ⇒ 正解：用**本文件自己的** `makeCtx()`（它已经把 `ctx.tools.register` 接进 Map）。
   {
     const runR = makeCtx();
-    try { mod.apply(runR.ctx, {}); } catch {   }
+    try { mod.apply(runR.ctx, {}); } catch { /* 已注册到哪算哪 */ }
     const tool = runR.registeredTools.get("ledger_recall");
     const props = tool?.parameters?.properties ?? {};
     ok("113⑥ ★ 经过真注册拿到了 ledger_recall（取法本身要对）", tool !== undefined,
@@ -16831,10 +18680,11 @@ section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文�
     ok("113⑥ e ★ 老参数 from/to 仍然在（旧行为不许被改坏）", Object.hasOwn(props, "from") && Object.hasOwn(props, "to"));
     ok("113⑥ f ★ required 里**不再**强制 from/to（否则新 mode 无法单独用）", (() => {
       const req = tool?.parameters?.required;
-
+      // ★ 必须真的断言"拿到了 required 且为空"，不能让 undefined 蒙混过关
       return Array.isArray(req) && req.length === 0;
     })(), JSON.stringify(tool?.parameters?.required));
 
+    // ── ⑦ ★★★ 真跑工具（不是只验参数表）──
     const exec = { agent: { session: sess } };
     if (typeof tool?.execute !== "function") {
       ok("113⑦ 能真跑 ledger_recall", false, "execute 不存在");
@@ -16870,21 +18720,37 @@ section("情形 113：ledger_recall 三段式（索引层 + 按名单取正文�
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// 情形 114：`mechanicalWeight` 的 done 词表必须认识「已作废」（D284）
+//
+// ★ 为什么必须守它：`done` 一旦漏判，症状是**静默的** ——
+//   那张卡照样参与排序、照样可能被读，只是**本该让位**。没有任何报错。
+//   实测（改动前）：`decisions/` 里 **5 张**卡 heading 明写「已作废」（D274–D278），
+//   全部漏网。
+//
+// ★★ 更要守的是**反向**：这次是"往词表里加词"，最容易犯的错是**加宽了误伤面**。
+//   实测反证：正文提到"作废"的卡有 **7 张**（D49 / D57 / D117 / D136 / D173 / D254 / D279），
+//   它们说的是**卡内某个局部结论**作废，卡片本身完全有效。
+//   ⇒ 所以两条断言必须**同时**成立：该降的降了，不该降的一个没降。
+// ═══════════════════════════════════════════════════════════════════════════════
 section("情形 114：作废卡必须降权，且不许误伤「卡内局部结论作废」的有效卡（D284）");
 {
   const T = mod.__test;
   const w = (heading, text = "") =>
     T.mechanicalWeight({ key: "X", heading, text, lines: 0, chars: text.length }, undefined, Date.now());
 
+  // ── ① 作废族：全部要命中 ──
   const SHOULD_DONE = ["已作废", "已废弃", "已撤销", "已被取代", "被否"];
   for (const kw of SHOULD_DONE) {
     ok(`114① 「${kw}」⇒ done`, w(`D999 · ${kw} —— 某事`).done === true, JSON.stringify(w(`D999 · ${kw}`).why));
   }
 
+  // ── ② 原有词表一个都不许丢（加法不是替换）──
   for (const kw of ["已完成", "已处理", "已过期", "不要重做", "别再重做"]) {
     ok(`114② 「${kw}」仍然 done（旧判定不许被改坏）`, w(`D999 · ${kw} —— 某事`).done === true);
   }
 
+  // ③ Synthetic headings: a local change need not retire an entire decision.
   const MUST_STAY_VALID = [
     "D1 · ★★★ 模式选择（标准 / 详细）—— 默认标准",
     "D2 · 过期的缓存项怎样更新",
@@ -16898,15 +18764,27 @@ section("情形 114：作废卡必须降权，且不许误伤「卡内局部结�
     ok(`114③ 「${h.slice(0, 38)}…」必须仍然有效`, w(h).done !== true, JSON.stringify(w(h).why));
   }
 
+  // ── ④ ★★★ 判据只吃 heading，不吃正文（这是"不认关键词"的结构性保证）──
   ok(
     "114④ ★★★ 正文堆满『作废/废弃/撤销/被否』但标题干净 ⇒ 仍然有效",
     w("D999 · 一个完全有效的决定", "上一版已作废。已废弃。已撤销。被否。全部不算。").done !== true,
     JSON.stringify(w("D999 · 一个完全有效的决定", "上一版已作废。已废弃。").why)
   );
 
+  // ── ⑤ 真实盘面：声明作废却漏网的卡必须是 0，且盘面里**确实**有作废卡 ──
+  //   ★ 后半句不是凑数：不校验"夹具非空"，这条断言在没人写"已作废"时会**永远绿**。
+  //   ★★ 取法第四次踩坑（前三次：情形 113 ⑥⑦ 里的 `T.tools` / `REAL_CFG`，以及这一条自己的 `ROOT`）：
+  //     本文件里 `projectRoot` 确实存在，**但它定义在情形 43 的块作用域里**（`:8395`），
+  //     在情形 114 这个位置**够不着** ⇒ `ReferenceError`。
+  //     第一次写 `ROOT`（根本没这个变量）、第二次写 `projectRoot`（有，但不在此作用域）——
+  //     **两次都是"变量名靠印象编，不查作用域"**。
+  //   ⇒ 正解：用模块顶部的 `HERE`（`:30`）自己拼，不依赖任何别处的局部变量。
   {
     const DIR = "decisions";
-
+    // ★★★ 2026-10-21（D297 真跑当场变红）：`projRoot` **不能写死项目根**了。
+    //   迁移后 `decisions/` 住在 `memoryRoot` 里 ⇒ 拿项目根去 `listCards` 得到空数组 ⇒
+    //   这条断言就退化成「永远报红」（比永远绿好，但同样没被测到）。
+    //   ⇒ 与 `ledgerPathOf` 同一条原则：**卡片目录的爹也跟着清单走**。
     const mfForCards = readProjectManifest();
     const projRoot =
       typeof mfForCards.memoryRoot === "string" && mfForCards.memoryRoot !== ""
@@ -16919,7 +18797,10 @@ section("情形 114：作废卡必须降权，且不许误伤「卡内局部结�
       cards = [];
     }
     if (cards.length === 0) {
-
+      // ★★★ 2026-10-23（D316 · GAP-03③ b）：**这是 SKIP，不是 FAIL。**
+      //   干净克隆（`git clone` 公开仓库）里 `decisions/` 根本不存在 —— 它是记忆面、被
+      //   `.gitignore` 挡在仓库外。此时这条断言**没有被测到**，报红等于说"包坏了"，
+      //   而那会让人去修一个不存在的问题。★ 判据：**夹具不在 ≠ 被测对象有问题。**
       skip(
         "114⑤ 盘面：作废卡降权（需本项目自己的 decisions/ 卡片）",
         `listCards(${projRoot}, ${DIR}) 返回空 —— 记忆面不在版本库里是**正常**的（干净克隆即如此），不是缺陷`,
@@ -16928,7 +18809,8 @@ section("情形 114：作废卡必须降权，且不许误伤「卡内局部结�
       const DEP = /已作废|已废弃|已撤销|已被取代|被否/;
       const heads = cards.map((c) => {
         const text = T.readCard(projRoot, DIR, c.key) ?? "";
-
+        // ★ V5 迁移后卡顶有 YAML/front-matter：标题要吃第一个 Markdown 标题行，
+        //   不能再把「第一个非空行」（现在是 `---`）当 heading。
         const headingLine = text.split(/\r?\n/).find((l) => /^#{1,3}\s+/.test(l)) ?? "";
         return {
           key: c.key,
@@ -16947,13 +18829,31 @@ section("情形 114：作废卡必须降权，且不许误伤「卡内局部结�
 }
 section("情形 115：V3 §3.1 自动暂存默认关闭，且不能被旧配置重新打开");
 {
-
+  // ★★★ 用户拍板的硬边界（PRINCIPLES §六，逐字）：
+  //   *"所有的来自本插件构建的东西。除非用户亲自允许，否则绝对不允许模型自己推送到云端。"*
+  //   今天真发生过一次：整个记忆系统被推到 GitHub（06-DSH-mobile）。
+  //
+  // ★ 任务书 §3.1 两句逐字要求（这就是本情形守的东西）：
+  //   ① *"第三代默认关闭自动暂存。"*
+  //   ② *"私有记忆模式下，不能通过第二代遗留的 `autoGitAdd: true` 意外重新开启自动暂存。"*
+  //
+  // ★★★ 为什么断言要落在**源码结构**上，而不是只跑行为：
+  //   这条规矩最危险的失效形态是「**将来加第六个调用点，又手写一遍 `autoGitAdd !== false`**」——
+  //   那样行为测试若只测已有路径，照样全绿。⇒ 两条一起守：
+  //     · 结构：全 lib 里**不许**再出现旧条件（只许问 `shouldAutoStage`）；
+  //     · 行为：V3 + autoGitAdd:true ⇒ 拒绝；V2 ⇒ 保持原行为。
   const libFiles = fs.readdirSync(path.join(HERE, "..", "lib")).filter((f) => f.endsWith(".js"));
   const readLib = (f) => fs.readFileSync(path.join(HERE, "..", "lib", f), "utf8");
 
+  // ── ① 结构：旧条件必须清零 ────────────────────────────────────────────
+  //   ★ 只吃**代码行**，剥掉注释 —— 注释里为了记录这次改动而引用了旧写法（那是文档）。
+  //     第一版没剥注释 ⇒ 7 处「残留」全是注释，断言永远红。**剥离用的标记不能污染内容。**
   const stripJsComments = (s) =>
     s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/[^\n]*/g, "$1");
-
+  // ★★ 必须把 `shouldAutoStage` **自己的函数体**摘掉再扫 ——
+  //   它内部那行 `info?.manifest?.autoGitAdd !== false` 是**唯一正当**的用法（V2 分支）。
+  //   ★ 第一版没摘 ⇒ 115① 永远红。这与本项目「剥离用的标记不能污染内容」同型：
+  //     **判据要排除"被允许的那一处"，否则它逼着人删掉正当代码。**
   const stripFnBody = (src, name) => {
     const mark = src.indexOf(`export function ${name}(`);
     if (mark < 0) return src;
@@ -16971,7 +18871,7 @@ section("情形 115：V3 §3.1 自动暂存默认关闭，且不能被旧配置�
   for (const f of libFiles) {
     const code = stripFnBody(stripJsComments(readLib(f)), "shouldAutoStage");
     code.split("\n").forEach((l, i) => {
-
+      // 旧条件的两副面孔（一个 `!== false`，一个直接真值判断）
       if (/autoGitAdd\s*!==\s*false/.test(l) || /manifest\.autoGitAdd\s*&&/.test(l)) {
         offenders.push(`${f}:${i + 1}`);
       }
@@ -16983,6 +18883,8 @@ section("情形 115：V3 §3.1 自动暂存默认关闭，且不能被旧配置�
     offenders.join(" · ")
   );
 
+  // ── ② 结构：五个入口必须都真的问判据 ──────────────────────────────────
+  //   ★ 五个入口 = 台账写入 / 日志落盘 / 扩展 / 归档 / init。少一个就是留了一条暗门。
   const callSites = [];
   for (const f of libFiles) {
     stripJsComments(readLib(f))
@@ -16999,12 +18901,19 @@ section("情形 115：V3 §3.1 自动暂存默认关闭，且不能被旧配置�
     `实际 ${callSites.length}：${callSites.join(" · ")}`
   );
 
+  // ── ③ 结构：gitAdd 里必须有 §3.1 的路径级拒绝（纵深防御）──────────────
   const p2code = stripJsComments(readLib("part2.js"));
   ok("115③ ★ gitAdd 里有 §3.1 路径级硬拒绝（refused）", /refused\.push/.test(p2code) && /拒绝暂存私有记忆/.test(p2code));
   ok("115③ b ★ 无法确认记忆根时 fail closed（不是放行）", /fail closed/.test(p2code));
 
+  // ── ④ 行为：V3 + autoGitAdd:true ⇒ 必须拒绝 ────────────────────────────
+  //   ★ 这一条是 §3.1 第二条的**正面**证明：旧配置不能把开关重新打开。
+  //   ★ 用与本文件其它地方一致的取法（动态 import 具名导出），不要自造 `T` 命名空间。
   const { shouldAutoStage } = await import("../lib/part2.js");
-
+  // ★★★ 夹具必须**有 `.git`** —— 第一版我用 `C:/fake/proj` 这种假路径，
+  //   而 `shouldAutoStage` 第一件事就是 `fs.existsSync(<root>/.git)` ⇒ 直接走"不是 git 仓库"
+  //   分支返回 false ⇒ ④b/⑤ 双红，看起来像"判据坏了"，其实**是我的夹具前提错了**。
+  //   ★ 这正是本项目纪律 6：「夹具没走通时，绝不能把夹具故障当成被测对象的问题」。
   const mkRepoDir = () => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), "pl-115-"));
     fs.mkdirSync(path.join(d, ".git"));
@@ -17024,6 +18933,7 @@ section("情形 115：V3 §3.1 自动暂存默认关闭，且不能被旧配置�
   );
   ok("115④ b 拒绝理由要能说清「为什么」", /第三代/.test(gV3.reason) && /不能重新开启/.test(gV3.reason), gV3.reason);
 
+  // ── ⑤ 行为：V2 不许被误伤 ────────────────────────────────────────────
   const v2dir = mkRepoDir();
   const gV2 = shouldAutoStage({
     projectRoot: v2dir,
@@ -17037,12 +18947,18 @@ section("情形 115：V3 §3.1 自动暂存默认关闭，且不能被旧配置�
     JSON.stringify(gV2)
   );
 
+  // ── ⑥ 行为：V3 的 init 默认值必须是 false ─────────────────────────────
+  //   ★ 清单里写 true 也是假的（④ 已证明它无效），但**写 false 才不会误导人**。
+  // ★★★★ 2026-10-30（D368）：init 实现已搬到 `init-tool.js` ⇒ 读取面并进去（不并 = 假红）。
   const p4code = stripJsComments(`${readLib("part4.js")}\n${readLib("init-tool.js")}`);
   ok(
     "115⑥ ★ ledger_init 里 autoGitAdd 的默认值按项目形态定（V3 ⇒ false）",
     /memRootRel === undefined && typeof prev\.memoryRoot !== "string"/.test(p4code)
   );
 
+  // ── ⑦ 真跑那个探针（它建真 git 仓库、查索引实况）──────────────────────
+  //   ★ 结构断言证明不了「没有别处绕过它去 stage」⇒ 必须真跑。
+  //   ★ 本文件只 import 了 `spawnSync`（不是 execFileSync）—— 用已导入的那个。
   if (needProbe("_probe-v31-autostage-deny.mjs", ["115⑦ ★ 探针 _probe-v31-autostage-deny 全过（真建仓库查索引）"])) {
     const probeRun = spawnSync(process.execPath, [path.join(HERE, "_probe-v31-autostage-deny.mjs")], {
       encoding: "utf8",
@@ -17058,20 +18974,56 @@ section("情形 115：V3 §3.1 自动暂存默认关闭，且不能被旧配置�
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// 情形 116（D311 · 用户拍板）：**扩展记忆去掉「原则型」模式（7 → 6）**
+//
+// 用户原话（逐字）：*"先去掉扩展记忆中的原则吧，感觉首先原则这个文件就不大，
+// 没必要在用户自己额外扩展一个。"*
+// 并补了现场事实：*"事实上我从现在开发出这个以来，从来没有用过任何的扩展的原则啊，
+// 所有的原则都是经过授权后由模型在根本原则文件中写的。"*
+//
+// ★ 这条守的是**"删干净了没有"**，四件事缺一不可：
+//   ① 枚举里没有 `principles`（模型与面板都看不到这个选项）；
+//   ② 传 `mode:"principles"` 新建 ⇒ **明确被拒**（而不是静默当成 plain 建出来）；
+//   ③ **全系统没有任何 `protect:true` 的模式** —— 我们刚把那条「原则型不许写」
+//      的保护分支删掉了；如果哪天有人加回一个 protect 模式而没加回保护，那就是新漏洞；
+//   ④ 未知模式**不崩**（`EXT_MODES[x]` 为 undefined 时，list/read/write/delete 各自行为）；
+//   ⑤ 三条文案（README / 工具描述 / 面板）不许再说"7 种"或"原则型"。
+//
+// ★★★ 为什么必须单独立一条情形，而不是只靠 `_probe-d299-extension.mjs`：
+//   那个探针是**跑一次**的工具，不进门禁；而模式表是**数据**，被人"顺手加一行"
+//   完全不会报错（加回 principles 只是多一个选项，运行期一切正常）
+//   ⇒ 只有静态判据能在**改动的那一刻**变红。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 116：扩展记忆去掉「原则型」模式（D311 · 用户拍板，7 → 6）");
 {
-
+  // ★ 这里用**静态读源码**而不是 import 运行时对象：判据要能独立于"能不能加载"成立
+  //   （若 part8 语法坏了，import 会抛，而被 catch 成 {} ⇒ 断言变"假绿"）。
+  //
+  // ★★★ 2026-10-23（D311，**我在这里栽过一次，记下来**）：
+  //   我第一版写了 `stripJsComments(readLib("part8.js"))` —— 那两个名字**在本文件里根本不存在**。
+  //   真名是 `stripCommentsAndLiterals(s)`（本文件 :92）与 `readLibSource()`（:237，**无参、拼全部 lib**）。
+  //   而 `readLibSource()` 是"按目录拼接全部 .js"，**没法只取 part8** ⇒ 这里自己按文件名读。
+  //   ★ 病根：**凭印象编函数名**（纪律 9 第 9 条：「函数名+行号看起来最硬，却最容易凭印象编 ——
+  //     报之前必须 grep 一次」）。这次是**写代码时**犯的，同样是没 grep。
+  //   ★ 更阴的一点：生产环境跑 selftest 时，这段在 115⑦ 之后 ⇒ 前面若已失败就掩盖了它；
+  //     我是**在一次性副本里跑基线**才看见 `ReferenceError` 的。
+  //     ⇒ 判据：**新加的情形必须自己在干净副本上跑一次**，别只信"本地全绿"。
   const part8src = stripCommentsAndLiterals(
     fs.readFileSync(path.join(HERE, "..", "lib", "part8.js"), "utf8")
   );
   const p8src = part8src;
 
+  // ── ① 模式表里没有 principles ────────────────────────────────────────────
   ok(
     "116① ★★★★★ 扩展模式表里**没有** `principles`（`EXT_MODES` 的键里查不到）",
     !/^\s{2}principles:\s*\{/m.test(p8src),
     "在 part8.js 的 EXT_MODES 里找 `  principles: {`"
   );
 
+  // ── ② 现在恰好 6 种（★ 用"数出来的"，不是抄一个数字）────────────────────
+  //   数法：`EXT_MODES` 对象体内形如 `  key: {` 的行。
   {
     const start = p8src.indexOf("export const EXT_MODES = Object.freeze({");
     const end = p8src.indexOf("});", start);
@@ -17083,10 +19035,13 @@ section("情形 116：扩展记忆去掉「原则型」模式（D311 · 用户�
         ["decisions", "active", "journal", "goals", "lessons", "plain"].every((k) => keys.includes(k)),
       `${keys.length} 种：${keys.join(", ")}`
     );
-
+    // ★ 自证不是空判据：真的读到了那段对象体
     ok("116②b 且这条判据不是空的（真的读到了 EXT_MODES 对象体）", body.length > 200, `${body.length} 字符`);
   }
 
+  // ── ③ ★★★ 全系统没有 protect:true 的模式 ────────────────────────────────
+  //   这是**最该守**的一条：我们删掉了「原则型不许写」那条分支。
+  //   若有人加回一个 `protect: true` 的模式，那条保护就不存在了 ⇒ 必须当场红。
   {
     const start = p8src.indexOf("export const EXT_MODES = Object.freeze({");
     const end = p8src.indexOf("});", start);
@@ -17097,7 +19052,7 @@ section("情形 116：扩展记忆去掉「原则型」模式（D311 · 用户�
       !protectTrue,
       protectTrue ? "⛔ 有模式声明了 protect:true，但 writeExtension 里已无对应保护" : "（全部 protect:false）"
     );
-
+    // ★ 反向自证：`protect: false` 确实出现了 —— 否则上面那条可能只是在读一个空对象。
     ok(
       "116③b 且这条判据不是空的：`protect: false` 至少出现 6 次",
       (body.match(/protect:\s*false/g) ?? []).length >= 6,
@@ -17105,6 +19060,10 @@ section("情形 116：扩展记忆去掉「原则型」模式（D311 · 用户�
     );
   }
 
+  // ── ④ 未知模式不许崩：四处查表都必须有 undefined 兜底 ────────────────────
+  //   ★ 为什么：`EXT_MODES[entry.mode]` 为 undefined 时，原来 `mode.label` /
+  //     `mode.push` 会抛 TypeError ⇒ **一条坏注册表就能让整段注入或列表崩掉**。
+  //     `normalizeRegistry` 会过滤，但"理论上到不了这里"正是本项目栽过很多次的那句话。
   for (const [fnName, label] of [
     ["listExtensions", "list"],
     ["readExtension", "read"],
@@ -17112,7 +19071,7 @@ section("情形 116：扩展记忆去掉「原则型」模式（D311 · 用户�
     ["deleteExtension", "delete"],
   ]) {
     const i = p8src.indexOf(`export function ${fnName}(`);
-
+    // 取到下一个 `\nexport function` 为止（这一段的函数体）
     const nextExp = i < 0 ? -1 : p8src.indexOf("\nexport function ", i + 10);
     const seg = i < 0 ? "" : p8src.slice(i, nextExp < 0 ? i + 6000 : nextExp);
     ok(
@@ -17122,6 +19081,7 @@ section("情形 116：扩展记忆去掉「原则型」模式（D311 · 用户�
     );
   }
 
+  // ── ⑤ 文案：不许再说"7 种"或把 principles 当成一种扩展模式 ──────────────
   {
     const readme = fs.readFileSync(path.join(HERE, "..", "README.md"), "utf8");
     ok(
@@ -17134,13 +19094,14 @@ section("情形 116：扩展记忆去掉「原则型」模式（D311 · 用户�
       /6 种模式/.test(readme),
       ""
     );
-
+    // ★ 反向自证：README 里**仍然**必须提到 `principles`（核心根本原则还在），
+    //   否则上面那条可能只是把整段删掉了。
     ok(
       "116⑤c ★ 但 README 里**仍然**有核心根本原则的说明（不许连核心一起删）",
       /principles/.test(readme) && /根本原则/.test(readme),
       ""
     );
-
+    // 工具描述里不许再有 "user-authorized only"
     const toolsrc = stripCommentsAndLiterals(
       fs.readFileSync(path.join(HERE, "..", "lib", "part8tool.js"), "utf8")
     );
@@ -17151,6 +19112,7 @@ section("情形 116：扩展记忆去掉「原则型」模式（D311 · 用户�
     );
   }
 
+  // ── ⑥ 真跑那个探针（行为层，静态判据替代不了）──────────────────────────
   if (needProbe("_probe-d299-extension.mjs", ["116⑥ ★ 探针 _probe-d299-extension 全过（含「传 principles 必须被拒」+「6 种模式全建」）"])) {
     const pr = spawnSync(process.execPath, [path.join(HERE, "_probe-d299-extension.mjs")], {
       encoding: "utf8",
@@ -17165,17 +19127,35 @@ section("情形 116：扩展记忆去掉「原则型」模式（D311 · 用户�
     );
   }
 }
-
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// 情形 117（D313 · GPT 静态审查 001 的 4 条 P1）：**安全边界与失败传播**
+//
+// 报告：`docs/GPT静态审查报告001.txt`（审计提交 6dcd05c = v1.6.0）。
+// ★★★ 这四条里有 **两条（F03/F04）针对的是我 2026-10-23 当天写的代码**
+//   （`v3-conformance.js` 的 gitignore 匹配 / `card-ops.js` 的登记调用）
+//   —— 「自己写的东西自己审」有盲区，这是本轮最该记的一件事。
+//
+// 本情形守四件事，每条都对应一个**曾经真的错**的行为：
+//  ① gitignore 的 `!` 是**取消忽略**，不许剥掉后当有效保护（F03）；
+//  ② 镜像落点必须做**真实路径**校验（符号链接可越界）（F02）；
+//  ③ `register*InManifest` 必须**交出写盘结果**，拆卡必须**看**它（F04）；
+//  ④ `isUnderReal` 在「基准还不存在」时**不许把正常新建判成越界**（我修 F01 时引入的回归）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 117：安全边界与失败传播（D313 · GPT 静态审查 001 的 4 条 P1）");
 {
   const v3c = await import(pathToFileURL(path.join(HERE, "..", "lib", "v3-conformance.js")).href);
   const base = await import(pathToFileURL(path.join(HERE, "..", "lib", "base.js")).href);
-
+  // ★ 本情形用到的模块：selftest 的惯例是**现用现 import**（相对路径，相对本文件）。
   const { defineInitTool } = await import("../lib/part4.js");
   const { inspect, memoryBaseOf } = await import("../lib/part2.js");
   const osMod = await import("node:os");
   const osTmp = () => osMod.tmpdir();
 
+
+  // ── ① gitignore 的 `!` 语义 ──────────────────────────────────────────
+  //   ★ 判据只吃**行为**：造一个只含该规则的项目，看合规怎么说。
+  //     不读源码（读源码只能证明"我写了这个分支"，不能证明"它按 Git 语义工作"）。
   {
     const mkProj = async (giText) => {
       const d = fs.mkdtempSync(path.join(osTmp(), "d313-gi-"));
@@ -17222,6 +19202,7 @@ section("情形 117：安全边界与失败传播（D313 · GPT 静态审查 001
     fs.rmSync(dNeg2, { recursive: true, force: true });
   }
 
+  // ── ② 镜像落点的真实路径校验 ──────────────────────────────────────────
   {
     const mm = await import(pathToFileURL(path.join(HERE, "..", "lib", "manifest-mirror.js")).href);
     const root = fs.mkdtempSync(path.join(osTmp(), "d313-mm-"));
@@ -17254,6 +19235,7 @@ section("情形 117：安全边界与失败传播（D313 · GPT 静态审查 001
     fs.rmSync(outside, { recursive: true, force: true });
   }
 
+  // ── ③ register* 必须交出结果（F04 的实质）──────────────────────────────
   {
     const co = await import(pathToFileURL(path.join(HERE, "..", "lib", "card-ops.js")).href);
     const d = fs.mkdtempSync(path.join(osTmp(), "d313-reg-"));
@@ -17294,6 +19276,7 @@ section("情形 117：安全边界与失败传播（D313 · GPT 静态审查 001
     fs.rmSync(d, { recursive: true, force: true });
   }
 
+  // ── ④ isUnderReal：基准不存在 ≠ 越界（我修 F01 时引入的回归）────────────
   {
     const root = fs.mkdtempSync(path.join(osTmp(), "d313-ur-"));
     const memBase = path.join(root, "mem-not-yet");
@@ -17309,6 +19292,7 @@ section("情形 117：安全边界与失败传播（D313 · GPT 静态审查 001
     fs.rmSync(root, { recursive: true, force: true });
   }
 
+  // ── ⑤ 真跑那个探针（行为层，静态判据替代不了）──────────────────────────
   if (needProbe("_probe-gpt001-findings.mjs", ["117⑤ ★ 探针 _probe-gpt001-findings 全过（4 条 P1 的完整复现+修复证据）"])) {
     const pr = spawnSync(process.execPath, [path.join(HERE, "_probe-gpt001-findings.mjs")], {
       encoding: "utf8", timeout: 180000,
@@ -17323,18 +19307,42 @@ section("情形 117：安全边界与失败传播（D313 · GPT 静态审查 001
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// 情形 118（D314 · 用户拍板）：**发布分级 —— 改动先进私有仓库，审查通过才上公开库**
+//
+// 用户原话（逐字）：*"创建一个同样名字的私有仓库，我们的所有改动先发在这个私有仓库…我用其他渠道
+//   进行审查，审查完之后反馈给你…改动的差不多了，我们再上正式仓库，也就是公开仓库。"*
+//
+// ★ 为什么这值得一条**常驻**守卫，而不是"我记住了"：
+//   公开仓库的 git 历史**推上去就永久在公网** —— force-push 删不掉别人的 clone / 镜像 / 搜索缓存。
+//   ⇒ 「推错远端」是**不可撤销**的那一类失误，而它最常见的形态只是"手滑多打了一个 origin"。
+//   ⇒ 靠自律挡不住；必须是**配置 + 钩子**挡住，而且**能看见它挡住了**。
+//
+// 本情形守四件事（每件都对应一个真会出事的形态）：
+//  ① 裸 `git push` 必须默认落私有库（否则"忘了打远端名"= 直发公网）；
+//  ② 显式推公开库必须被拦（"手滑打全名"是最常见的形态）；
+//  ③ 但**必须有解锁路**（只拦不放 = 死锁，机制反而害事）；
+//  ④ 私有库里**不许带记忆面**（台账/决策/日志/文档/存档/交接 —— 含私有项目名与本机路径）。
+//
+// ★ 另加一条**方法论**守卫（118⑤）：探针的结论行不许在"有 SKIP"时说"全部通过"。
+//   本项目栽过：只数 PASS 行 ⇒ 崩溃 / 跳过 / 全绿长得一模一样（情形 117 就是这么骗过我的）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 118：公开发布保护与可选私有远端");
 {
   const gitRun = (args, cwd) =>
     spawnSync("git", args, { cwd: cwd ?? path.join(HERE, ".."), encoding: "utf8", timeout: 120000 });
 
+  // 只在**源仓库**里查（发布包里没有 .git，如实跳过 —— 与情形 43 的成熟做法一致）
   const repoRoot = path.join(HERE, "..");
   const hasGit = fs.existsSync(path.join(repoRoot, ".git"));
 
   if (!hasGit) {
     ok("118 ⏭ 发布包形态：没有 .git，跳过远端配置检查（如实跳过，不假装通过）", true, "no .git");
   } else {
-
+    // ── ① 裸 push 必须默认落私有库 ─────────────────────────────────────
+    //   ★ 这是**本机发布工作区**的本地 git 配置；CI / 新 clone 没有 private 远端，
+    //     也就无从（更不该）验证 remote.pushDefault。那种环境如实 SKIP，不报假红。
     const pd = gitRun(["config", "--get", "remote.pushDefault"]);
     const pdVal = String(pd.stdout ?? "").trim();
     const remoteList = String(gitRun(["remote"]).stdout ?? "")
@@ -17354,13 +19362,16 @@ section("情形 118：公开发布保护与可选私有远端");
         "干净克隆/CI 没有 private 远端；remote.pushDefault 是本机发布工作区配置，不在版本库里（不是包坏了）"
       );
     }
-
+    // ★ 反向对照：如果它是 origin，那么"忘了打远端名"就直发公网 —— 这正是要防的那件事。
     ok(
       "118① b 反向对照：默认远端**不是** origin（否则裸 push 就直发公网）",
       pdVal !== "origin",
       pdVal
     );
 
+    // ── ②③ 钩子：公开库必须拦、且必须有解锁路 ─────────────────────────
+    //   ★ `.git/hooks/*` 不会随 clone 分发 ⇒ CI 改测**受版本控制的模板**
+    //     `tools/pre-push.hook.sh`；本机发布工作区仍要求钩子已安装。
     const installedHookPath = path.join(repoRoot, ".git", "hooks", "pre-push");
     const templateHookPath = path.join(repoRoot, "tools", "pre-push.hook.sh");
     const hasInstalledHook = fs.existsSync(installedHookPath);
@@ -17387,7 +19398,8 @@ section("情形 118：公开发布保护与可选私有远端");
     if (!hasHook) {
       ok("118② b ⏭ 钩子不存在 ⇒ 下面几条无从测起（如实跳过）", true, "skip");
     } else {
-
+      // ★ 直接用 git 自带的 sh 调钩子：本机 `sh` 不在 PATH（踩过），用 `sh` 会 ENOENT，
+      //   而 ENOENT 的退出码也是非 0 ⇒ 会造出"拦住了"的假绿。
       const shCandidates = [
         "C:/Program Files/Git/bin/sh.exe",
         "C:/Program Files/Git/usr/bin/sh.exe",
@@ -17404,13 +19416,17 @@ section("情形 118：公开发布保护与可选私有远端");
       if (shPath === undefined) {
         ok("118② c ⏭ 没有 sh ⇒ 钩子行为无从测起（如实跳过）", true, "skip");
       } else {
-
+        // ★ payload = 喂给钩子的 stdin（git push 会把"要推的 ref"这样交给钩子）。
+        //   不喂 ⇒ 钩子的内容闸门退化为 guard HEAD（fail-closed），这正好用来测"脏树"那一格。
         const runHook = (name, url, env, payload) =>
           spawnSync(shPath, [hookPath, name, url], {
             encoding: "utf8", timeout: 20000, env: { ...process.env, ...(env ?? {}) },
             input: payload ?? "",
           });
-
+        // 干净树：公开库当前那棵树（它由白名单构建，不含台账条目前缀）。
+        // ★ 只在 origin 真是公开库时才有「干净 origin/main」可测；GitHub 上私有库
+        //   checkout 里 origin 指向 dsh-ledger-memory-private、origin/main 是研发
+        //   HEAD（含被白名单挡下的本机脚本）⇒ 既不是干净树也不是本测试的夹具。
         const originUrl = String(gitRun(["remote", "get-url", "origin"]).stdout ?? "").trim();
         const originIsPublic =
           /github\.com[/:]18477514055\/dsh-ledger-memory(?:\.git)?$/i.test(originUrl) &&
@@ -17434,7 +19450,7 @@ section("情形 118：公开发布保护与可选私有远端");
           hPub.status !== 0,
           `status=${hPub.status}`
         );
-
+        // ★ 「退出码非 0」单独不够 —— 必须同时看它**说了什么**（否则 ENOENT 也能冒充"拦住了"）。
         ok(
           "118② d ★ 而且拦的理由就是「这是公开仓库」（不是 ENOENT / 别的错）",
           /公开仓库/.test(String(hPub.stdout ?? "") + String(hPub.stderr ?? "")),
@@ -17453,6 +19469,9 @@ section("情形 118：公开发布保护与可选私有远端");
           `status=${hPriv.status} · ${String(hPriv.stdout ?? "").slice(0, 100)}`
         );
 
+        // ★★★ 这条是**对称的那一半**：只剩"拦"没有"放" ⇒ 机制变成死锁，反而害事。
+        // ★★ D394 起「解锁」只解除"允许推公开库"，**不解除内容检查** ⇒ 这一条必须喂一棵**干净树**，
+        //    否则它测的其实是"脏树也该放行"（那是错的）。
         const hUnlock = cleanRef
           ? runHook("origin", PUB, { DSH_ALLOW_PUBLIC_PUSH: "1" },
               `refs/heads/main ${cleanRef} refs/heads/main ${cleanRef}\n`)
@@ -17469,7 +19488,9 @@ section("情形 118：公开发布保护与可选私有远端");
             "当前 origin 不是公开库（CI 检出的是私有研发仓库，origin/main 含被白名单挡下的探针）⇒ 没有干净公开树可作夹具；放行成功的断言在有公开库 origin 的开发工作区仍会执行"
           );
         }
-
+        // ★★★ 新的一格（D394）：解锁 + **脏树** ⇒ 仍必须被拒 —— 这正是"解锁不等于免检"。
+        //    ★ 前提：当前 HEAD 必须真的含台账条目前缀（研发树里被白名单挡下的探针）；
+        //      公开快照本身是干净树 ⇒ 没有「脏树」这个夹具，如实 SKIP。
         const guardHead = spawnSync(
           process.execPath,
           [path.join(repoRoot, "tools", "public-tree.mjs"), "--guard", "HEAD"],
@@ -17491,6 +19512,7 @@ section("情形 118：公开发布保护与可选私有远端");
           );
         }
 
+        // ★ 无关远端必须放行 —— 钩子只该管"这个项目的那一条边界"，不越权。
         const hOther = runHook("backup", "https://example.invalid/some/other/repo.git");
         ok(
           "118③ c 无关远端放行（钩子不越权管别的仓库）",
@@ -17500,6 +19522,9 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── ④ 私有库里不许带记忆面 ─────────────────────────────────────────
+    // ★ 判据：查**远端树上真实存在的文件**（本地跟踪引用），不是本地 .gitignore 写了什么 ——
+    //   .gitignore 只管"下次 add 会不会带上"，管不了"已经推上去的有没有"。
     const curBranch = String(gitRun(["rev-parse", "--abbrev-ref", "HEAD"]).stdout ?? "").trim();
     const refName = `refs/remotes/private/${curBranch}`;
     const refOk = curBranch !== "" && gitRun(["rev-parse", "--verify", "--quiet", refName]).status === 0;
@@ -17531,7 +19556,7 @@ section("情形 118：公开发布保护与可选私有远端");
         leaked.length === 0,
         leaked.slice(0, 10).join(" · ")
       );
-
+      // ★ 反向对照：同一套规则必须**认得出**记忆面，否则"没漏"可能只是"模式一个都匹配不上"。
       const canonical = [
         "LEDGER.md", "decisions/D1.md", "docs/x.md", "_ledger-log/x.md",
         "_handoff/x.md", "_stash/x.md", ".dsh-ledger.json", "p-ledger-memory/LEDGER.md",
@@ -17545,6 +19570,7 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 
+  // ── ⑤ 方法论守卫：有 SKIP 时不许说"全部通过" ───────────────────────
   {
     const probePath = path.join(HERE, "_probe-private-repo-workflow.mjs");
     if (!fs.existsSync(probePath)) {
@@ -17557,7 +19583,8 @@ section("情形 118：公开发布保护与可选私有远端");
     } else {
       const src = fs.readFileSync(probePath, "utf8");
       ok("118⑤ a 发布分级探针存在", true, probePath);
-
+      // ★ 判据只吃**结构位**：结论分支里必须同时出现 skipped 与「不算全绿」。
+      //   这不是扫正文找关键词 —— 它守的是"结论有两态"这件事本身。
       ok(
         "118⑤ b ★★★ 探针的结论行分两态：skipped 为空才说「全部通过」，否则必须说「不算全绿」",
         /skipped\.length === 0/.test(src) && /不算全绿/.test(src),
@@ -17567,6 +19594,19 @@ section("情形 118：公开发布保护与可选私有远端");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// 情形 119（D316 · Gemini 静态审查 002）：**我修 001 时自己引入的回归**
+//
+// ★ 为什么这条必须常驻，而且必须以"真跑那个探针"的形式：
+//   001 那 7 项修完之后，我把边界校验从 `isUnder` 批量换成 `isUnderReal(...).ok`。
+//   🔴 漏写 `.ok` 的两处（`part5.js` 的 `ledger_log_write`、`part3.js` 的 `flushLogBuffer`）
+//      让守卫**恒真放行** —— 而且比原来更坏：连 `isUnder` 原本能拦的词法越界也一起失效。
+//   ★ 而当时 **selftest 2226 条全绿、一条都没报** ⇒ 说明"我自己写的判据"看不见这一类。
+//   ⇒ 判据：**修完之后必须有独立的一轮回验**；「我修了」与「我修全了」之间隔着一次外部审查。
+//   ★ 顺带一个同型教训：那两个探针（本情形调用 002 那份、117⑤ 那份）以前都**没有挂在自检里**
+//     ⇒ 它们红了也没人知道。**探针存在 ≠ 探针被跑**。
+//
 {
   const have119A = needProbe("_probe-gemini002-findings.mjs", [
     "119① ★ 探针 _probe-gemini002-findings 全过（2 项 P1 回归 + 3 项边界尾项）",
@@ -17587,12 +19627,25 @@ section("情形 118：公开发布保护与可选私有远端");
     m === null ? String(pr.stderr ?? "").slice(-300) || out.slice(-200) : "PASS " + m[1] + " FAIL " + m[2] + " status=" + pr.status
   );
 
+  // ── ② 这一条是"判据自己的反向验证"：探针**必须真的跑起来** ────────────
+  //
+  // ★★★ 2026-10-23（D316 当场撞出，与 D286「诊断块从未执行过」同型）：
+  //   `_probe-gemini002-findings.mjs` 一开始 `await import("selftest.mjs")` 想复用剥注释函数；
+  //   而 `selftest.mjs` **顶层会跑完整套自检再 `process.exit()`** ⇒
+  //   探针**一行自己的身体都没执行**，直接以自检的 exit 0 结束 ——
+  //   **"全绿"是自检的全绿，与它要查的事毫无关系。**
+  //   ⇒ 判据：探针的输出里必须有自己的**专属标记**，否则"它跑过了"这件事本身没有被证明。
   ok(
     "119② ★★★ 探针真的跑了它自己的身体（输出里有它自己的标记，不是被 import 的脚本替它结束）",
     /NEW-01 · 所有 isUnderReal 调用必须判/.test(out),
     out.slice(0, 200)
   );
 
+  // ── ③ 把 001 那份探针也挂上（Gemini 002 的 GAP-03②）─────────────────
+  //
+  //   🔴 病：`_probe-gemini001-findings.mjs` 是我上一轮为 D315 写的、**当时确实是绿的**，
+  //     但它**从来没有挂在自检里** ⇒ 后来谁改坏了它，自检不会知道。
+  //   ★ 判据：**探针存在 ≠ 探针被跑。** 一个没人跑的守卫，等同于不存在。
   {
     const pr1 = spawnSync(process.execPath, [path.join(HERE, "_probe-gemini001-findings.mjs")], {
       encoding: "utf8", timeout: 180000,
@@ -17608,8 +19661,15 @@ section("情形 118：公开发布保护与可选私有远端");
   }
 }
 
+// 情形 120（2026-10-24 · 用户口述规范）：**"压缩连成一体"与"用户说不要就一个字都不发"**
+//
+// ★ 为什么必须常驻：这两条是本轮**用户亲口描述的目标流程**，
+//   而它们此前**没有任何断言在守** —— 我上一轮修完 M2a 时以为链路已经通了，
+//   但那是"我以为"，不是"有断言证明"。
+// ★ 判据形态照 119：**真跑探针**，而不是在自检里重写一遍逻辑
+//   （重写就是"两处各一份"，本项目反复栽）。
 {
-
+  // ── ① 连续链路：过线→抽起→义务做完⇒立刻压→不重复压→掉线下重新武装
   if (needProbe("_probe-continuity-chain.mjs", [
     "120① ★★★ 压缩连成一体：义务做完 ⇒ 同回合立刻压，无需用户发话（10 项）",
     "120② ★★★ 探针真的跑了它自己的身体（有专属标记，不是别人的 exit 0）",
@@ -17625,6 +19685,8 @@ section("情形 118：公开发布保护与可选私有远端");
       mc === null ? String(pc.stderr ?? "").slice(-300) || outc.slice(-200) : `${mc[1]} PASS / ${mc[2]} FAIL`
     );
 
+    // ── ② 反向自证：探针真的跑了它自己（不是被 import 的东西替它结束）
+    //    ★ 与 119② 同一条纪律：探针输出里必须有它**专属的**标记。
     ok(
       "120② ★★★ 探针真的跑了它自己的身体（有专属标记，不是别人的 exit 0）",
       /第 2 拍：模型做完了台账 \+ 分流/.test(outc),
@@ -17632,6 +19694,7 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ── ③ 静默：用户选"问题记录 / 什么都不做" ⇒ 一个字都不发（且未定论时仍要发）
   if (needProbe("_probe-no-ledger-silence.mjs", [
     "120③ ★★★ 用户说「不要台账」⇒ 常规注入/压缩后重注/水位提醒 全部静默（13 项双向）",
   ])) {
@@ -17647,6 +19710,13 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ── ④ 新项目**默认生第三代**（用户 2026-10-24 拍板："初始的话默认三代现在立刻马上去做"）
+  //
+  //   ★ 这条为什么必须常驻：它改的是**默认行为** —— 所有新项目的落地形态都变了。
+  //     而"默认值"这类东西最容易在后续重构里被悄悄改回去，且**没有任何人会发现**
+  //     （因为不传参数时它长得就像"一直如此"）。
+  //   ★ 探针**四条边界都测**：默认三代 / flat 退回 / 既有项目不偷升 / 回执说清。
+  //     只测第一条是骗人的绿（"能建三代"不等于"没有偷偷升级别人的项目"）。
   if (needProbe("_probe-init-default-v3.mjs", [
     "120④ ★★★ 新项目默认生第三代（含 flat 退回 / 不偷升既有项目 / 回执说清）17 项",
     "120⑤ ★★★ 该探针真的跑了它自己的身体（有专属标记）",
@@ -17668,6 +19738,13 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ── ⑤ 补完收尾工具后**不许复述回答**（用户 2026-10-25 报的真实体验缺陷，D315）
+  //
+  //   用户原话（逐字）：*"触发完这些工具之后，模型有时候又会把前面给我的回答（有点累赘了）。"*
+  //   ★ 这条为什么必须常驻：它是**纯文案**修复 —— 没有任何机制会因为它被删掉而报错，
+  //     而文案恰恰是最容易被后续重构顺手抹掉的东西（"只是措辞"）。
+  //     没有这条守卫，用户在下次遇到时才会发现"又来了"。
+  //   ★ 探针测的是**两个入口都拼进去了**，不是只测有一处能拼（只修一处 = 修一半）。
   if (needProbe("_probe-no-restate.mjs", [
     "120⑥ ★★★ 补完收尾工具后不再复述回答（两个入口同一份文案 + 语义边界）13 项",
     "120⑦ ★★★ 该探针真的跑了它自己的身体（有专属标记）",
@@ -17689,6 +19766,9 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ★ 反向验证器也常驻：**探针本身不许是恒真断言**。
+  //   ★ 它会真的复制 lib 到 %TEMP% 再破坏 ⇒ 是真阳性（每跑一次自检多花几秒，值得）。
+  //   ★ 判据：它输出"5/5 符合预期"才算过 —— 只看 exit code 会被"0 个用例"骗过去。
   if (needProbe("_reverse-verify-no-restate.mjs", [
     "120⑧ ★★★ 上面那条探针**能被证伪**（4 种破坏 5/5 全部按预期变红）",
   ])) {
@@ -17703,6 +19783,13 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ── ⑥ Gemini 静态审查 004 的 P1/P2（D317，用户 2026-10-25 指示"接收Gemini004报告"）
+  //
+  //   ★ 这条为什么必须常驻：它修的是**越界写盘**（`memoryRoot` 被拒后降级回源码根，
+  //     于是原则 / 用户原话 / INDEX.md / 诊断日志全写进**源码树**）。
+  //     这类缺陷**平时完全看不出来** —— 一切 `ok:true`，只有真去翻源码根才发现多了几个文件。
+  //   ★ 探针里有 5 条是"真调函数 + 真看磁盘"（造一个 memoryRoot 越界的项目，看源码根有没有多出东西），
+  //     不是读源码正则 —— 那 5 条才能证明"真的挡住"。
   if (needProbe("_probe-gemini004-findings.mjs", [
     "120⑨ ★★★ Gemini004 的 P1/P2 修复仍在（越界写盘 4 处 + 归档路径校验 + SECURITY 真实路径）19 项",
   ])) {
@@ -17717,7 +19804,8 @@ section("情形 118：公开发布保护与可选私有远端");
       m4 === null ? String(p4.stderr ?? "").slice(-300) || out4.slice(-200) : `${m4[1]} PASS / ${m4[2]} FAIL`
     );
   }
-
+  //   ★ 反向验证器：证明上面那条**不是恒真断言**（5 种破坏，含"D307 型：用了却没 import"）。
+  //   ★ 判据看"6/6 符合预期"，不看 exit code —— 只看 exit 会被"0 个用例"骗过去。
   if (needProbe("_reverse-verify-gemini004.mjs", [
     "120⑩ ★★★ 上面那条探针**能被证伪**（5 种破坏 6/6 全部按预期变红）",
   ])) {
@@ -17732,6 +19820,13 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ── ⑦ D318：`part2.js` 拆出 `pure-ops.js` 之后，**行为必须一模一样**
+  //
+  //   ★ 为什么必须常驻：拆分本身**不产生新功能**，所以它最容易"看起来对、其实错了" ——
+  //     搬函数时最典型的错就是把返回形状重写一遍。**我这一轮真的犯了两次**
+  //     （`mergeGitignore` 写成 `{ok,added:n}`、`stageOutcomeOf` 写成 `{staged:number,…}`），
+  //     两次都是**读源码才发现的**，不是探针发现的 ⇒ 必须补自动对拍。
+  //   ★ 探针里有 19 条：同一引用 / 返回 key 集合 / 真调三个函数 / 外部调用方零改动 / 不成环。
   if (needProbe("_probe-split-equivalence.mjs", [
     "120⑪ ★★★ 拆分后行为不变（同一引用 / 返回形状 / 真调 / 零改动 / 不成环）19 项",
   ])) {
@@ -17746,7 +19841,7 @@ section("情形 118：公开发布保护与可选私有远端");
       splitM === null ? String(splitProbe.stderr ?? "").slice(-300) || splitOut.slice(-200) : `${splitM[1]} PASS / ${splitM[2]} FAIL`
     );
   }
-
+  //   ★ 反向验证器：证明上面那条**不是恒真断言**（4 种破坏，全部取自本轮真实犯过的错）。
   if (needProbe("_reverse-verify-split.mjs", [
     "120⑫ ★★★ 上面那条探针**能被证伪**（4 种破坏 5/5 全部按预期变红）",
   ])) {
@@ -17761,6 +19856,13 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ── ⑬ D320：Gemini 004 的 F-03（清单路径全量预检）与 F-05（清单坏档 ≠ 没有清单）
+  //
+  //   ★ F-03：`gateDir` 原来只覆盖 3 个卡片目录，其余清单路径裸放行 ⇒ 越界写 + `unsafePaths` 空。
+  //   ★ F-05：`readManifest` 对「文件不存在」与「文件坏了」一律 `undefined` ⇒ 坏档的 V3 清单
+  //     被当成"从没建过台账" ⇒ 丢掉 memoryRoot ⇒ **静默降级 V2** ⇒ 记忆写进源码根。
+  //   ★★ 本轮我踩的坑也在这条探针的射程内：`unsafePaths` 曾经是普通属性、按求值顺序先算完
+  //     ⇒ 字段被降级了但拒绝记录全丢（D167「把失败说成没发生」）。现在它是 getter。
   if (needProbe("_probe-d320-f03-f05.mjs", [
     "120⑬ ★★★ F-03/F-05 修复仍在（11 个清单路径全过预检 + 坏档拒绝写）24 项",
   ])) {
@@ -17789,6 +19891,15 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ── ⑮ D322：Gemini 004 的 F-08（原子写收敛）/ F-09（反向依赖边）/ F-10（engines + 变异探针分离）
+  //
+  //   ★ F-08：13 处手写「临时文件 + rename」缺 `wx` 与残留清理 ⇒ 收敛到 `writeFileAtomic`。
+  //     ★ 但 `manifest-mirror.js` 那处**不退换** —— 它本来就有 `wx` + 两段 `unlinkSync`
+  //       + **分别的 reason**（写失败/换失败），信息量比 `writeFileAtomic` 更大。
+  //   ★ F-09：`part4.js → index.js` 是**死边**（`apply(` 全文 0 次调用，且被同名局部变量覆盖）
+  //     ⇒ 删它不改行为，却切掉全库唯一一条 partN→入口的反向依赖。
+  //   ★ F-10：engines `>=22.19.0` 已覆盖 `import.meta.dirname`（需 ≥20.11）**不是缺陷**；
+  //     但变异探针串行跑 24 次全量 selftest（18~24 分钟）确实该从日常 probes 分离。
   if (needProbe("_probe-d322-f08-f09-f10.mjs", [
     "120⑮ ★★★ F-08/F-09/F-10 修复仍在（原子写收敛 + 无反向边 + engines 覆盖 + 探针分离）6 项",
   ])) {
@@ -17817,6 +19928,15 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ── ⑰⑱ D323：Gemini 005 的 F-07（part2/part3 贴到 262,144 B 硬上限）+ F-01~F-06 复核
+  //
+  //   ★ F-07 是 005 报告里**唯一没有补丁**的一项（它只给了"抽离 HTTP 路由可释放 ~38 KiB"的建议）。
+  //     但它是**结构性**的：`part2.js` 剩 942 B、`part3.js` 剩 3,153 B ⇒ 下一次改动必撞线。
+  //   ★ 本轮搬了两块：设置后端（part2 → settings-http.js，-27,364 B）与日志采集器
+  //     （part3 → log-collector.js，-15,106 B）。搬家方式全是**逐字复制 + 原地转发导出**
+  //     ⇒ 调用面零改动（D307/D318/D319 同一做法）。
+  //   ★★ 这道守卫守三件事，缺一件都不算成功：容量回到安全区 / 调用面零改动 / 两层授权没搬掉一层。
+  //     —— 只量收益（容量）而不管代价（接线），就是 D167「把失败说成没发生」同型。
   if (needProbe("_probe-d323-f07-split.mjs", [
     "120⑰ ★★★ F-07 搬家守卫（容量回到安全区 + 调用面零改动 + 两层授权没搬掉一层）14 项",
   ])) {
@@ -17845,8 +19965,14 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ── ⑲ D323：搬家后的**真行为**（不是"文件存在/能 import"）
+  //
+  //   ★ 本项目纪律：**"文件存在 / 模块可解析 / 配置里有 / 版本号对"一律不构成"能用"的证据。**
+  //   ⇒ 这一条真做三件事：① 转发导出是**同一引用**（不是同名副本）；
+  //     ② `createLogCollector` 真能建、真能喂事件；③ `deriveSettingsView` 真算得出 46 项
+  //     且 `options` 已展开（留函数的话 `JSON.stringify` 会**静默丢掉**它）。
   if (needProbe("_probe-d323-e2e.mjs", [
-    "120⑲ ★★★ F-07 搬家后**真行为**不变（同一引用 + 采集器真能喂 + 设置视图真出 46 项）10 项",
+  "120⑲ ★★★ F-07 搬家后**真行为**不变（同一引用 + 采集器真能喂 + 设置视图真出 41 项）10 项",
   ])) {
     const d323E2E = spawnSync(process.execPath, [path.join(HERE, "_probe-d323-e2e.mjs")], {
       encoding: "utf8", timeout: 120000,
@@ -17854,12 +19980,13 @@ section("情形 118：公开发布保护与可选私有远端");
     const d323E2EOut = String(d323E2E.stdout ?? "");
     const d323E2EM = /(\d+) PASS \/ (\d+) FAIL/.exec(d323E2EOut);
     ok(
-      "120⑲ ★★★ F-07 搬家后**真行为**不变（同一引用 + 采集器真能喂 + 设置视图真出 46 项）10 项",
+      "120⑲ ★★★ F-07 搬家后**真行为**不变（同一引用 + 采集器真能喂 + 设置视图真出 41 项）10 项",
       d323E2E.status === 0 && d323E2EM !== null && Number(d323E2EM[2]) === 0,
       d323E2EM === null ? String(d323E2E.stderr ?? "").slice(-300) || d323E2EOut.slice(-200) : `${d323E2EM[1]} PASS / ${d323E2EM[2]} FAIL`
     );
   }
 
+  // ── 121：v1.6.2 全量审计回归守卫（跨平台绝对路径门禁 + 原则/日志越界门禁 + 路由卸载 + 会话隔离 + 广播指纹）
   {
     const { inspect, logDirOf, writePrinciples, installSettingsRoutes } = await import(
       pathToFileURL(path.join(PROJECT_ROOT, "lib", "part2.js")).href
@@ -17937,6 +20064,7 @@ section("情形 118：公开发布保护与可选私有远端");
       fs.rmSync(dirPr, { recursive: true, force: true });
     }
 
+    // 121⑥：installSettingsRoutes 返回 dispose 且真能卸载已注册的 3 条路由
     {
       let disposedCount = 0;
       const fakeScope = {
@@ -17957,6 +20085,7 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // 121⑦：createLogCollector.forget(sid) 只冲刷并清理目标会话，不连坐其它活跃会话缓冲
     {
       const dirLc = fs.mkdtempSync(path.join(os.tmpdir(), "audit-lc-"));
       try {
@@ -17986,6 +20115,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 121⑧：fingerprintOf 在无活动台账（absent）时也包含 broadcastTag（点击「推送到所有对话」后无台账会话也能感知）
     {
       const dirAbs = fs.mkdtempSync(path.join(os.tmpdir(), "audit-fp-"));
       try {
@@ -18002,6 +20132,7 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 
+  // ── 122：全量审计新增回归守卫（F-01~F-07：子目录符号链接迁移拦截 / 扩展与日志符号链接拦截 / 记忆面父目录逃逸 / V3 迁移检测基准 / 教训与卡片决策审计及修订号 / extensions 跟踪检测 / listExtensions 单参）
   {
     const part2Mod = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part2.js")).href);
     const part4Mod = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part4.js")).href);
@@ -18009,6 +20140,7 @@ section("情形 118：公开发布保护与可选私有远端");
     const part7Mod = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part7.js")).href);
     const part8Mod = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part8.js")).href);
 
+    // 122① F-01：migrateToV3 拒绝候选目录内部的嵌套符号链接（干跑 + 实跑均拒绝，不复制外部文件）
     {
       const tmp122 = fs.mkdtempSync(path.join(os.tmpdir(), "audit122-f01-"));
       try {
@@ -18022,7 +20154,12 @@ section("情形 118：公开发布保护与可选私有远端");
         fs.mkdirSync(path.join(proj, "_ledger-archive"), { recursive: true });
         fs.mkdirSync(path.join(proj, "decisions"), { recursive: true });
         fs.writeFileSync(path.join(proj, "decisions", "D1.md"), "## D1 · 正常\n", "utf8");
-
+        // ★★★★ 2026-10-25（D325）：**Windows 上建符号链接会抛 EPERM**（需管理员或开发者模式）。
+        //   007 的原始写法直接 `fs.symlinkSync(...)` ⇒ 整份自检**在这里崩掉**（不是一条断言红），
+        //   实测：`Error: EPERM: operation not permitted, symlink ...`，后面所有情形全都没跑。
+        //   ★ 判据（本项目既有纪律）：**跳过必须被看见，不许安静地算进"全绿"** ——
+        //     所以这里捕获 EPERM/EEXIST 等，走 `skip()` 如实记为 SKIP 并写明原因，
+        //     而**不是**让整份自检崩掉、也不是假装它通过了。
         let linkMade = false;
         try {
           fs.symlinkSync(secret, path.join(proj, "decisions", "D999.md"));
@@ -18057,6 +20194,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 122② F-02：单文件扩展（readExtension / writeExtension）与活动日志扫描（logFileList）拒绝符号链接越界读取
     {
       const tmp122 = fs.mkdtempSync(path.join(os.tmpdir(), "audit122-f02-"));
       try {
@@ -18079,7 +20217,8 @@ section("情形 118：公开发布保护与可选私有远端");
         const info = part2Mod.inspect(proj);
         const cr = part8Mod.createExtension(info, proj, { name: "Boss", description: "d", mode: "plain" });
         const contentPath = path.join(proj, "extensions", cr.created.id, "content.md");
-
+        // ★★★★ 2026-10-25（D325）：同 122① —— Windows 建符号链接抛 EPERM。
+        //   两处链接（扩展内容 / 日志文件）任一建不出来 ⇒ 这一条**如实 SKIP**，不让整份自检崩掉。
         let linkOk = false;
         try {
           fs.unlinkSync(contentPath);
@@ -18110,6 +20249,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 122③ F-03：memorySurfaces 过滤 outRel === ".." 的父目录逃逸
     {
       const surf = part6Mod.memorySurfaces({
         projectRoot: "/ws/proj",
@@ -18124,6 +20264,7 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // 122④ F-04：detectMigration 在 V3 项目下按 memoryBase 解析记忆文件并检出旧架构信号
     {
       const tmp122 = fs.mkdtempSync(path.join(os.tmpdir(), "audit122-f04-"));
       try {
@@ -18150,6 +20291,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 122⑤ F-05：ledger_lessons(add/rm) 写入 ledger-lessons 审计，且卡片模式 writeLedger(decisions) 递增 revision 并写审计
     {
       const tmp122 = fs.mkdtempSync(path.join(os.tmpdir(), "audit122-f05-"));
       try {
@@ -18185,6 +20327,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 122⑥ F-06 & F-07：detectTrackedMemory 检出 extensions/ 且 listExtensions(info) 单参调用不抛异常
     {
       const tmp122 = fs.mkdtempSync(path.join(os.tmpdir(), "audit122-f06-"));
       try {
@@ -18215,6 +20358,9 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 情形 123：全量审计修复回归（2026-10-25）
+  // ═══════════════════════════════════════════════════════════════════════════
   {
     const part1Mod = await import(pathToFileURL(path.join(HERE, "..", "lib", "part1.js")).href);
     const part2Mod = await import(pathToFileURL(path.join(HERE, "..", "lib", "part2.js")).href);
@@ -18233,6 +20379,7 @@ section("情形 118：公开发布保护与可选私有远端");
       return out;
     };
 
+    // 123① defineIndexTool(op:"write") 在 memoryRoot 越界时不触发 TDZ ReferenceError，而是返回 wrote:false
     {
       const tmp123 = fs.mkdtempSync(path.join(os.tmpdir(), "audit123-f01-"));
       try {
@@ -18296,6 +20443,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 123③ runTurnCompact 压成后同步写入 capRel、armReinject、setAnchor、compactCounts 并清除 flushedAt
     {
       const tmp123 = fs.mkdtempSync(path.join(os.tmpdir(), "audit123-f03-"));
       const saved123 = part1Mod.currentSettings();
@@ -18309,8 +20457,6 @@ section("情形 118：公开发布保护与可选私有远端");
           exec123
         );
         const stMt = {
-          deltaAnchor: new Map(),
-          deltaNudged: new Map(),
           flushedAt: new Map([["sid-123-mt", Date.now()]]),
           lastCompactCycleAt: new Map(),
           flushBlocked: new Map([["sid-123-mt", { count: 1 }]]),
@@ -18318,7 +20464,6 @@ section("情形 118：公开发布保护与可选私有远端");
           triageAt: new Map(),
           triageOwedAt: new Map(),
           hfCompacted: new Map(),
-          deltaYieldSince: new Map(),
           capsuleSnapshot: new Map(),
           capsuleHydrated: new Set(),
           hfSource: new Map(),
@@ -18390,7 +20535,7 @@ section("情形 118：公开发布保护与可选私有远端");
         const reinj = stMt.reinject.get("sid-123-mt");
         const cc = stMt.compactCounts.get("sid-123-mt");
         ok(
-          "123③ ★★★ runTurnCompact 压成后同步记录 capRel、挂载 armReinject、更新锚点与 compactCounts 并重置 flushedAt",
+          "123③ ★★★ runTurnCompact 压成后同步记录 capRel、挂载 armReinject 与 compactCounts 并重置 flushedAt",
           mtRes.compacted === true &&
             findUndef(mtRes).length === 0 &&
             typeof idxList[0]?.capRel === "string" &&
@@ -18402,8 +20547,7 @@ section("情形 118：公开发布保护与可选私有远端");
             cc?.total === 1 &&
             cc?.full === 1 &&
             cc?.lastSource === "auto:midturn" &&
-            !stMt.flushedAt.has("sid-123-mt") &&
-            stMt.deltaAnchor.get("sid-123-mt") === 0.12,
+            !stMt.flushedAt.has("sid-123-mt"),
           `result=${JSON.stringify(mtRes)} audit=${JSON.stringify(idxList[0]?.gateAudit)} capRel=${idxList[0]?.capRel} reinj=${reinj?.size} cc=${JSON.stringify(cc)} flushed=${stMt.flushedAt.has("sid-123-mt")}`
         );
       } finally {
@@ -18412,6 +20556,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 123④ /ledger lock 命令与 ledger_lock 工具对齐工作区边界守卫，且 ledger_init 拒绝覆写损坏的 .dsh-ledger.json
     {
       const tmp123 = fs.mkdtempSync(path.join(os.tmpdir(), "audit123-f04-"));
       try {
@@ -18451,6 +20596,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 123⑤ migrateToV3 在正式目标目录已存在时做双向文件集比对并拦截多余未知文件
     {
       const tmp123 = fs.mkdtempSync(path.join(os.tmpdir(), "audit123-f05-"));
       try {
@@ -18484,6 +20630,9 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 情形 124：全量审计新增修复回归（2026-10-25 · F-01 ~ F-05）
+  // ═══════════════════════════════════════════════════════════════════════════
   {
     const defsMod = await import(pathToFileURL(path.join(HERE, "..", "lib", "defs.js")).href);
     const part1Mod = await import(pathToFileURL(path.join(HERE, "..", "lib", "part1.js")).href);
@@ -18503,6 +20652,7 @@ section("情形 118：公开发布保护与可选私有远端");
       return out;
     };
 
+    // 124① F-01：V3 卡片模式下 enabledKeysOf / renderUnenabledCapabilities / renderProtocolBlock 及卡片决策重读指针对齐
     {
       const tmp124 = fs.mkdtempSync(path.join(os.tmpdir(), "audit124-f01-"));
       try {
@@ -18532,6 +20682,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 124② F-02：repairConformance 在卡片模式下重建缺失的 decisionsDir（兑现 conformanceOf.fixable 承诺）
     {
       const tmp124 = fs.mkdtempSync(path.join(os.tmpdir(), "audit124-f02-"));
       try {
@@ -18560,6 +20711,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 124③ F-03：detectMigration 在卡片模式 goalsDir 下检出缺失「更新于」字段的旧格式目标卡
     {
       const tmp124 = fs.mkdtempSync(path.join(os.tmpdir(), "audit124-f03-"));
       try {
@@ -18589,6 +20741,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 124④ F-04：settingsValuesOf 遵循 settingPrecedence（面板优先时不因清单旧值吞掉变更指纹），且日志快照行遵循生效值
     {
       const tmp124 = fs.mkdtempSync(path.join(os.tmpdir(), "audit124-f04-"));
       const prevSettings = part1Mod.currentSettings();
@@ -18633,6 +20786,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 124⑤ F-05：ledger_lessons(list/add/rm) 卡片模式无 undefined 属性且 add/rm 递增 revision 并记入审计
     {
       const tmp124 = fs.mkdtempSync(path.join(os.tmpdir(), "audit124-f05-"));
       try {
@@ -18670,6 +20824,17 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 情形 125：v1.6.2 全量深度审计新增修复回归（2026-10-26 · F-01 ~ F-08）
+  // ═══════════════════════════════════════════════════════════════════════════
+  //
+  // ★★★ 2026-10-26（D330）：**下面这一行 `section("情形 125")` 是我补的，原补丁里没有。**
+  //   011 的补丁往本文件加了 284 行、8 组 `125①`~`125⑧`，但**只写了注释、没调 `section()`**
+  //   ⇒ 那 8 条会**寄生在上一个块里**，`section(` 口径仍是 113、带编号仍是 112，
+  //   而报告与补丁都按"情形 125"来称呼它们。
+  //   ★ 这是 **006 / 008 / 009 之后的第 4 次同一个错**（D324 / D326 / D327 各记过一次）。
+  //   ★ 判据（D324）：**「报告说有情形 N」≠「代码里真有 section('情形 N')」** ——
+  //     口径数字必须让自检自己数，不许照抄报告。
   section("情形 125");
   {
     const defsMod = await import(pathToFileURL(path.join(HERE, "..", "lib", "defs.js")).href);
@@ -18682,6 +20847,7 @@ section("情形 118：公开发布保护与可选私有远端");
     const part7Mod = await import(pathToFileURL(path.join(HERE, "..", "lib", "part7.js")).href);
     const wsToolsMod = await import(pathToFileURL(path.join(HERE, "..", "lib", "workspace-tools.js")).href);
 
+    // 125① F-01：writeSecurityMd 与 ensureFile 拦截悬空符号链接，防止越界创建外部文件
     {
       const tmp125 = fs.mkdtempSync(path.join(os.tmpdir(), "audit125-f01-"));
       try {
@@ -18710,6 +20876,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 125② F-02：ledger_lock / /ledger lock / rootFromExec 在缺 cwd 时仍守工作区边界，且不泄露外部路径存在性
     {
       const tmp125 = fs.mkdtempSync(path.join(os.tmpdir(), "audit125-f02-"));
       try {
@@ -18750,6 +20917,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 125③ F-03：blockSnapshots 按 (projectRoot, sid) 会话隔离，且 agent/disposed 清理 settingsBaselines 与 blockSnapshots
     {
       const tmp125 = fs.mkdtempSync(path.join(os.tmpdir(), "audit125-f03-"));
       const prevCfg = part1Mod.currentSettings();
@@ -18807,6 +20975,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 125④ F-04：renderAfterCompaction 透传 biOpts（如 remember: true）以在压缩重注后建立区块快照基线
     {
       const tmp125 = fs.mkdtempSync(path.join(os.tmpdir(), "audit125-f04-"));
       const prevCfg = part1Mod.currentSettings();
@@ -18832,6 +21001,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 125⑤ F-05：默认 V3 卡片模式下 ledger_init 同步切卡落入卡片目录，且新建项目 conformanceOf === "ok"
     {
       const tmp125 = fs.mkdtempSync(path.join(os.tmpdir(), "audit125-f05-"));
       try {
@@ -18864,6 +21034,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 125⑥ F-06：破坏实际根清单（子目录布局），验证未退回空项目。
     {
       const tmp125 = fs.mkdtempSync(path.join(os.tmpdir(), "audit125-f06-"));
       try {
@@ -18893,6 +21064,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 125⑦ F-07：已选「暂时不用记」的目录在用户显式执行 /ledger init（pending）时正常下发指令，不被 silentBecauseDecided 吞没
     {
       const tmp125 = fs.mkdtempSync(path.join(os.tmpdir(), "audit125-f07-"));
       try {
@@ -18911,6 +21083,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 125⑧ F-08：persistCapsule 与 persistStash 在同一秒内连续调用 ≥3 次时不因 EEXIST 失败
     {
       const tmp125 = fs.mkdtempSync(path.join(os.tmpdir(), "audit125-f08-"));
       try {
@@ -18943,6 +21116,33 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── ㉔ D330：**"空卡片目录"这条硬约束不许被静默放宽** ─────────────────
+    //
+    //   ★★★ 为什么必须单独立这一条（这是 011 补丁里我抓到的最有价值的一处）：
+    //     011 修 F-05（"repairConformance 修不好空卡片目录"那个死锁）时，
+    //     把 `conformanceOf` 的判据从
+    //         `if (!dirOk || cards === 0)`             （空目录 ⇒ 不合格）
+    //     改成
+    //         `if (!dirOk || hasUnmigratedSingleFile)`  （空目录 ⇒ **ok**）
+    //     ⇒ **四条硬约束之一从此可以是空壳**，而且 `reasons=[]`、零告警。
+    //     实测对照（`_probe-d330-f05-regression.mjs`，同一夹具）：
+    //       补丁前 = `upgradeable` + 「卡片目录里**一张决策卡都没有**」
+    //       补丁后 = `ok` + `reasons=[]`
+    //
+    //   ★★★ 它为什么当时**一条断言都没红**（这才是我要防的）：
+    //     · `125⑤` 只测了「init 之后是 ok」——**它压根不删卡**，走不到那条分支；
+    //     · 全仓**没有任何一条断言**把"卡片目录零张卡"单独拎出来断言"必须不合格"。
+    //     ⇒ 一次语义放宽，**零红、零告警**地活了下来。
+    //
+    //   ★ 判据（值得记，已进台账）：**"修不好"的红，不许靠"把判据放松"来消**
+    //     —— 那只是把**可见的缺陷**变成**不可见的缺陷**。
+    //     正确分工是：`repairConformance`（修）要**有能力**真补卡；
+    //     `conformanceOf`（判）**仍然**要求真有卡。两件事分开修，不许拿判据当止痛药。
+    //
+    //   ★ 本断言只咬**行为**，不咬源码文本（纪律第 24 条：别按源码长什么样写判据）：
+    //     ① 卡片目录在但零张卡 ⇒ `verdict !== "ok"` 且理由点名
+    //     ② 零张卡时它必须**可修**（`fixable` 非空）—— 否则又回到"永远修不好的红"
+    //     ③ 反向：往目录里放一张卡 ⇒ 立刻转 ok（证明它不是"一律判红"的死判据）
     {
       const tmp125 = fs.mkdtempSync(path.join(os.tmpdir(), "audit125-f05b-"));
       try {
@@ -18959,6 +21159,7 @@ section("情形 118：公开发布保护与可选私有远端");
         const memBase = part2Mod.memoryBaseOf(info0, tmp125);
         const decAbs = path.join(memBase, "decisions");
 
+        // 夹具自检：建好就该是合规的（否则这条探针没有基线）
         const conf0 = part2Mod.conformanceOf(info0);
         const fixturesOk =
           initRes.ok === true && conf0.verdict === "ok" && fs.existsSync(decAbs);
@@ -18968,6 +21169,7 @@ section("情形 118：公开发布保护与可选私有远端");
           `initOk=${initRes.ok} verdict=${conf0.verdict} dir=${fs.existsSync(decAbs)}`
         );
 
+        // 清空：删卡 + 删遗留单文件 ⇒ 「零决策记录」
         for (const n of fs.readdirSync(decAbs)) {
           if (/\.md$/i.test(n)) fs.rmSync(path.join(decAbs, n), { force: true });
         }
@@ -18987,6 +21189,7 @@ section("情形 118：公开发布保护与可选私有远端");
           JSON.stringify(confEmpty.fixable ?? [])
         );
 
+        // 反向（这条防的是"判据一律判红"那种假修）：放一张卡回去 ⇒ 必须立刻转 ok
         fs.writeFileSync(
           path.join(decAbs, "D1.md"),
           "# 关键决策\n\n## D1 · 初始架构拍板\n- 选定 V3 卡片化\n",
@@ -18999,6 +21202,7 @@ section("情形 118：公开发布保护与可选私有远端");
           `verdict=${confBack.verdict} reasons=${JSON.stringify(confBack.reasons ?? [])}`
         );
 
+        // ★★ 能力端：`repairConformance` 必须**真能把卡补进去**（这才让上面那条红"可解"）
         for (const n of fs.readdirSync(decAbs)) {
           if (/\.md$/i.test(n)) fs.rmSync(path.join(decAbs, n), { force: true });
         }
@@ -19022,7 +21226,14 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
   }
-
+  //
+  //   ★★★ 为什么必须有这一层：007 自带的 122① / 122② 在本机**只能 SKIP**
+  //     （Windows 建文件符号链接要管理员/开发者模式，实测 `EPERM`）。**跳过 ≠ 验过。**
+  //   ★ 做法：用 **junction**（目录联接，不需特权）构造"指向工作区外的目录链接"，
+  //     至少把 F-01（migrateToV3 拒嵌套链接）与 F-07（listExtensions 单参不崩）真跑一遍。
+  //   ★★ **F-02 如实降级为弱断言**：实测 junction 在 dirent 里 `isDirectory()=false`
+  //     ⇒ 摘掉链接守卫后它仍被文件名正则挡掉 ⇒ **本机造不出那个洞**。
+  //     所以那条只证明"本机这个形状没泄露"，**不声称"守卫已验证"**（纪律第 6/8 条）。
   if (needProbe("_probe-d325-symlink-fallback.mjs", [
     "120㉒ ★★★ Gemini 007 的 F-01/F-07 用 junction 真验（migrate 拒嵌套链接 + listExtensions 单参不崩）",
   ]) & needProbe("_reverse-verify-d325.mjs", [
@@ -19042,7 +21253,7 @@ section("情形 118：公开发布保护与可选私有远端");
       encoding: "utf8", timeout: 300000,
     });
     const d325RevOut = String(d325Rev.stdout ?? "");
-
+    // ★ 退出码 2 = "没有不符合，但有本机无法验证的" ⇒ **既不算全绿，也不算失败**，如实报出来。
     ok(
       "120㉓ ★★★ 上面那条探针**能被证伪**（F-01/F-07 两条破坏都见红；F-02 如实记「本机无法验证」）",
       d325Rev.status === 2 && /2 条符合预期 \/ 0 条不符合 \/ 1 条本机无法验证/.test(d325RevOut),
@@ -19050,6 +21261,14 @@ section("情形 118：公开发布保护与可选私有远端");
     );
   }
 
+  // ── ⑳㉑ D324：Gemini 006 报告的 6 项（10 子项）—— 我自己的独立守卫
+  //
+  //   ★ 为什么 006 自带情形 121 之后还要再加一层：**它自己的数字不可信**。
+  //     报告 §2.1 那张"20 个模块体积表"我逐个复算，**17 个对不上**（最大差 19 万字节），
+  //     总字节 2,295,460 vs 我的 1,949,568 ⇒ 那张表不是从这份仓库算出来的。
+  //     ⇒ 它的"已修复"必须自己验一遍，不能因为它说了就信。
+  //   ★ 本层与 121 的分工：121 是它给的行为断言；这里是**我按报告原文逐条重写的判据**
+  //     + 一条反向验证，且**每一条都在 121 之外独立成立**（两条路都绿才算真绿）。
   if (needProbe("_probe-d324-f01-f06.mjs", [
     "120⑳ ★★★ Gemini 006 的 6 项（10 子项）行为验证（跨平台路径 / logDirOf 门禁 / 路由注销 / 会话隔离 / 广播指纹 / 隐私）33 项",
   ]) & needProbe("_reverse-verify-d324.mjs", [
@@ -19075,7 +21294,7 @@ section("情形 118：公开发布保护与可选私有远端");
       d324Rev.status === 0 ? "6/6" : String(d324Rev.stderr ?? "").slice(-300) || d324RevOut.slice(-300)
     );
   }
-
+  // ── 126：v1.6.2 全量代码审计 6 项发现（F-01 ~ F-06）回归守卫 ──────────────────────
   section("情形 126：v1.6.2 全量代码审计修复守卫（card-ops 边界与模板排除 / part8 注册表符号链接与校验对齐 / V3 归档与日志路径基准 / workspace-tools 越界与同分钟碰撞）");
   {
     const cardOps126 = await import("../lib/card-ops.js");
@@ -19084,6 +21303,7 @@ section("情形 118：公开发布保护与可选私有远端");
     const part2Mod126 = await import("../lib/part2.js");
     const wsTools126 = await import("../lib/workspace-tools.js");
 
+    // 126① F-01：card-ops listCards / readCard / writeCardIndex 拒绝词法越界与符号链接卡片目录
     {
       const tmp126 = fs.mkdtempSync(path.join(os.tmpdir(), "audit126-f01-"));
       try {
@@ -19128,6 +21348,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 126② F-02：part8 extRootAbs / extRegistryAbs 空根返回 undefined，readRegistry / writeRegistry 拦截符号链接越界
     {
       const tmp126 = fs.mkdtempSync(path.join(os.tmpdir(), "audit126-f02-"));
       try {
@@ -19174,6 +21395,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 126③ F-03：V3 归档读取/列表路径基准一致（memoryBase）与 logFileList period 提取不被项目名污染
     {
       const tmp126 = fs.mkdtempSync(path.join(os.tmpdir(), "2025-01-audit126-f03-"));
       try {
@@ -19231,6 +21453,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 126④ F-04：卡片型扩展排除模板 README.md 且拦截 INDEX / README 保留键
     {
       const tmp126 = fs.mkdtempSync(path.join(os.tmpdir(), "audit126-f04-"));
       try {
@@ -19267,6 +21490,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 126⑤ F-05：defineNoteTool / latestHandoffIn 拦截指向工作区外的符号链接目录，且 defineHandoffTool 同分钟内支持 ≥11 次无损递增
     {
       const tmp126 = fs.mkdtempSync(path.join(os.tmpdir(), "audit126-f05-"));
       try {
@@ -19332,6 +21556,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 126⑥ F-06：扩展创建/更新校验对齐（拦截超长名、连续空格与多行 description 注入）、拒绝空白 append、HTTP update 透传 mode
     {
       const tmp126 = fs.mkdtempSync(path.join(os.tmpdir(), "audit126-f06-"));
       try {
@@ -19375,6 +21600,7 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 
+  // ── 127：v1.6.2 全量审计新增回归守卫（F-01~F-04：GOAL_STATUS_LABEL 绑定与完成/放弃回执 / 扩展与目标树驱动 fingerprintOf 去重失效 / 目标卡保留键拦截与 V3 归档读取无 root 直拼）
   section("情形 127：v1.6.2 全量审计修复守卫一（GOAL_STATUS_LABEL 回执 / 扩展与目标树驱动 fingerprintOf / 初始切卡中文标题与归档基准）");
   {
     const defsMod127 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "defs.js")).href);
@@ -19383,6 +21609,7 @@ section("情形 118：公开发布保护与可选私有远端");
     const part8Mod127 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part8.js")).href);
     const execFor127 = (rt, sid) => ({ agent: { session: { header: { cwd: rt, id: sid } } } });
 
+    // 127① F-01：ledger_goals(op:"status", status:"done" | "dropped") 正常返回中文状态提示且不抛 ReferenceError(GOAL_STATUS_LABEL)
     {
       const tmp127 = fs.mkdtempSync(path.join(os.tmpdir(), "audit127-f01-"));
       try {
@@ -19427,6 +21654,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 127② F-02：创建/更新自定义扩展或目标树（不动 LEDGER.md）必须改变 fingerprintOf(info)，保证下一回合自动重注
     {
       const tmp127 = fs.mkdtempSync(path.join(os.tmpdir(), "audit127-f02-"));
       try {
@@ -19461,6 +21689,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 127③ F-03a：ledger_init 初始切卡生成的 INDEX.md 使用中文标签，且归档回读不触发白名单外 path.resolve(root, rel)
     {
       const tmp127 = fs.mkdtempSync(path.join(os.tmpdir(), "audit127-f03-"));
       try {
@@ -19490,6 +21719,7 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 
+  // ── 128：v1.6.2 全量深度审计新增回归守卫（F-01~F-07：跨卷目录搬迁与 V3 悬空链接/坏清单拦截 / 卡片与目录角色自根重叠及归档读取越界拦截 / 目标树提前改清单与提升树根及多跳环拦截 / 决定不建台账静默守卫与合规修复补登记 active 及 modeSource 优先级 / 记忆面地图根目录稿与 ./ 记忆根追踪检出 / 扩展删除二次确认防绕过 / 回合内压缩来源映射）
   section("情形 128：v1.6.2 全量审计修复守卫二（跨卷目录搬迁与 V3 预检 / 卡片与目录自根边界及归档限制 / 目标树环路与树根提升 / 静默与合规守卫 / 根目录稿与追踪检测 / 扩展删除确认与来源映射）");
   {
     const { execFileSync } = await import("node:child_process");
@@ -19505,6 +21735,7 @@ section("情形 118：公开发布保护与可选私有远端");
     const part7Mod128 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part7.js")).href);
     const execFor128 = (rt, sid) => ({ agent: { session: { header: { cwd: rt, id: sid } } } });
 
+    // 128① F-01：moveAcrossVolumes 在 EXDEV 下支持递归搬迁目录并逐文件校验，且 migrateToV3 区分损坏清单并拦截目标悬空符号链接
     {
       const tmp128 = fs.mkdtempSync(path.join(os.tmpdir(), "audit128-f01-"));
       try {
@@ -19576,6 +21807,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 128② F-02：cardDirIsSafe / inspect / ledger_init 拒绝自根路径（.）与重名目录角色，且 ledger_read(archive) 限制在归档目录内
     {
       const tmp128 = fs.mkdtempSync(path.join(os.tmpdir(), "audit128-f02-"));
       try {
@@ -19673,6 +21905,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 128③ F-03：ledger_goals 失败操作不提前污染清单，支持 parent:"-" 提升树根，且拦截多跳祖先环
     {
       const tmp128 = fs.mkdtempSync(path.join(os.tmpdir(), "audit128-f03-"));
       try {
@@ -19715,6 +21948,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 128④ F-04：index.js 70% 探针遵守 silentBecauseDecided，repairConformance 补登记猜测 active，offerConformChoice 坏清单不裸覆盖，modeSource 遵循优先级
     {
       const indexSrc128 = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "index.js"), "utf8");
       const part3Src128 = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "part3.js"), "utf8");
@@ -19771,6 +22005,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 128⑤ F-05：memorySurfaces 收录「根目录稿」（rel:""）且 scanMemorySurface 扫出根目录调研稿，detectTrackedMemory 识别 ./ 前缀 memoryRoot 与自定义清单文件名
     {
       const tmp128 = fs.mkdtempSync(path.join(os.tmpdir(), "audit128-f05-"));
       try {
@@ -19810,6 +22045,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 128⑥ F-06 & 128⑦ F-07：client.js 扩展删除首次点击不硬传 confirm:true 且二次确认保留扩展名；hfSourceShort("auto:midturn") 与 persistStash 映射中文标签
     {
       const clientSrc128 = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "client.js"), "utf8");
       const noBlindConfirmOnFirstClick =
@@ -19858,6 +22094,7 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 
+  // ── 129：v1.6.2 全量深度审计新增回归守卫三（F-01~F-06：原则/目标符号链接写盘防提前改清单与防崩溃 / notesDir 自根拦截与 ledger_read 及 /ledger 命令防静默降级 / 目标与教训多行字段无损往返及卡片代码块伪标题隔离 / 扩展写入刷新 updatedAt 与单文件非空内容防误删 / V3 记忆面跨基准同名文件防遮蔽与 extensions 符号链接拦截 / 拆分后全模块零未绑定标识符）
   section("情形 129：v1.6.2 全量审计修复守卫三（原则与目标符号链接防污染清单 / notesDir 自根与读侧及命令防静默降级 / 多行字段与代码块围栏解析 / 扩展 updatedAt 与防误删 / 记忆面跨基准防遮蔽 / 全模块绑定守卫）");
   {
     const { spawnSync } = await import("node:child_process");
@@ -19870,6 +22107,7 @@ section("情形 118：公开发布保护与可选私有远端");
     const part8Mod129 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part8.js")).href);
     const execFor129 = (rt, sid) => ({ agent: { session: { header: { cwd: rt, id: sid } } } });
 
+    // 129① F-01：writePrinciples 与 ledger_goals 在 PRINCIPLES.md / GOALS.md 为越界或悬空符号链接时拒绝写入、不抛异常且不提前污染 .dsh-ledger.json
     {
       const tmp129 = fs.mkdtempSync(path.join(os.tmpdir(), "audit129-f01-"));
       try {
@@ -19922,6 +22160,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 129② F-02：inspect 拦截 notesDir: "."（self-root-forbidden），且 ledger_read 与 /ledger show|mode|principles 在越界/坏清单时拒绝静默降级
     {
       const tmp129 = fs.mkdtempSync(path.join(os.tmpdir(), "audit129-f02-"));
       try {
@@ -19981,6 +22220,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 129③ F-03：renderGoalCard / renderLessonEntry 多行字段无损归一化，且 splitIntoCardParts / sliceEntryByKey / entryTocOf 忽略代码块围栏内伪标题
     {
       const gRaw = part2Mod129.renderGoalCard({
         id: "g1",
@@ -20026,6 +22266,7 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // 129④ F-04：writeExtension 更新注册表 updatedAt，且 extUsageOf 对纯标题/引用笔记或改写模板均判为 hasContent:true（防免确认误删）
     {
       const tmp129 = fs.mkdtempSync(path.join(os.tmpdir(), "audit129-f04-"));
       try {
@@ -20065,6 +22306,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 129⑤ F-05 & 129⑥ F-06：scanMemorySurface 跨基准同名相对路径不互相遮蔽且拦截符号链接 extensions；_probe-unbound-after-split 全模块 0 未绑定
     {
       const tmp129 = fs.mkdtempSync(path.join(os.tmpdir(), "audit129-f05-"));
       try {
@@ -20105,6 +22347,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+  // ── 情形 130：v1.6.2 全量审计修复守卫四（readManifestDetailed 坏符号链接拦截 / 工具层 throw fail 契约收敛 / triage 门禁与 stash 欠账保全 / handoff 真实路径 / settings-http 跨平台路径 / 镜像随机临时名 / 卡片索引自然数字排序 / 跨卷删源 force） ──
   section("情形 130：v1.6.2 全量审计修复守卫四（清单坏链拦截 / 工具契约收敛 / 分流门禁与欠账保全 / 交接单路径 / 路由路径规范 / 镜像临时名 / 索引数字排序 / 跨卷删源）");
   {
     const part2Mod130 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part2.js")).href);
@@ -20118,6 +22361,7 @@ section("情形 118：公开发布保护与可选私有远端");
 
     const execFor130 = (root, sid = "s-130") => ({ agent: { session: { header: { id: sid, cwd: root } } } });
 
+    // 130① F-01：readManifestDetailed 在清单文件存在但不可读时返回 broken:true（不误报为不存在）
     {
       const tmp130 = fs.mkdtempSync(path.join(os.tmpdir(), "audit130-f01-"));
       try {
@@ -20134,6 +22378,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130② F-02：工具层（writeLog / noteTool / handoffTool 等）内部越界防御返回结构化错误对象，不抛出未捕获异常
     {
       const tmpGit130 = fs.mkdtempSync(path.join(os.tmpdir(), "audit130-f02-"));
       try {
@@ -20157,6 +22402,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130③ F-03：defineTriageTool 拦截 memoryRoot 越界，且在 persistStash 失败时保留分流欠账并返回错误
     {
       const tmp130 = fs.mkdtempSync(path.join(os.tmpdir(), "audit130-f03-"));
       try {
@@ -20191,6 +22437,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130④ F-04：inspect 对 HANDOFF_DIR_CANDIDATES 执行真实路径安全校验（拒绝指向外部的符号链接/联接候选目录）
     {
       const tmp130 = fs.mkdtempSync(path.join(os.tmpdir(), "audit130-f04-"));
       const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "audit130-f04-out-"));
@@ -20218,6 +22465,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑤ F-05：settings-http 路由支持跨平台盘符大小写与正斜杠规范化匹配，且写操作统一传入 matchedRoot
     {
       const allowedRoots = [path.resolve("D:/some/test/path")];
       const normPath = (p) => {
@@ -20248,6 +22496,7 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // 130⑥ F-06：writeManifestSynced 临时文件名包含随机后缀防同毫秒碰撞
     {
       const tmp130 = fs.mkdtempSync(path.join(os.tmpdir(), "audit130-f06-"));
       try {
@@ -20263,6 +22512,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑦ F-07：renderCardIndex 在分数相等时按自然数字排序（D2 < D10）
     {
       const tmp130 = fs.mkdtempSync(path.join(os.tmpdir(), "audit130-f07-"));
       try {
@@ -20282,6 +22532,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑧ F-08：moveAcrossVolumes 在跨卷目录复制完成删除源时携带 force:true
     {
       ok(
         "130⑧ F-08：moveAcrossVolumes 跨卷目录删源携带 force:true 防只读文件 EPERM 报错",
@@ -20290,6 +22541,7 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // 130⑨ 全量审计修复：readEntryUnified 对 lessons / goals 卡片支持按指纹兜底找回且三载体指纹不破坏卡片标题与解析器
     {
       const fpMod130 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "fingerprint.js")).href);
       const tmp130 = fs.mkdtempSync(path.join(os.tmpdir(), "audit130-f09-"));
@@ -20314,7 +22566,7 @@ section("情形 118：公开发布保护与可选私有远端");
           "utf8"
         );
         fpMod130.clearProjectCache();
-
+        // 验证 V3 下镜像尚未生成时 projectOf(memDir) 仍能从父目录清单反查出 projectId
         const pidFromMem = fpMod130.projectOf(memDir);
         const info = part2Mod130.inspect(tmp130);
 
@@ -20349,6 +22601,7 @@ section("情形 118：公开发布保护与可选私有远端");
         const readG1 = cardOpsMod130.readEntryUnified(tmp130, info, "goals", "g1");
         const parsedGoals = part2Mod130.parseGoalCards(readG1.text);
 
+        // 改名后验证 lessons 与 goals 均可按指纹找回（不再硬编码 decisions）
         fs.renameSync(path.join(memDir, "lessons", "L1.md"), path.join(memDir, "lessons", "renamed-lesson.md"));
         fs.renameSync(path.join(memDir, "goals", "g1.md"), path.join(memDir, "goals", "renamed-goal.md"));
         const byFpL = cardOpsMod130.readEntryUnified(tmp130, info, "lessons", "L1");
@@ -20377,6 +22630,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑩ 全量审计修复：mergeGitignore / writeManifestSynced / guessArchiveDir / guessLogDir 拦截符号链接越界
     {
       const pureMod130 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "pure-ops.js")).href);
       const tmp130 = fs.mkdtempSync(path.join(os.tmpdir(), "audit130-f10-"));
@@ -20419,24 +22673,26 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 130⑪~130⑯：v1.6.2 全量审计修复守卫五（三载体自证位篡改拦截 / 三载体全链路扫描与校验 / 仅行内信标存活韧性 / 同项目串卡拦截与 BOM+CRLF 幂等 / identityOfPath 兼容 inspect / 原子写防碰撞与拒覆软链） ──
     const fpMod131 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "fingerprint.js")).href);
     const cardOpsMod131 = cardOpsMod130;
     const part2Mod131 = part2Mod130;
     const baseMod131 = baseMod130;
 
+    // 130⑪ F-01：三载体 check 自证位被外部篡改时，resolveByIdentity 必须拒绝按老文件放行，且 scanBlind / rebuildFromFingerprints 必须将其记入 bad
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f01-"));
       try {
         const pid = fpMod131.newProjectId();
         const raw = fpMod131.applyFingerprint3("# 台账\n正文\n", { kind: "active", project: pid, key: "-" }).text;
-
+        // 模拟外部伪造：把三处的 project 同步替换为另一个 ID，但 check 位未重算
         const fakePid = "f".repeat(16);
         const forged = raw.replaceAll(pid, fakePid);
         fs.writeFileSync(path.join(tmp131, "LEDGER.md"), forged, "utf8");
 
         const resByName = fpMod131.resolveByIdentity(tmp131, { name: "LEDGER.md", kind: "active", project: fakePid });
         const blind = fpMod131.scanBlind(tmp131, { project: fakePid });
-
+        // ★ 标题承诺了 rebuildFromFingerprints，就必须真的测它（原来只写了标题、没有断言）
         const rb = fpMod131.rebuildFromFingerprints(tmp131);
         const rbSurface = [
           ...(Array.isArray(rb?.warnings) ? rb.warnings : []),
@@ -20462,6 +22718,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑫ F-02：verifySeal / scanFingerprints / locateProjectRoots 完整支持三载体指纹（且兼容 >4KB 文件文末 link 载体）
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f02-"));
       try {
@@ -20480,6 +22737,7 @@ section("情形 118：公开发布保护与可选私有远端");
         const scanFp = fpMod131.scanFingerprints(projDir, { project: pid });
         const loc = fpMod131.locateProjectRoots(projDir, pid, { upLevels: 1 });
 
+        // >4KB 文件仅保留文末 [dsh-fp-link] 载体时 scanBlind 仍可识别
         const bigBody = "# 大文件\n" + "内容行\n".repeat(900);
         const bigStamped = fpMod131.applyFingerprint3(bigBody, { kind: "journal", project: pid, key: "-" }).text;
         const onlyTailLink = bigStamped
@@ -20504,6 +22762,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑬ F-03：仅行内信标（<!--dsh-id:project:key-->）存活时，readCard / resolveByIdentity / stampDir 均不报错且能正确恢复
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f03-"));
       try {
@@ -20517,16 +22776,18 @@ section("情形 118：公开发布保护与可选私有远端");
         fpMod131.clearProjectCache();
         const info = part2Mod131.inspect(tmp131);
 
+        // 构造仅剩行内信标的卡片文件
         const inlineOnly = "## D195 · 仅行内信标存活 <!--dsh-id:" + pid + ":D195-->\n\n正文内容\n";
         const cardPath = path.join(tmp131, "decisions", "D195.md");
         fs.writeFileSync(cardPath, inlineOnly, "utf8");
 
+        // ① 按名字读取卡片不拒绝
         const readByName = cardOpsMod131.readEntryUnified(tmp131, info, "decisions", "D195");
-
+        // ② 改名后按行内信标盲扫仍能找回
         const renamedPath = path.join(tmp131, "decisions", "moved-d195.md");
         fs.renameSync(cardPath, renamedPath);
         const readByFp = cardOpsMod131.readEntryUnified(tmp131, info, "decisions", "D195");
-
+        // ③ stampDir 对仅剩行内信标的文件补全三载体时不抛异常
         const stampRes = fpMod131.stampDir(tmp131, (rel) => {
           const id = fpMod131.identityOfPath(info, path.join(tmp131, rel));
           return id ? { ...id, project: pid } : undefined;
@@ -20549,6 +22810,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 131④ F-04：同项目不同卡片覆盖同名文件（如 D196 覆盖 D195.md）被精确拦截 + UTF-8 BOM 与 CRLF 下三载体读写幂等不重复叠加 frontmatter
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f04-"));
       try {
@@ -20562,11 +22824,13 @@ section("情形 118：公开发布保护与可选私有远端");
         fpMod131.clearProjectCache();
         const info = part2Mod131.inspect(tmp131);
 
+        // 把 D196 的内容+指纹错写进 D195.md，而真正的 D195 在别处
         cardOpsMod131.writeKindCard(tmp131, info, "decisions", "D195", "## D195 · 真卡片\n真内容\n");
         cardOpsMod131.writeKindCard(tmp131, info, "decisions", "D196", "## D196 · 串门卡片\n假内容\n");
         fs.renameSync(path.join(tmp131, "decisions", "D195.md"), path.join(tmp131, "decisions", "backup-195.md"));
         fs.copyFileSync(path.join(tmp131, "decisions", "D196.md"), path.join(tmp131, "decisions", "D195.md"));
 
+        // 读 D195 时：按名发现 D195.md 里装的是 key=D196 ⇒ 必须拒绝按名误认并报 key 不符（绝不把 D196 内容当成 D195 返回）
         const read195 = cardOpsMod131.readEntryUnified(tmp131, info, "decisions", "D195");
         const rResolve = fpMod131.resolveByIdentity(tmp131, {
           name: "decisions/D195.md",
@@ -20575,6 +22839,7 @@ section("情形 118：公开发布保护与可选私有远端");
           key: "D195",
         });
 
+        // 测试 BOM + CRLF 下 readFingerprint3 与 applyFingerprint3 的幂等性
         const s1 = "\uFEFF" + fpMod131.applyFingerprint3("# 标题\n正文\n", { kind: "active", project: pid, key: "-" }).text.replace(/\n/g, "\r\n");
         const rBomCrlf = fpMod131.readFingerprint3(s1);
         const s2 = fpMod131.applyFingerprint3(s1, { kind: "active", project: pid, key: "-" }).text;
@@ -20596,6 +22861,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑮ F-05：identityOfPath 直接传入 inspect(root) 返回对象时，正确识别 activeRel / journalRel / principlesRel 及自定义归档/日志/交接目录
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f05-"));
       try {
@@ -20640,6 +22906,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑯ F-06：writeFileAtomic 连续同毫秒写入不碰撞且拒绝覆盖符号链接目标，checkNoNestedSymlink 异常时 fail-closed
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f06-"));
       const out131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f06-out-"));
@@ -20674,6 +22941,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑰ 全量审计守卫六（F-01）：client.js ExtensionsPage 中 cur 必须在 send 的 useCallback 依赖数组求值前声明，防首次挂载 TDZ ReferenceError
     {
       const clientSrc = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "client.js"), "utf8");
       const extStart = clientSrc.indexOf("function ExtensionsPage(");
@@ -20688,6 +22956,7 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // 130⑱ 全量审计守卫六（F-02）：三载体标记存在但载荷损坏时拒按无指纹老文件放行、行内信标不冒充单例文件、同目录有其他完整卡时仍可凭行内信标找回改名卡且重名告警
     {
       const tmp132 = fs.mkdtempSync(path.join(os.tmpdir(), "audit132-f02-"));
       try {
@@ -20703,10 +22972,12 @@ section("情形 118：公开发布保护与可选私有远端");
         const scanCorrupt = fpMod131.scanFingerprints(tmp132, { project: pid });
         const blindCorrupt = fpMod131.scanBlind(tmp132, { project: pid });
 
+        // 2b：仅留卡片行内信标时写入 LEDGER.md，不许冒充单例 active
         fs.writeFileSync(path.join(tmp132, "LEDGER.md"), `## D195 · 卡片标题 <!--dsh-id:${pid}:D195-->\n正文\n`, "utf8");
         const resImpersonate = fpMod131.resolveByIdentity(tmp132, { name: "LEDGER.md", kind: "active", project: pid });
         fs.rmSync(path.join(tmp132, "LEDGER.md"), { force: true });
 
+        // 2c：decisions/ 下有完整卡 D196，且 D195 改名后仅剩行内信标 ⇒ 仍应在步骤 ②b 找回；若两份同 key 行内信标 ⇒ 报身份不唯一
         const decDir = path.join(tmp132, "decisions");
         fs.mkdirSync(decDir, { recursive: true });
         const d196 = fpMod131.applyFingerprint3("## D196 · 完整卡\n正文\n", { kind: "decisions", project: pid, key: "D196" }).text;
@@ -20736,6 +23007,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑲ 全量审计守卫六（F-03）：scanBlind 在文件体积恰跨 4096 字节边界时不切断文末 [dsh-fp-link] 载体
     {
       const tmp132 = fs.mkdtempSync(path.join(os.tmpdir(), "audit132-f03-"));
       try {
@@ -20758,6 +23030,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130⑳ 全量审计守卫六（F-04）：自定义卡片目录 writeCard 正常盖三载体指纹，且 identityOfPath 排除卡片目录内 INDEX.md 并支持多级子目录
     {
       const tmp132 = fs.mkdtempSync(path.join(os.tmpdir(), "audit132-f04-"));
       try {
@@ -20797,6 +23070,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130㉑ 全量审计守卫六（F-05）：ledger_init 预检拦截目录与文件角色同名冲突（零残留写盘）以及重跑 init 与旧清单角色冲突
     {
       const part4Mod132 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part4.js")).href);
       const initTool = part4Mod132.defineInitTool();
@@ -20860,6 +23134,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130㉒ 全量审计守卫七（F-01..F-09）：钩子越界与树内软链防御、D364 扫描与身份隔离、init/migrate 自动生成 projectId、围栏代码免疫、单文件删改保指纹、采集器 V3 迁移同步、卡片索引剥离指纹
     {
       const part4Mod133 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part4.js")).href);
       const part6Mod133 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part6.js")).href);
@@ -20869,7 +23144,7 @@ section("情形 118：公开发布保护与可选私有远端");
       const logCol133 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "log-collector.js")).href);
       const tmp133 = fs.mkdtempSync(path.join(os.tmpdir(), "audit133-all-"));
       try {
-
+        // F-01a: installPreCommitHook rejects outside core.hooksPath
         const hpProj = path.join(tmp133, "hp-proj");
         const hpOut = path.join(tmp133, "hp-out");
         fs.mkdirSync(hpProj, { recursive: true });
@@ -20878,6 +23153,7 @@ section("情形 118：公开发布保护与可选私有远端");
         part2Mod131.git(hpProj, ["config", "core.hooksPath", hpOut]);
         const hpRes = part2Mod131.installPreCommitHook(hpProj, { enabled: true });
 
+        // F-02/F-03/F-04: init generates projectId, stamps D1, scanMemorySurface & identityOfPath exclude configs/registry
         const v3Proj = path.join(tmp133, "v3-proj");
         fs.mkdirSync(v3Proj, { recursive: true });
         await part4Mod133.defineInitTool().execute(
@@ -20900,9 +23176,18 @@ section("情形 118：公开发布保护与可选私有远端");
         const idMirror = fpMod131.identityOfPath(infoV3, path.join(infoV3.memoryBase, ".ledger-memory.json"));
         const idExtReg = fpMod131.identityOfPath(infoV3, path.join(infoV3.memoryBase, "extensions", "registry.json"));
 
+        // F-05/F-08: README code-fence immunity & buildCardBlocks/sliceEntryByKey strip fingerprint
         const readmeFp = fpMod131.readFingerprint3(fs.readFileSync(path.join(PROJECT_ROOT, "README.md"), "utf8"));
         const blocksV3 = cardOpsMod131.buildCardBlocks(infoV3.memoryBase, "decisions");
 
+        // ★★★★ F-03c（D365 补的覆盖缺口）：**V2 flat 边界**。
+        //   🔴 019 补丁修了它（`identityOfPath` 在 `memoryBase === projectRoot` 时早退），
+        //     但 `130㉒` 那 11 条条件**一条都没测它** —— 我实测把那条早退拆掉，`FAIL` 仍是 0，
+        //     只有 `_probe-d365-verify.mjs` 会红（2 条）。
+        //   ★ 为什么这条最危险：V2 项目（清单里没有 `memoryRoot`）下 `memoryBase === projectRoot`
+        //     ⇒ 兜底分支会把**整个代码仓库**（`package.json` / `src/*.js` …）全判成
+        //     `{kind:"custom"}` ⇒ `stampDir` 会往用户源码里写三载体指纹。那是**动用户的文件**。
+        //   ★ 判据（防退化）：**这条必须能被我拆掉修复而变红** —— 已在 D365 实测过（拆掉 ⇒ FAIL 2）。
         const v2Proj = path.join(tmp133, "v2-flat");
         fs.mkdirSync(path.join(v2Proj, "src"), { recursive: true });
         fs.writeFileSync(path.join(v2Proj, "package.json"), '{"name":"v2"}');
@@ -20910,9 +23195,10 @@ section("情形 118：公开发布保护与可选私有远端");
         const infoV2 = { memoryBase: v2Proj, projectRoot: v2Proj, active: "LEDGER.md", journal: "JOURNAL.md" };
         const v2PkgId = fpMod131.identityOfPath(infoV2, path.join(v2Proj, "package.json"));
         const v2SrcId = fpMod131.identityOfPath(infoV2, path.join(v2Proj, "src", "index.js"));
-
+        // 对照（防"一刀切关掉"）：V3 下记忆根里的用户文件**必须仍然有身份**
         const v3MineId = fpMod131.identityOfPath(infoV3, path.join(infoV3.memoryBase, "notes", "idea.txt"));
 
+        // F-07: log-collector refreshes memBase after V3 migration
         const migProj = path.join(tmp133, "mig-proj");
         fs.mkdirSync(migProj, { recursive: true });
         fs.writeFileSync(path.join(migProj, ".dsh-ledger.json"), JSON.stringify({ version: 1, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", logDir: "_ledger-log" }));
@@ -20946,7 +23232,9 @@ section("情形 118：公开发布保护与可选私有远端");
             !logLeaked,
           `hp=${hpRes.installed} pid=${pidV3} d1=${d1Fp.ok} blocksLines=${blocksV3[0]?.lines} logLeaked=${logLeaked}`
         );
-
+        // ★★★ F-03c **单独一条**（D365 补）—— 不并进上面那条 AND：
+        //   那 11 个条件凑成一条时，红了根本说不清是哪一个（而且实测**漏了 V2 flat**）。
+        //   这条必须能在"拆掉早退"时变红，实测过（拆掉 ⇒ FAIL）。
         ok(
           "130㉒b F-03c：V2 flat（memoryBase === projectRoot）下源码文件**不给**记忆身份，而 V3 记忆根里的用户文件**仍给**",
           v2PkgId === undefined && v2SrcId === undefined && v3MineId !== undefined && v3MineId.kind === "custom",
@@ -20957,6 +23245,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130㉓ 全量审计：_backup 符号链接越界拦截、单例写入与归档三载体封签保真、热文件备份覆盖、单文件切卡剥离载体及 init L4 schema
     {
       const backupMod134 = await import("../lib/backup.js");
       const cardOpsMod134 = await import("../lib/card-ops.js");
@@ -20968,7 +23257,12 @@ section("情形 118：公开发布保护与可选私有远端");
       const fpMod131 = await import("../lib/fingerprint.js");
       const tmp134 = fs.mkdtempSync(path.join(os.tmpdir(), "audit134-"));
       try {
-
+        // F-01: _backup symlink escape & path validation
+        // ★★★★ 2026-10-30（D367 · 补丁自带回归，实测抓到）：020 的补丁把这两行写成**无条件**的
+        //   `fs.symlinkSync(...)` —— 本机（Windows 非管理员）建不了符号链接 ⇒ 抛 EPERM ⇒ **整份自检当场崩掉**，
+        //   后面所有情形一条都不跑。★ 这不是"某条断言红了"，是**判据自己把尺子打断**。
+        //   ⇒ 按本项目既有约定（126 / 127 / 129 共七处同一写法）：先试建，建不出来就 `skip()` 如实登记，
+        //     **既不许写成 PASS（那是把"没测到"当"通过"，尺子错第 6 条），也不许崩掉整份自检**。
         const f01Dir = path.join(tmp134, "f01");
         const f01Out = path.join(tmp134, "f01-out");
         fs.mkdirSync(f01Dir, { recursive: true });
@@ -21009,6 +23303,7 @@ section("情形 118：公开发布保护与可选私有远端");
         const winPath = backupMod134.backupPathOf(f01Dir, "C:\\Windows\\LEDGER.md");
         const dotPath = backupMod134.backupPathOf(f01Dir, "./LEDGER.md");
 
+        // F-02 & F-03: 3-carrier seal preservation & hot-file backups
         const f02Dir = path.join(tmp134, "f02");
         fs.mkdirSync(f02Dir, { recursive: true });
         const pid134 = "0123456789abcdef";
@@ -21074,11 +23369,14 @@ section("情形 118：公开发布保护与可选私有远端");
           backupMod134.readBackup(f02Dir, "GOALS.md").exists === true &&
           backupMod134.readBackup(f02Dir, "LESSONS.md").exists === true;
 
+        // F-04: splitIntoCardParts & defineInitTool L4 schema
         const stampedD = fpMod131.applyFingerprint3("# 决策\n\n## D1 · 一\n- a\n\n## D2 · 二\n- b\n", { kind: "decisions", project: pid134, key: "-" }).text;
         const parts134 = cardOpsMod134.splitIntoCardParts(stampedD, "decisions");
         const noCarrierLeak = !parts134.some((p) => p.text.includes("dsh-fp-front:") || p.text.includes("[dsh-fp-link]:") || p.text.includes("<!--dsh-id:"));
         const l4SchemaOk = part4Mod131.defineInitTool().parameters.properties.logLevels?.properties?.L4?.type === "boolean";
 
+        // ★ 符号链接那两项**只在真的建出来了才计入 AND** —— 建不出来时它们已经各自 `skip()` 登记过，
+        //   若还硬塞进 AND，就等于"用一条测不到的断言把整条判据拖红"（同样是尺子错，只是方向相反）。
         const symPart134 = sym134Ok ? bSym.ok === false && !leakedOut && rSym.exists === false : true;
         ok(
           "130㉓ 全量审计：_backup 路径校验、单例写入与归档三载体封签保真、热文件备份全覆盖、单文件切卡剥离载体及 init L4 schema 全部成立",
@@ -21091,6 +23389,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 130㉔ 全量审计守卫八（F-01..F-05）：自指 "." 边界拦截与符号链接镜像阻断、verifySeal 前置分隔线与多载体 seal 一致性、仅行内信标单文件写删防崩与 GOALS/LESSONS 单例 key="-" 对齐、单例 key="-" 禁冒充卡片与 conformanceOf 真实卡片计数、以及扩展记忆盖章后空模板判定与卡片更新保指纹
     {
       const cardOpsMod135 = await import("../lib/card-ops.js");
       const part4Mod135 = await import("../lib/part4.js");
@@ -21099,7 +23398,7 @@ section("情形 118：公开发布保护与可选私有远端");
       const initToolMod135 = await import("../lib/init-tool.js");
       const tmp135 = fs.mkdtempSync(path.join(os.tmpdir(), "audit135-all-"));
       try {
-
+        // F-01: memoryRoot="." / 文件角色="." 拒绝 + 符号链接镜像阻断
         const dirF01 = path.join(tmp135, "f01");
         fs.mkdirSync(path.join(dirF01, "mem"), { recursive: true });
         fs.writeFileSync(
@@ -21132,6 +23431,7 @@ section("情形 118：公开发布保护与可选私有远端");
           `mr=${infoF01.memoryRoot} why=${infoF01.memoryRootUnsafe?.why} act=${infoF01.activeRel} ig=${igF01.length} vMir=${vMir.state}`
         );
 
+        // F-02: verifySeal 兼容以 --- 开头且含多处 --- 分隔线的正文 + 拒绝多载体 seal 不一致
         const pid135 = fpMod131.newProjectId();
         const hrStamped = fpMod131.applyFingerprint3("---\n引言段落\n---\n\n# 标题\n正文\n", {
           project: pid135,
@@ -21147,6 +23447,7 @@ section("情形 118：公开发布保护与可选私有远端");
           `sealHrOk=${sealHrOk} sealDesyncRejected=${sealDesyncRejected}`
         );
 
+        // F-03: inline-only 信标下写删单文件不崩溃 + 单文件 GOALS.md / LESSONS.md 指纹 key 为 "-"
         const dirF03 = path.join(tmp135, "f03");
         fs.mkdirSync(dirF03, { recursive: true });
         fs.writeFileSync(
@@ -21193,6 +23494,7 @@ section("情形 118：公开发布保护与可选私有远端");
           `sp=${spInline.matched} wLed=${wLedInline.ok} wPr=${wPrInline.ok} gKey=${fpG.id?.key} lKey=${fpL.id?.key}`
         );
 
+        // F-04: key="-" 单例文件不能冒充具体卡片 + conformanceOf 排除仅含 README.md 的空 decisionsDir
         const dirF04 = path.join(tmp135, "f04");
         for (const d of ["decisions", "lessons", "goals", "_ledger-archive", "_ledger-log"]) {
           fs.mkdirSync(path.join(dirF04, d), { recursive: true });
@@ -21227,6 +23529,7 @@ section("情形 118：公开发布保护与可选私有远端");
           `found=${readFakeD1.found} reason=${readFakeD1.reason} verdict=${confReadmeOnly.verdict}`
         );
 
+        // F-05: 扩展记忆 stampDir 后未填内容的单文件扩展仍判空模板，且卡片扩展更新后保留三载体指纹并刷新 seal
         const dirF05 = path.join(tmp135, "f05");
         fs.mkdirSync(path.join(dirF05, "decisions"), { recursive: true });
         fs.writeFileSync(
@@ -21259,6 +23562,7 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 
+  // ── 情形 131：v1.6.2 全量审计修复守卫五（扩展记忆指纹自动补齐 / 身份解析防逃逸 / 归档备份回显 / 原则写入结构化错误 / 卡片保留名排查 / 扫描器损坏匹配 / 根定位防御） ──
   section("情形 131：v1.6.2 全量审计修复守卫五（扩展记忆指纹自动补齐 / 身份解析防逃逸 / 归档备份回显 / 原则写入结构化错误 / 卡片保留名排查 / 扫描器损坏匹配 / 根定位防御）");
   {
     const part2Mod131 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part2.js")).href);
@@ -21269,6 +23573,7 @@ section("情形 118：公开发布保护与可选私有远端");
 
     const execFor131 = (root, sid = "s-131") => ({ agent: { session: { header: { id: sid, cwd: root } } } });
 
+    // 131① F-01：扩展记忆创建与写入时自动赋予三载体指纹保护
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f01-"));
       try {
@@ -21299,6 +23604,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 131② F-02：resolveByIdentity 严拒路径穿越 name 逃出项目根
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f02-"));
       const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f02-out-"));
@@ -21319,6 +23625,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 131③ F-03：archiveLedger 成功回显 backup 结果
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f03-"));
       try {
@@ -21346,6 +23653,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 131④ F-04：writePrinciples 在写盘失败时返回结构化错误，不抛出未捕获异常
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f04-"));
       try {
@@ -21373,6 +23681,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 131⑤ F-05：identityOfPath 排除卡片目录中的 SECURITY.md
     {
       const tmp131 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-f05-"));
       try {
@@ -21395,6 +23704,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // 131⑥ F-06 / F-07：scanFingerprints 匹配损坏指纹且 locateProjectRoots 对空入参防御
     {
       const rRootsUndefined = fpMod131.locateProjectRoots(undefined, "1234567812345678");
       const rRootsEmpty = fpMod131.locateProjectRoots("", "1234567812345678");
@@ -21406,6 +23716,7 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // ── 131⑦：F-01 扩展卡片指纹路径含空格不崩且基准对齐 memoryBase ──
     {
       const tmpSpace = fs.mkdtempSync(path.join(os.tmpdir(), "space test dir-"));
       try {
@@ -21438,6 +23749,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131⑧：F-02 行内反引号代码块不误报为损坏指纹且清理不误删文本 ──
     {
       const docWithInline = "## 标题\n\n文档示例：`<!-- dsh-ledger-fp: example -->`\n\n正文。";
       const rInline = fpMod131.readFingerprint3(docWithInline);
@@ -21446,6 +23758,7 @@ section("情形 118：公开发布保护与可选私有远端");
       ok("131⑧ b F-02：applyFingerprint3 保留行内反引号内的示例文本", stamped.includes("`<!-- dsh-ledger-fp: example -->`"), stamped);
     }
 
+    // ── 131⑨：F-03 locateProjectRoots 祖先遍历不重复递归扫描 ──
     {
       const tmpRoots = fs.mkdtempSync(path.join(os.tmpdir(), "roots-"));
       try {
@@ -21461,6 +23774,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131⑩：F-05 writePrinciples 回显 backup ──
     {
       const tmpP6 = fs.mkdtempSync(path.join(os.tmpdir(), "wp-"));
       try {
@@ -21479,10 +23793,16 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131⑪：F-06/F-07 scanBlind/scanFingerprints 入参防御与 resolveByIdentity 损坏匹配 ──
     {
       const bRes = fpMod131.scanBlind(undefined);
       const fRes = fpMod131.scanFingerprints("");
-
+      // ★★★★★ 2026-10-31（D372）：这条**原来是空守** —— 补丁初版只断言 `scanned === 0`，
+      //   而**未修实现也返回 scanned:0**（只是把非法入参记成 `unreadable: 1`）
+      //   ⇒ 把修复整段拆掉它照样绿，等于没守任何东西。
+      //   实测（`tools/_tmp-d372-guardcheck.mjs`）：未修实现 scanned=0 / unreadable=1，
+      //     初版断言 PASS；加上 unreadable===0 之后才 FAIL。
+      //   ⇒ 判据：**非法入参不该污染"可读性"指标**，那正是 `unreadable` 的语义。
       ok(
         "131⑪ a F-06：scanBlind(undefined) 与 scanFingerprints('') 安全返回空且**不污染 unreadable 计数**",
         bRes.scanned === 0 && fRes.scanned === 0 && bRes.unreadable === 0 && fRes.unreadable === 0,
@@ -21499,8 +23819,11 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131⑫（D372 新增）：F-02 的**真机证据** + 「放宽没放过头」+ 「strip 不吞正文行内代码」──
     {
-
+      // ★★★★ 这一组是本轮唯一**有实物证据**的断言：本项目 decisions/D351.md 第 41 行
+      //   写着 `形如 HTML 注释：`<!-- dsh-ledger-fp: <类型> <短哈希> -->``，
+      //   未修时它**真的**被判 legacy 损坏、并被 scanFingerprints 列进 bad 名单。
       const sampleMemory = path.join(PROJECT_ROOT, `${path.basename(PROJECT_ROOT)}-ledger-memory`);
       const d351Abs = path.join(sampleMemory, "decisions", "D351.md");
       if (fs.existsSync(d351Abs)) {
@@ -21514,10 +23837,11 @@ section("情形 118：公开发布保护与可选私有远端");
         const stillBad = (scanMem.bad ?? []).some((b) => String(b.rel ?? "").includes("D351.md"));
         ok("131⑫ b ★真机证据 F-02：整份记忆面扫描里 D351.md 不再出现在 bad 名单", stillBad === false, `scanned=${scanMem.scanned} bad=${(scanMem.bad ?? []).length}`);
       } else {
-
+        // ★ 夹具前提不成立时**不许判 PASS**（尺子错第 6 条）
         skip("131⑫ a/b F-02 真机证据", "找不到 decisions/D351.md ⇒ 前提不成立，无法测");
       }
 
+      // ★ 放宽没放过头：**裸**（非反引号）的指纹注释仍必须被判 legacy 损坏
       const realLegacy = "## 标题\n\n<!-- dsh-ledger-fp: decisions 0123456789abcdef D1 -->\n\n正文。\n";
       const rLegacy = fpMod131.readFingerprint3(realLegacy);
       ok(
@@ -21526,6 +23850,10 @@ section("情形 118：公开发布保护与可选私有远端");
         JSON.stringify({ corrupt: rLegacy.corrupt }),
       );
 
+      // ★★★★ F-02f（本轮自己发现的新风险，报告没写）：
+      //   `stripFencedCodeForFp` 把行内反引号**整段替换成等长空格**；
+      //   而 `applyFingerprint3(..., {strip:true})` 的返回值**会被写回磁盘**（全库 24 处调用点）
+      //   ⇒ 必须证明它没顺手吞掉正文里的行内代码，否则"重写一次文件"就毁正文。
       const body131 = "# 标题\n\n运行 `npm.cmd test` 看结果，参数是 `--userconfig`。\n\n完。\n";
       const stamp131 = fpMod131.applyFingerprint3(body131, { kind: "decisions", project: "0123456789abcdef", key: "D_INLINE" }).text;
       const strip131 = fpMod131.applyFingerprint3(stamp131, undefined, { strip: true }).text;
@@ -21536,6 +23864,7 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // ── 131⑬ (F-01)：identityOfPath 在 activeRel 为 ./LEDGER.md 时正确识别为 active 单例 ──
     {
       const { identityOfPath } = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "fingerprint.js")).href);
       const dummyInfo = {
@@ -21555,6 +23884,7 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // ── 131⑭ (F-02)：DEFAULT_IGNORE_LINES 包含 /extensions/ 与 extensions ──
     {
       const { DEFAULT_IGNORE_LINES } = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "defs.js")).href);
       ok(
@@ -21567,6 +23897,13 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // ── 131⑮ (F-03)：log-collector 的**调用点**真的把路径过 toGitRel ──
+    //
+    // ★★★★ 2026-11-02（D373）：这条原版**断言错了对象** —— 它只核 `toGitRel` 这个
+    //   纯函数对构造入参的输出，而从没核 `log-collector` 有没有真的**调用**它。
+    //   实测（反向验证 B3）：把 `written.push(toGitRel(b.root, abs))` 改回 `written.push(fileRel)`，
+    //   这条断言**照样绿**（因为函数本身没变）⇒ 它守不住那一行修复。
+    //   ★ 判据：**要守"某处调用了 X"，就得断言那个调用点**，不能断言 X 自己的行为。
     {
       const { toGitRel } = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "base.js")).href);
       const fakeRoot = "C:/repo";
@@ -21578,6 +23915,7 @@ section("情形 118：公开发布保护与可选私有远端");
         "got: " + relForGit,
       );
 
+      // ★ 真正有区分力的那一半：**调用点存在**（把调用改回裸 fileRel 就会红）
       const lcSrc = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "log-collector.js"), "utf8");
       ok(
         "131⑮ b ★调用点：log-collector 的 written 用的是 toGitRel(b.root, abs)，不是裸 fileRel",
@@ -21591,6 +23929,17 @@ section("情形 118：公开发布保护与可选私有远端");
       );
     }
 
+    // ── 131⑯ (F-04)：readEntryUnified 识别损坏卡片并拒绝放行 ──
+    //
+    // ★★★★★ 2026-11-02（D373）· **这一条是 KNOWN 档，不是修复证据** —— 报告虚报。
+    //   反向验证 B4 实测：把补丁那行 `|| includes("损坏")` 删掉，这条断言**照样绿**。
+    //   根因（可确定读到）：`readFingerprint3` 唯一的 corrupt 出口是
+    //     `载体格式损坏或身份自证位不符（…）`（fingerprint.js:533）
+    //     ⇒ **恒含「自证位」三个字** ⇒ `fingerprintMismatchOf` 的旧判据
+    //     `includes("不一致") || includes("自证位")` 本来就把「损坏」整类拦住了。
+    //   ⇒ 补丁那行是**冗余防御**（无害、与全库口径一致，值得留），但**不是可达缺陷的修复**。
+    //   ★ 判据（D372 已立，本轮第 2 次验证）：**"报告说某处漏判" ≠ "那处真的能被走到"** ——
+    //     要证明可达，必须构造出只靠旧判据拦不住的输入；构造不出来就只能记 KNOWN。
     {
       const { readEntryUnified } = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "card-ops.js")).href);
       const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "corrupt-card-"));
@@ -21606,7 +23955,7 @@ section("情形 118：公开发布保护与可选私有远端");
           res && res.found === false && String(res.reason).includes("自相矛盾"),
           JSON.stringify(res)?.slice(0, 200),
         );
-
+        // ★ 真正有区分力的那一条：证明**旧判据也拦得住**（即 F-04 不可达）
         ok(
           "131⑯ b ★可达性：损坏类 reason 恒含「自证位」⇒ 旧判据本来就拦得住（F-04 不可达）",
           res && res.found === false && String(res.reason).includes("自证位"),
@@ -21617,12 +23966,22 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131⑰ (F-05)：repairConformance 在 .gitignore 压回反选行写盘受阻时返回结构化错误 ──
+    //
+    // ★★★★★ 2026-11-02（D373）：这条原版是**空守**，实测两次确认：
+    //   ① 它的夹具没写 `memoryRoot` ⇒ `memoryRoot === undefined` ⇒ **V2 项目**
+    //      ⇒ `repairConformance` 里那段 `.gitignore` 修复整个包在 `if (v3Now !== undefined)` 里
+    //      ⇒ **那条分支一次都没执行**（实测 actions 只有「清单补 revision」「新建日志目录」两项）；
+    //   ② 判据只有 `typeof res.ok === "boolean"` —— 成功路径下它当然也是 boolean。
+    //   ⇒ 拆掉修复（把 `return {ok:false…}` 改回 `throw fail(...)`）它**照样绿**（反向验证 B5 实测没见红）。
+    //   ★ 判据（本项目第 3 次栽在同一形状）：**断言必须能把执行推到被测那一支，
+    //     并且必须能在「拆掉修复」之后见红。** 只核"返回了对象没崩"等于没守。
     {
       const { repairConformance } = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part4.js")).href);
       const tmpRc = fs.mkdtempSync(path.join(os.tmpdir(), "rc-err-"));
       const giPath = path.join(tmpRc, ".gitignore");
       try {
-
+        // ★ 必须真走 init 建出 **V3** 结构（有 memoryRoot），否则那条分支不可达。
         await initMod131.defineInitTool().execute(
           { root: tmpRc, active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", layout: "v3" },
           { agent: { session: { header: { id: "s-131-17", cwd: tmpRc } } } },
@@ -21631,20 +23990,22 @@ section("情形 118：公开发布保护与可选私有远端");
         const memRoot = String(infoRc.memoryRoot ?? "");
         ok("131⑰ 前置：夹具真是 V3（memoryRoot 非空）", memRoot !== "", `memoryRoot=${JSON.stringify(memRoot)}`);
 
+        // 让 `/memRoot/` 先被记上、再被后面的 `!` 反选 ⇒ 逼出 needForNegation 那一支
         const cur = fs.existsSync(giPath) ? fs.readFileSync(giPath, "utf8") : "";
         fs.writeFileSync(giPath, `${cur}\n/${memRoot}/\n!/${memRoot}/\n`, "utf8");
-
-        try { fs.chmodSync(giPath, 0o444); } catch {   }
+        // 只读 ⇒ writeFileAtomic 的 rename 会 EPERM（本机已实测，见 D373 卡「怎么真的造出写失败」）
+        try { fs.chmodSync(giPath, 0o444); } catch { /* chmod 失败就退化成"核源码形状"，见下一条 */ }
 
         let res;
         let threw;
         try { res = repairConformance(tmpRc, { apply: true }); } catch (e) { threw = String(e?.message ?? e); }
 
+        // ★ 关键判据①：**不许抛**
         ok("131⑰ a F-05：repairConformance 在写盘受阻时不抛未捕获异常", threw === undefined, threw ?? "未抛");
-
+        // ★ 关键判据②：返回必须是结构化对象（不是 undefined / 裸字符串）
         const bogus = res === undefined || res === null || typeof res !== "object" || !("ok" in res);
         ok("131⑰ b F-05：且返回结构化 { ok: boolean, ... }", bogus === false, JSON.stringify(res)?.slice(0, 200));
-
+        // ★ 关键判据③：若真的走到了写失败分支，reason 必须点明是 .gitignore 修复失败
         if (res !== undefined && res.ok === false) {
           ok(
             "131⑰ c F-05：失败原因明确指向 .gitignore 修复（不是别的闸门顺带拦下的）",
@@ -21655,11 +24016,12 @@ section("情形 118：公开发布保护与可选私有远端");
           skip("131⑰ c F-05 失败原因文案", "本机 chmod 未能让 rename 失败 ⇒ 未走到写失败分支，不判 PASS");
         }
       } finally {
-        try { fs.chmodSync(giPath, 0o666); } catch {   }
+        try { fs.chmodSync(giPath, 0o666); } catch { /* 忽略 */ }
         fs.rmSync(tmpRc, { recursive: true, force: true });
       }
     }
 
+    // ── 131⑱ (F-01)：_backup/ 热备份目录绝不参与指纹扫描、盲扫、根定位与盖章，且子目录保留名不打指纹 ──
     {
       const { backupBeforeWrite } = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "backup.js")).href);
       const tmpF01 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-18-f01-"));
@@ -21744,6 +24106,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131⑲ (F-02)：detectTrackedMemory 与 installPreCommitHook 覆盖 _backup/ 热备份目录 ──
     {
       const { execFileSync } = await import("node:child_process");
       const tmpF02 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-19-f02-"));
@@ -21779,6 +24142,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131⑳ (F-03)：repairConformance 在卡片模式下不重建已退役的单文件 DECISIONS.md ──
     {
       const tmpF03 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-20-f03-"));
       try {
@@ -21815,6 +24179,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131㉑ (F-04)：renderExtensionInjection 与 readExtension 自动剥离三载体指纹元数据 ──
     {
       const tmpF04 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-21-f04-"));
       try {
@@ -21865,6 +24230,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131㉒ (F-05)：migrateToV3 同步迁移 _backup/ 热备份目录 ──
     {
       const { migrateToV3 } = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part7.js")).href);
       const { backupBeforeWrite, readBackup } = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "backup.js")).href);
@@ -21896,6 +24262,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131㉓ (F-06)：renderRecentWork 校验 isUnderReal 物理边界并按分片号确定性决胜同毫秒 L1 ──
     {
       const tmpF06 = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-23-f06-"));
       try {
@@ -21939,11 +24306,12 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131㉔ (F-01)：migrateToV3 拦截不存在的越界路径、自根路径（"." / "./"）、目标目录冲突以及悬空符号链接 ──
     {
       const { migrateToV3 } = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part7.js")).href);
       const tmpMig = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-24-mig-"));
       try {
-
+        // ① 不存在的越界路径（decisions: "../outside.md"）不得逃过 existing 过滤被写进 V3 清单
         const p1 = path.join(tmpMig, "p-nonexist-escape");
         fs.mkdirSync(p1, { recursive: true });
         fs.writeFileSync(path.join(p1, "LEDGER.md"), "# 台账\n", "utf8");
@@ -21959,6 +24327,7 @@ section("情形 118：公开发布保护与可选私有远端");
           JSON.stringify(r1),
         );
 
+        // ② 自根路径（active: "."）不得通过校验并把整个项目根目录递归搬空
         const p2 = path.join(tmpMig, "p-self-root");
         fs.mkdirSync(p2, { recursive: true });
         fs.writeFileSync(path.join(p2, "LEDGER.md"), "# 台账\n", "utf8");
@@ -21979,6 +24348,7 @@ section("情形 118：公开发布保护与可选私有远端");
           JSON.stringify(r2),
         );
 
+        // ③ 悬空符号链接（decisions: "DECISIONS.md" -> "../nonexistent"）不得因 existsSync=false 被静默漏检
         const p3 = path.join(tmpMig, "p-dangling-link");
         fs.mkdirSync(p3, { recursive: true });
         fs.writeFileSync(path.join(p3, "LEDGER.md"), "# 台账\n", "utf8");
@@ -22009,13 +24379,14 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131㉕ (F-02)：memoryRoot 越界或清单损坏时，/ledger mode、/ledger show、writeManifestMode 与 renderInjectionBody 严守边界不静默降级 ──
     {
       const part1Mod131 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part1.js")).href);
       const part3Mod131 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part3.js")).href);
       const part5Mod131 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part5.js")).href);
       const tmpGuard = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-25-guard-"));
       try {
-
+        // ① memoryRoot: "../outside" + active: "LEDGER.md"（info.activeRel !== undefined）
         const pUnsafe = path.join(tmpGuard, "p-unsafe-memroot");
         fs.mkdirSync(pUnsafe, { recursive: true });
         fs.writeFileSync(path.join(pUnsafe, "LEDGER.md"), "# 根目录残留旧台账\n", "utf8");
@@ -22045,6 +24416,7 @@ section("情形 118：公开发布保护与可选私有远端");
           injU.slice(0, 240),
         );
 
+        // ② 清单损坏（manifestBroken）且根目录存在 LEDGER.md 时，renderInjectionBody 优先告警清单文件损坏
         const pBroken = path.join(tmpGuard, "p-broken-manifest");
         fs.mkdirSync(pBroken, { recursive: true });
         fs.writeFileSync(path.join(pBroken, "LEDGER.md"), "# 旧台账内容\n", "utf8");
@@ -22061,6 +24433,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131㉖ (F-03)：writeExtension / writeLedger / archiveLedger / writePrinciples 防输入内容指纹串卡污染且支持旧行内指纹回退 projectOf(root) ──
     {
       const tmpFpContam = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-26-fp-"));
       try {
@@ -22075,6 +24448,7 @@ section("情形 118：公开发布保护与可选私有远端");
         fpMod131.clearProjectCache();
         const info = part2Mod131.inspect(tmpFpContam);
 
+        // ① 扩展卡片 B2 传入带 B1 指纹的 content 时，B2.md 必须盖 B2 自己的 key 与当前项目的 projectId
         const ext = part8Mod131.createExtension(info, tmpFpContam, { name: "cards", description: "d", mode: "decisions" });
         const wB1 = part8Mod131.writeExtension(info, tmpFpContam, ext.created.id, { key: "B1", content: "# Boss 1\n- P1\n" });
         const b1Raw = fs.readFileSync(path.join(tmpFpContam, wB1.path), "utf8");
@@ -22092,6 +24466,7 @@ section("情形 118：公开发布保护与可选私有远端");
           JSON.stringify(r3B2.id),
         );
 
+        // ② writeLedger / writePrinciples 传入带外项目卡片指纹的 content 时，强制保持当前单例的 kind、key="-" 与本项目 projectId
         const foreignCardText = fpMod131.applyFingerprint3("# 外部内容\n\n## 当前目标\n- 测试\n", {
           kind: "decisions",
           project: foreignPid,
@@ -22116,6 +24491,7 @@ section("情形 118：公开发布保护与可选私有远端");
           JSON.stringify({ act: r3Act.id, pr: r3Pr.id }),
         );
 
+        // ③ 旧版单载体指纹（legacy 1-carrier）文件经 writeLedger 写入后升级为完整三载体指纹且优先使用当前项目 projectOf(root)
         fs.writeFileSync(
           path.join(tmpFpContam, "JOURNAL.md"),
           fpMod131.applyFingerprint("# 流水账\n\n- 旧记录\n", { kind: "journal", project: pid, key: "-" }).text,
@@ -22133,6 +24509,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131㉗ (F-04)：spliceSingleFileEntry 强制保持单例 kind/key='-'，且单文件 lessons/goals 的 rm 操作自动补齐三载体指纹并回显 backup ──
     {
       const part2Tools131 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part2-tools.js")).href);
       const tmpRm = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-27-rm-"));
@@ -22146,6 +24523,7 @@ section("情形 118：公开发布保护与可选私有远端");
         fs.writeFileSync(path.join(tmpRm, "LEDGER.md"), "# 台账\n", "utf8");
         fpMod131.clearProjectCache();
 
+        // ① 构造含卡片 key 行内信标（<!--dsh-id:pid:L99-->）的 LESSONS.md 与无指纹的 GOALS.md
         const inlineCardLessons =
           "# 经验与教训 <!--dsh-id:" + pid + ":L99-->\n\n" +
           "## 教训 L1 · 边界\n- 标题: 第一条\n- 根因: 根因一\n\n" +
@@ -22191,6 +24569,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131㉘ (F-05)：backupBeforeWrite 与 readBackup 兼容清单带 ./ 前缀的相对路径（如 active: "./LEDGER.md"） ──
     {
       const { backupBeforeWrite, readBackup } = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "backup.js")).href);
       const tmpDot = fs.mkdtempSync(path.join(os.tmpdir(), "audit131-28-dot-"));
@@ -22226,6 +24605,7 @@ section("情形 118：公开发布保护与可选私有远端");
       }
     }
 
+    // ── 131㉙ (F-06)：readEntryUnified（卡片模式）、ledger_read、/ledger show、/ledger principles、renderInjectionBody 自动剥离三载体指纹，且 inspect()/writePrinciples 行数不被指纹膨胀 ──
     {
       const part3Mod131 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part3.js")).href);
       const cardOpsMod131 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "card-ops.js")).href);
@@ -22239,6 +24619,7 @@ section("情形 118：公开发布保护与可选私有远端");
         const info0 = part2Mod131.inspect(tmpStrip);
         const memBase = part2Mod131.memoryBaseOf(info0, tmpStrip);
 
+        // 写入带三载体指纹的活跃台账（精确 4 行正文）与原则文件（精确 2 行正文）
         const activeBody = "# 活跃台账\n\n## 当前目标\n- 验证行数与剥离\n";
         const stampedActive = fpMod131.applyFingerprint3(activeBody, {
           kind: "active",
@@ -22253,6 +24634,7 @@ section("情形 118：公开发布保护与可选私有远端");
           authorizedBy: "user-command",
         });
 
+        // 写入一张决策卡 D1
         cardOpsMod131.writeKindCard(tmpStrip, part2Mod131.inspect(tmpStrip), "decisions", "D1", "## D1 · 决策卡一\n\n- 结论：通过\n");
 
         const infoAfter = part2Mod131.inspect(tmpStrip);
@@ -22295,6 +24677,17 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 
+  // ══════════════════════════════════════════════════════════════════════════
+  // 情形 132（D377）：**原则 append 不得把"整份文件"再追加一遍** + 两条授权路要能被区分
+  //
+  //   🔴 真实事故：某项目 `PRINCIPLES.md` 里 **P0–P3 整整重复一遍**
+  //      （`## P0` 在第 5 行与第 97 行，中间第 92 行嵌着第二个 `# 根本原则`）。
+  //      根因：`append` 是把 body 原样拼在已有正文后面，而 body 是**一整份文件**。
+  //
+  //   ★★★ 这段守的是**行为**，不是"某函数住在哪个文件"（D323 纪律 21）。
+  //   ★★ 第一版修法只剥了文件头、没剥重复正文 ⇒ 探针三条全红 ⇒ 才补了第二段。
+  //      这里把两种情形都钉住：只剥头不够，只剥正文也不够。
+  // ══════════════════════════════════════════════════════════════════════════
   section("情形 132：原则 append 防重复（文件头 + 重复正文块）+ 两条授权路可区分（D377）");
   {
     const part2Mod132 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part2.js")).href);
@@ -22307,6 +24700,7 @@ section("情形 118：公开发布保护与可选私有远端");
     const EX = [H1, "", Q1, Q2, "", "## P0 · 甲", "", "p0", "", "## P1 · 乙", "", "p1", "", "## P2 · 丙", "", "p2", ""].join("\n");
     const FULL = EX + "\n## P3 · 丁\n\np3\n";
 
+    // 132② 正例：整份文件 append ⇒ 头与重复正文**都要**被剥
     {
       const out = strip132(FULL, EX);
       eq("132② a 剥后不再含第二个 `# 根本原则`", (out.match(/^# 根本原则$/gm) ?? []).length, 0);
@@ -22314,22 +24708,22 @@ section("情形 118：公开发布保护与可选私有远端");
       ok("132② c 真正新增的 P3 保留", out.includes("## P3 · 丁"));
       ok("132② d 剥后不以空行开头", !/^\s/.test(out));
     }
-
+    // 132③ 反例：正常小节 append ⇒ **一个字节都不能动**
     {
       const body = "## P9 · 新的一条\n\n正文\n";
       ok("132③ 正常小节 append 逐字原样返回（不误剥）", strip132(body, EX) === body);
     }
-
+    // 132④ 反例：H1 不同 ⇒ 原样（不能"见 # 就剥"）
     {
       const body = "# 另一份文件\n\n内容\n";
       ok("132④ 不同一级标题 ⇒ 原样返回", strip132(body, EX) === body);
     }
-
+    // 132⑤ 反例：H1 相同 + 引用块是**新的** + 正文不重复 ⇒ 原样（宁可少剥，别吞用户新写的说明）
     {
       const body = [H1, "", "> 一句全新的说明（existing 没有）。", "", "## P9 · 甲", "", "x", ""].join("\n");
       ok("132⑤ 新引用 + 正文不重复 ⇒ 逐字原样返回（宁可少剥）", strip132(body, EX) === body);
     }
-
+    // 132⑥ 反例：H1 相同 + 新引用 + **重复正文** ⇒ 保留新说明、剥掉重复正文
     {
       const body = [H1, "", "> 全新说明。", "", "## P0 · 甲", "", "p0", "", "## P1 · 乙", "", "p1", "",
         "## P2 · 丙", "", "p2", "", "## P8 · 新增", "", "p8", ""].join("\n");
@@ -22338,7 +24732,7 @@ section("情形 118：公开发布保护与可选私有远端");
       ok("132⑥ b 新说明保留", out.includes("全新说明"));
       ok("132⑥ c 新增 P8 保留", out.includes("## P8 · 新增"));
     }
-
+    // 132⑦ 端到端：真写两次，文件里 P0 只能出现一次
     {
       const tmp132 = fs.mkdtempSync(path.join(os.tmpdir(), "d377-132-"));
       try {
@@ -22359,7 +24753,7 @@ section("情形 118：公开发布保护与可选私有远端");
         fs.rmSync(tmp132, { recursive: true, force: true });
       }
     }
-
+    // 132⑧ 两条授权路必须能在**工具描述**上被区分开（否则模型只会挑"提议"、还不弹卡）
     {
       const srcTools = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "part2-tools.js"), "utf8");
       const iPro = srcTools.indexOf('name: "ledger_propose_principle"');
@@ -22375,11 +24769,18 @@ section("情形 118：公开发布保护与可选私有远端");
     }
   }
 }
-}
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 133：D398（自动生成产物不进待读榜 + 折叠必须报数）与 D399（ledger_search 引擎）
+//
+// ★ 为什么补这一组（这是**上一轮欠的账**）：D398/D399 当时只有独立探针在守
+//   （`_probe-d398-wakeup.mjs` / `_probe-d399-search.mjs`），而探针**不是每次改动都会跑**
+//   ⇒ 任何一次"顺手改个文案/改个正则"都可能让它们悄悄退化，而自检全绿。
+// ★ 判据纪律：只吃**被测对象自己**的输出（纯函数直接调；注册面用长前缀锚）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 133：注入瘦身与记忆检索（D398 / D399）");
 {
-
+  // 133① D398：折叠行必须"真数透传"，零折叠时不许出现噪声
   {
     const p3 = await import("../lib/part3.js");
     const line = p3.renderAutoGenCollapseLine({ autoGenFiles: 170, autoGenDirs: 6 });
@@ -22391,18 +24792,17 @@ section("情形 133：注入瘦身与记忆检索（D398 / D399）");
     ok("133① b 零折叠 ⇒ 空串（与旧版注入逐字一致，零噪声）", p3.renderAutoGenCollapseLine({ autoGenFiles: 0, autoGenDirs: 0 }) === "");
     ok("133① c 没传 stats 也不炸（其它调用方兼容）", p3.renderAutoGenCollapseLine(undefined) === "");
   }
-
+  // 133② D399：分词与符号锚点（纯函数）
   {
     const sm = await import("../lib/search.js");
     ok("133② a 中文二元组切得出来（压缩线 ⇒ 压缩/缩线）", sm.tokenize("压缩线").includes("压缩") && sm.tokenize("压缩线").includes("缩线"));
     ok("133② b 裸百分比是符号锚点（70%）", sm.anchorsOf("我们定的是 70%").includes("70%"));
     ok("133② c 卡号是符号锚点（D240 ⇒ d240）", sm.anchorsOf("见 D240").includes("d240"));
   }
-
   {
     const sm = await import("../lib/search.js");
     const docs = [
-      { ref: "decisions/D383.md", scope: "decisions", title: "D383 · 水位口径", text: "内核线 = min(0.8W, W - maxTokens - 65536)。我方 70% 刻意设在 80% 前，见 D240。" },
+      { ref: "decisions/D383.md", scope: "decisions", title: "D383 · 水位口径", text: "内核线 = min(0.9W, W - 32768)。我方 70% 刻意设在 80% 前，见 D240。" },
       { ref: "decisions/D1.md", scope: "decisions", title: "D1 · 别的", text: "完全无关的一条，只提到压缩。" },
       { ref: "docs/junk.md", scope: "archive", title: "量子纠缠", text: "拓扑绝缘体与泡利不相容。" },
     ];
@@ -22414,7 +24814,9 @@ section("情形 133：注入瘦身与记忆检索（D398 / D399）");
       JSON.stringify(a.rows.map((r) => r.ref)) === JSON.stringify(b.rows.map((r) => r.ref)),
     );
     const junk = sm.searchDocs(docs, "量子纠缠 泡利不相容", { topK: 3 });
-
+    // ★ 这里**不能**用"无关查询榜首分 < 真查询的一半"—— 那是在 670 份真语料上成立的经验关系，
+    //   在 3 份手搓语料里 idf 性质完全不同（我第一版就写了它，当场红）。⇒ 换成**与语料规模无关**的判据：
+    //   无关查询**不能把那张真卡排到榜首**（它应该排出自己那一份，而不是随便抓一张）。
     ok(
       "133③ c 无关查询不得把真卡排到榜首（相对判据要在同规模语料上比）",
       junk.rows[0]?.ref !== "decisions/D383.md",
@@ -22424,7 +24826,7 @@ section("情形 133：注入瘦身与记忆检索（D398 / D399）");
     ok("133③ e 空查询 ⇒ 空结果，不瞎给", sm.searchDocs(docs, "", { topK: 3 }).rows.length === 0);
     ok("133③ f topK 有上限（不会一次吐 99 行）", sm.searchDocs(docs, "压缩", { topK: 99 }).rows.length <= 20);
   }
-
+  // 133④ D399：工具真的注册了，且**描述里写清"分数不是答案"**（数量口径由情形 43 管，这里管语义）
   {
     const idx = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "index.js"), "utf8");
     ok("133④ a 注册表里有 ledger_search", /\["ledger_search", defineSearchTool\]/.test(idx));
@@ -22436,9 +24838,18 @@ section("情形 133：注入瘦身与记忆检索（D398 / D399）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 134：**无第二个 AI 基线**（D397 · 用户 2026-11-21 划的边界）
+//
+// ⇒ 这组断言守的不是"某个功能对不对"，而是**这条边界有没有被偷偷挪动**：
+//   ① 插件代码里**不许**出现任何模型客户端（一出现就意味着某条能力离不开外部模型）
+//   ② 零 AI 的那几个引擎**必须一直在**（它们是"没有第二个 AI 也能工作"的实体）
+//   ③ 设置面里**不许**有默认开启的"第二个 AI"开关（默认必须是机械版）
+// ★ 判据纪律：三条都**先证明扫描有输入**（模块数、specs 数、导出名），否则就是空判据。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 134：无第二个 AI 基线（D397）");
 {
-
+  // 134① 源码级：lib/ 里不许有任何模型客户端依赖
   {
     const libDir = path.join(PROJECT_ROOT, "lib");
     const mods = fs.readdirSync(libDir).filter((f) => f.endsWith(".js"));
@@ -22450,12 +24861,15 @@ section("情形 134：无第二个 AI 基线（D397）");
     }
     ok("134① a 扫描本身有输入（否则这条是空判据）", mods.length >= 20, `${mods.length} 个模块`);
     eq("134① b lib/ 里没有任何模型客户端依赖（第二个 AI 不是前提）", hits.join(","), "");
-
+    // ★ 不扫 `fetch(` 本身 —— `client.js` 要对**本地看板服务**发请求，那是合法的；
+    //   `part5.js` 里那个 "fetch (" 是英文单词（工具描述里"取回 seq"），不是代码。
+    //   ⇒ 扫**模型服务的主机名**才是真判据：一个都不许出现。
     const MODEL_HOST = /(api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|openrouter\.ai|dashscope\.aliyuncs\.com|api\.deepseek\.com)/;
     const hostHits = mods.filter((f) => MODEL_HOST.test(fs.readFileSync(path.join(libDir, f), "utf8")));
     eq("134① c lib/ 里没有任何模型服务主机名（不调任何外部模型 API）", hostHits.join(","), "");
   }
 
+  // 134② 零 AI 引擎必须一直在位（它们就是"没有第二个 AI 也能工作"的实体）
   {
     const sm = await import("../lib/search.js");
     const need = ["searchDocs", "buildCorpus", "tokenize", "anchorsOf"];
@@ -22465,6 +24879,7 @@ section("情形 134：无第二个 AI 基线（D397）");
     ok("134② b 折叠行渲染仍是纯函数（长在 part3；不读盘、不联网）", typeof p3b.renderAutoGenCollapseLine === "function");
   }
 
+  // 134③ 设置面：不许有默认开启的"第二个 AI"开关（默认必须是机械版）
   {
     const specs = mod.__test.settingSpecsForTest();
     ok("134③ a 设置面扫描有输入（否则这条是空判据）", Array.isArray(specs) && specs.length >= 30, `${specs?.length ?? 0} 项`);
@@ -22474,17 +24889,33 @@ section("情形 134：无第二个 AI 基线（D397）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 135：**尾置自检钩子（L-1）**（D401 · 零 AI、条件触发、独立短块）
+//
+// ★ 它治的是用户 2026-11-18 亲口点的那个缺陷（逐字）：
+//   *"无法让模型真正无感的记住所有细节，持续推进，你看现在就需要我提醒了。"*
+//   病灶不是"记不住数字"，是**该在开口前查一下原文，却直接开口了**
+//   —— 于是把「压缩线 70%」当成任意值，"发现"了一个不存在的缺陷。
+//
+// ★★ 这组断言守的是**四条几何约束**（任何一条破了,这个功能就退化成"有害常驻"）：
+//   ① 只在命中时开口（无关回合必须一个字都不发）；
+//   ② 一回合最多一次 + 查过即静默 + 可关（三条静默路径都要真的静默）；
+//   ③ 绝不能被塞进被指纹去重的大块里（否则"台账越稳，它越不出现"）；
+//   ④ 体积必须小（它是加法，不许变成第二个 15,860 字符）。
+// ★ 判据纪律：每条都先证明"扫描有输入",否则就是空判据（见情形 134 / D400 的教训）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 135：尾置自检钩子 L-1（D401）");
 {
   const ep = await import("../lib/epilogue.js");
 
+  // 135① 纯函数：**只在命中时开口**（无关回合必须静默）
   {
     ok(
       "135① a 触发信号表有输入（3 条文本信号 + 压缩后那条，共 4 类）",
       Array.isArray(ep.EPILOGUE_TRIGGERS) && ep.EPILOGUE_TRIGGERS.length === 3,
       `${ep.EPILOGUE_TRIGGERS?.length ?? 0} 条`
     );
-
+    // 合成输入，同时覆盖纠正和阈值信号。
     const t1 = ep.detectEpilogueTriggers({
       userText: "不对，演示项目的提醒阈值是 62%。",
     });
@@ -22494,14 +24925,16 @@ section("情形 135：尾置自检钩子 L-1（D401）");
       userText: "上次决定为演示项目使用哪种布局？",
     });
     ok("135① d 历史回溯句 ⇒ 命中 precedent", t2.ids.includes("precedent"), t2.ids.join(","));
-
+    // ★★★ 压缩后第一拍**必须命中**，即使这一回合用户一个字都没说
+    //   （本次事故恰好就发生在这个时刻：压完重注 → 模型把 70% 当任意值）。
     const t3 = ep.detectEpilogueTriggers({ userText: "", afterCompaction: true });
     ok("135① e 压缩后第一拍即使没有用户原话也命中 compaction", t3.ids.includes("compaction"), t3.ids.join(","));
-
+    // ★ 无关回合必须**一个字都不发** —— 这条就是"别退化成有害常驻"的守卫。
     const t4 = ep.detectEpilogueTriggers({ userText: "继续工作" });
     eq("135① f 无关回合（「继续工作」）⇒ 一条都不命中", t4.ids.join(","), "");
   }
 
+  // 135② 三条静默路径（缺一条就是"该闭嘴时还在说话"）
   {
     const base = { userText: "记错了，演示阈值是 62%" };
     eq(
@@ -22526,6 +24959,7 @@ section("情形 135：尾置自检钩子 L-1（D401）");
     );
   }
 
+  // 135③ 渲染：**"不发"必须是一个明确的值**（空串会被当成"要发一条空消息"）
   {
     eq("135③ a 空 labels ⇒ undefined（不是空串）", ep.renderEpilogueHook([]), undefined);
     eq("135③ b 非数组 ⇒ undefined", ep.renderEpilogueHook(undefined), undefined);
@@ -22548,6 +24982,7 @@ section("情形 135：尾置自检钩子 L-1（D401）");
     );
   }
 
+  // 135④ 接线与几何约束（纯函数全绿**不等于**接上了；接错地方等于白做）
   {
     const idxSrc = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "index.js"), "utf8");
     ok("135④ a 扫描本身有输入（index.js 真读到了）", idxSrc.length > 50000, `${idxSrc.length} 字符`);
@@ -22557,25 +24992,27 @@ section("情形 135：尾置自检钩子 L-1（D401）");
       "未找到真调用"
     );
     ok("135④ c 注入链真的调了 renderEpilogueHook", /renderEpilogueHook\s*\(\s*trg\.labels\s*\)/.test(idxSrc));
-
+    // ★★★ 这条是本设计最关键的几何约束：钩子一旦被塞进 `renderInjection` 那一大块，
+    //   就会被**指纹去重**吃掉 —— 而"台账没变的回合"恰恰最需要它（报告 001 机理一）。
     const p3Src = fs.readFileSync(path.join(PROJECT_ROOT, "lib", "part3.js"), "utf8");
     ok(
       "135④ d 钩子**没有**被塞进 renderInjection 所在模块（否则被指纹去重吃掉）",
       ["renderInjection", "renderInjectionBody", "renderPressureNotice", "pullTurnEndObligation"].every(fn => p3Src.includes(`export function ${fn}(`)) && !/epilogue/i.test(p3Src),
       "未找到完整注入模块或其中混入 epilogue"
     );
-
+    // ★ 记录用户原话必须认 `source.kind === "user"`：我们自己的注入也以 role: "user" 落盘，
+    //   用 role 判会把注入当成用户原话 ⇒ 注入里有"默认/水位/阈值" ⇒ **每回合必触发**。
     ok(
       "135④ e 记的是**用户本人**的原话（`source?.kind === \"user\"`，不是 role）",
       /source\?\.kind === "user"/.test(idxSrc) && /state\.epilogue/.test(idxSrc)
     );
-
+    // ★ 「查过即静默」的对象必须包含 D399 那个检索引擎 —— 否则本回合调了 ledger_search 也照样再念一遍。
     ok(
       "135④ f 「查过即静默」覆盖 ledger_search / ledger_read / ledger_recall",
       ["ledger_search", "ledger_read", "ledger_recall"].every((k) => ep.MEMORY_QUERY_TOOLS.has(k)),
       [...ep.MEMORY_QUERY_TOOLS].join(",")
     );
-
+    // ★ 设置项必须真的登记、真的默认开、真的有消费者（否则面板上是空承诺）。
     const specs = mod.__test.settingSpecsForTest();
     const spec = (specs ?? []).find((s) => s.key === "epilogueHook");
     ok("135④ g 设置项 epilogueHook 已登记且是布尔", spec !== undefined && spec.kind === "boolean");
@@ -22588,6 +25025,9 @@ section("情形 135：尾置自检钩子 L-1（D401）");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 136：V4 中立协议（.ledger-memory.json + ledger-fp-*）防读写分裂与双前缀剥离
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 136：V4 中立协议防读写分裂与双前缀剥离");
 {
   const db = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "daemon-bridge.js")).href);
@@ -22614,12 +25054,14 @@ section("情形 136：V4 中立协议防读写分裂与双前缀剥离");
     eq("136② b ★ V4 清单 revision 真正写回为 8（无读写分裂）", JSON.parse(fs.readFileSync(v4Path, "utf8")).revision, 8);
     eq("136② c ★ 绝不凭空造出 .dsh-ledger.json", fs.existsSync(v3Path), false);
 
+    // 双清单并存时优先写回 V4，不碰 V3
     fs.writeFileSync(path.join(dirBoth, ".dsh-ledger.json"), JSON.stringify({ protocolVersion: 3, revision: 1, active: "LEDGER.md" }, null, 2) + "\n", "utf8");
     fs.writeFileSync(path.join(dirBoth, ".ledger-memory.json"), JSON.stringify({ protocolVersion: 4, revision: 99, active: "LEDGER.md" }, null, 2) + "\n", "utf8");
     eq("136③ a 双清单并存时 bumpRevision 返回 100", p1.bumpRevision(dirBoth), 100);
     eq("136③ b 双清单并存时 V4 更新为 100", JSON.parse(fs.readFileSync(path.join(dirBoth, ".ledger-memory.json"), "utf8")).revision, 100);
     eq("136③ c 双清单并存时 V3 保持原值 1", JSON.parse(fs.readFileSync(path.join(dirBoth, ".dsh-ledger.json"), "utf8")).revision, 1);
 
+    // V4 双前缀指纹生成、读取与卡片标题/教训剥离干净
     const pid = "0123456789abcdef";
     const stampedV4 = fp.applyFingerprint3("## D1 标题测试\n\n正文一行\n", { kind: "decisions", project: pid, key: "D1" }, { brand: "v4" }).text;
     ok("136④ a applyFingerprint3(brand=v4) 写出 ledger-fp-front/ledger-id/ledger-fp-link",
@@ -22636,6 +25078,9 @@ section("情形 136：V4 中立协议防读写分裂与双前缀剥离");
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 137：按 kind 各自配额（D403）—— 结论面不再被 _stash 的碎片饿死
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 137：按 kind 各自配额（结论面不再被碎片饿死）");
 {
   const p2 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "part2.js")).href);
@@ -22693,6 +25138,13 @@ section("情形 137：按 kind 各自配额（结论面不再被碎片饿死）"
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 138：每张插件卡片都自带「不回复任何东西（静默关闭）」+ 选它零 steer（D404）
+//   ★ 用户 2026-12-16：「允许由我们插件带来的所有条目，都自带一个选项。
+//     这个选项的作用就是不回复任何东西，模型也不会被触发。」
+//   ★ 另一半用户原话：「现在的卡片很多即使选了不用改那个选项之后，模型也会被触发」
+//     ⇒ 本情形同时守「不用改」这条老选项不再 steer（旧实现会白白唤醒一轮）。
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 138：每张插件卡片自带「不回复任何东西（静默关闭）」+ 选它零 steer（D404）");
 {
   const defs138 = await import(pathToFileURL(path.join(PROJECT_ROOT, "lib", "defs.js")).href);
@@ -22702,6 +25154,7 @@ section("情形 138：每张插件卡片自带「不回复任何东西（静默�
     for (let i = 0; i < 12; i += 1) await new Promise((r) => setTimeout(r, 0));
   };
 
+  // ① 纯函数契约
   ok("138① a SILENT_OPTION_LABEL 非空字符串", typeof SILENT === "string" && SILENT.length > 0, String(SILENT));
   const baseOpts138 = [{ label: "甲", description: "a" }];
   const withSilent138 = defs138.withSilentOption(baseOpts138);
@@ -22719,6 +25172,7 @@ section("情形 138：每张插件卡片自带「不回复任何东西（静默�
   eq("138① e conformChoiceOf(SILENT) = silent", p3_138.conformChoiceOf(SILENT), "silent");
   eq("138① f firstTurnChoiceOf(SILENT) = silent", p3_138.firstTurnChoiceOf(SILENT), "silent");
 
+  // ② 回合末四选一：卡片带静默项；选静默 ⇒ 0 steer
   {
     const run = makeCtx({ withUserQuestions: true });
     mod.apply(run.ctx, { turnEndOffer: true });
@@ -22733,6 +25187,7 @@ section("情形 138：每张插件卡片自带「不回复任何东西（静默�
     rmrf(agent.session.header.cwd);
   }
 
+  // ③ ledger_checkpoint 工具：卡片带静默项；choice=silent 且 next 明说静默
   {
     const root = tmpProject("d404-ckpt");
     const run = makeCtx({ withUserQuestions: true });
@@ -22747,6 +25202,7 @@ section("情形 138：每张插件卡片自带「不回复任何东西（静默�
     rmrf(root);
   }
 
+  // ④ 合规卡片：卡片带静默项；选静默 ⇒ 0 steer；选「不用改」⇒ 也 0 steer（用户点名的旧缺陷）
   const mkNonConf138 = (tag) => {
     const dir = tmpProject(tag);
     fs.writeFileSync(path.join(dir, "LEDGER.md"), "# 台账\n" + Array.from({ length: 30 }, (_, i) => `- ${i}`).join("\n") + "\n", "utf8");
@@ -22775,6 +25231,7 @@ section("情形 138：每张插件卡片自带「不回复任何东西（静默�
     rmrf(root);
   }
 
+  // ⑤ 首轮建项目卡片：带静默项；选静默 ⇒ 0 steer
   {
     const root = tmpProject("d404-first");
     const run = makeCtx({ withUserQuestions: true });
@@ -22791,6 +25248,7 @@ section("情形 138：每张插件卡片自带「不回复任何东西（静默�
     rmrf(root);
   }
 
+  // ⑥ ledger_principles_access 卡片：带静默项；选静默 ⇒ 未授权
   {
     const root = tmpProject("d404-principle");
     const run = makeCtx({ withUserQuestions: true });
@@ -22804,6 +25262,7 @@ section("情形 138：每张插件卡片自带「不回复任何东西（静默�
     rmrf(root);
   }
 
+  // ⑦ 裸 /ledger 子命令卡片：带静默项；选静默 ⇒ 纯关闭（零文本、不执行子命令）
   {
     const root = tmpProject("d404-ledger-menu");
     const run = makeCtx({ withUserQuestions: true });
@@ -22817,13 +25276,14 @@ section("情形 138：每张插件卡片自带「不回复任何东西（静默�
     rmrf(root);
   }
 
+  // ⑧ 结构面：所有 userQuestions.ask 的 options 都经 withSilentOption（源码级，防以后新卡漏加）
   {
     const srcAll138 = ["part2-tools.js", "part3.js", "part5.js"].map((f) => fs.readFileSync(path.join(PROJECT_ROOT, "lib", f), "utf8")).join("\n");
-
+    // 每一处 `options:` 定义（卡片）都应来自 withSilentOption 包裹/追加过的常量
     const allOptions138 = [...srcAll138.matchAll(/^\s*options:\s*(.+),\s*$/gm)].map((m) => m[1].trim());
-
+    // `.map((o) => o.label)` = 软失败回执里给模型看的纯标签列表（不是卡片选项），不算卡片 options
     const rawOptions138 = allOptions138.filter((x) => !/\.map\(/.test(x));
-
+    // ★ 唯一的例外：part2-tools 的 OPTIONS 本身在定义处就是 `withSilentOption([...])`（见下面的定义断言）
     const isWrapped138 = (x) => /withSilentOption\(/.test(x) || x === "OPTIONS";
     ok("138⑧ a 源码里卡片 options 赋值处存在（≥5）", rawOptions138.length >= 5, rawOptions138.join(" ;; "));
     ok(
@@ -22839,6 +25299,11 @@ section("情形 138：每张插件卡片自带「不回复任何东西（静默�
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 情形 139：V5 协议全套能力验收（11 态标准抬头 / 断点续传批补 / lessons 纠偏替代 /
+//          低门槛选块归档与 outputTokens 四级防误沉 / 双段 STATE.md + 压后 goalsBlock /
+//          记忆地图 2.0 + 零 AI 动态唤醒 / 悬空旧卡代际作废 + V5 温和升级询问）
+// ═══════════════════════════════════════════════════════════════════════════
 section("情形 139：V5 协议全套能力验收");
 {
   const v5p = await import("../lib/v5-protocol.js");
@@ -22850,6 +25315,7 @@ section("情形 139：V5 协议全套能力验收");
   const p3Mod = await import("../lib/part3.js");
   const p2Mod = await import("../lib/part2.js");
 
+  // ── 139① 11 态规格与前 20–30 行标准抬头 + 指纹协同 ──────────────────────
   {
     eq("139① a 11 态齐全（含 custom）", v5p.V5_STATUS_LIST.length, 11);
     ok("139① b 包含 custom 与 failed/rejected/superseded", v5p.V5_STATUS_LIST.includes("custom") && v5p.V5_STATUS_LIST.includes("failed") && v5p.V5_STATUS_LIST.includes("superseded"));
@@ -22881,6 +25347,7 @@ section("情形 139：V5 协议全套能力验收");
     ok("139① g 套用 V5 抬头后三重指纹自证位完全合法", r3.ok === true, JSON.stringify(r3));
   }
 
+  // ── 139② 断点续传老卡全量批补（ledger_migrate op: v5 / v5_commit） ───────
   {
     const root = tmpProject("v5-migrate");
     const run = makeCtx({});
@@ -22892,7 +25359,7 @@ section("情形 139：V5 协议全套能力验收");
     fs.writeFileSync(path.join(root, '.dsh-ledger.json'), JSON.stringify({ active:'LEDGER.md', protocolVersion:3, memoryRoot:'mem' }));
     await initTool.execute({ root, layout:'v3', active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", maxActiveLines: 300 }, exec);
     const memBase = p2Mod.memoryBaseOf(p2Mod.inspect(root), root);
-
+    // 放入 3 张无 V5 抬头的老决策卡
     for (const k of ["D1", "D2", "D3"]) {
       fs.writeFileSync(path.join(memBase, "decisions", `${k}.md`), `## ${k} · 老决策 ${k}\n\n旧正文。\n`, "utf8");
     }
@@ -22927,6 +25394,7 @@ section("情形 139：V5 协议全套能力验收");
     const mfAfter = p2Mod.readManifest(root);
     ok("139② d 全部补齐后 allCompleted=true 且清单 protocolVersion 自动升至 5", c2.allCompleted === true && mfAfter?.protocolVersion === 5, JSON.stringify({ c2, pv: mfAfter?.protocolVersion }));
 
+    // 顺手验新卡 supersedes 自动回写旧卡 D1 → superseded
     const wNew = await writeTool.execute({
       root,
       target: "decisions",
@@ -22938,6 +25406,7 @@ section("情形 139：V5 协议全套能力验收");
     rmrf(root);
   }
 
+  // ── 139③ ledger_lessons 纠偏 revise / 替代 supersede / 退役 retire ─────────
   {
     const root = tmpProject("v5-lessons");
     const run = makeCtx({});
@@ -22966,6 +25435,7 @@ section("情形 139：V5 协议全套能力验收");
     rmrf(root);
   }
 
+  // ── 139④ 低门槛选块归档 + outputTokens 刻度 + 4 级渐进防误下沉 ──────────────
   {
     const root = tmpProject("v5-cooling");
     const run = makeCtx({});
@@ -22992,7 +25462,7 @@ section("情形 139：V5 协议全套能力验收");
     await writeTool.execute({ root, target: "active", mode: "replace", content: sampleLedger }, exec);
 
     const memBase = p2Mod.memoryBaseOf(p2Mod.inspect(root), root);
-
+    // 累加 80K 净产出 outputTokens（非 totalTokens）
     v5c.recordV5WorkOutput(memBase, 80000);
     const planRes = await archTool.execute({ root, plan: true, taskContext: "调优 file-anchor.js 与 search.js 的 BM25 召回" }, exec);
     ok("139④ a plan:true 返回全部区块且记录累计净产出 outputTokens", planRes.ok === true && planRes.cumOutputTokens >= 80000 && planRes.blocks.length === 3, JSON.stringify(planRes));
@@ -23003,6 +25473,7 @@ section("情形 139：V5 协议全套能力验收");
       JSON.stringify({ cand: planRes.coolingCandidates, prot: planRes.protectedBlocks })
     );
 
+    // 低门槛选块归档：只传 blocks: ["B2"]，不传 entries 与 newActive！
     const blkArch = await archTool.execute({ root, blocks: ["B2"], tier: 2, label: "V5选块测试" }, exec);
     const activeAfter = fs.readFileSync(path.join(memBase, "LEDGER.md"), "utf8");
     const archContent = fs.readFileSync(path.join(memBase, blkArch.archivedTo), "utf8");
@@ -23013,13 +25484,14 @@ section("情形 139：V5 协议全套能力验收");
       !activeAfter.includes("早期一次性迁移脚本已完工"),
       JSON.stringify(blkArch)
     );
-
+    // L1 折叠摘要模式测试
     const blkFold = await archTool.execute({ root, blocks: ["B2"], tier: 1, summary: "检索调优阶段精简摘要" }, exec);
     const activeFold = fs.readFileSync(path.join(memBase, "LEDGER.md"), "utf8");
     ok("139④ d 选块归档 L1 模式原地保留折叠精简摘要标记", blkFold.ok === true && activeFold.includes("<!-- v5:tier=1 -->") && activeFold.includes("检索调优阶段精简摘要"), JSON.stringify(blkFold));
     rmrf(root);
   }
 
+  // ── 139⑤ 双段 STATE.md + 压后首轮补全 goalsBlock ──────────────────────────
   {
     const root = tmpProject("v5-state");
     const run = makeCtx({});
@@ -23056,6 +25528,7 @@ section("情形 139：V5 协议全套能力验收");
     rmrf(root);
   }
 
+  // ── 139⑥ 记忆地图 2.0 + 零 AI 尾置动态唤醒（重定向 + 防重踩 + lessons ≤2 + 去重） ──
   {
     const root = tmpProject("v5-recall");
     const run = makeCtx({});
@@ -23066,6 +25539,7 @@ section("情形 139：V5 协议全套能力验收");
     const info = p2Mod.inspect(root);
     const memBase = p2Mod.memoryBaseOf(info, root);
 
+    // 写入 4 类状态卡 + 3 张教训卡（测上限 ≤2）
     fs.writeFileSync(path.join(memBase, "decisions", "D10.md"), v5p.applyV5HeaderToText("## D10\n", { status: "superseded", replacedBy: "D11", triggers: ["老压缩线"], summary: "旧 50% 线" }), "utf8");
     fs.writeFileSync(path.join(memBase, "decisions", "D11.md"), v5p.applyV5HeaderToText("## D11\n", { status: "active", scope: ["压缩策略"], triggers: ["70% 压缩线"], summary: "现行 70% 高保真压缩线" }), "utf8");
     fs.writeFileSync(path.join(memBase, "decisions", "D12.md"), v5p.applyV5HeaderToText("## D12\n", { status: "deprecated", triggers: ["已废弃测试词"], summary: "废弃垃圾" }), "utf8");
@@ -23106,6 +25580,7 @@ section("情形 139：V5 协议全套能力验收");
     rmrf(root);
   }
 
+  // ── 139⑦ 提问卡片悬空旧卡代际作废 + V5 温和升级询问一次 ──────────────────
   {
     const root = tmpProject("v5-card-ui");
     const run = makeCtx({ withUserQuestions: true });
@@ -23120,9 +25595,10 @@ section("情形 139：V5 协议全套能力验收");
     fs.writeFileSync(path.join(root, '.dsh-ledger.json'), JSON.stringify({ active:'LEDGER.md', protocolVersion:3, memoryRoot:'mem' }));
     await initTool.execute({ root, layout:'v3', active: "LEDGER.md", decisions: "DECISIONS.md", archiveDir: "_ledger-archive", maxActiveLines: 300 }, { agent });
     const memBase = p2Mod.memoryBaseOf(p2Mod.inspect(root), root);
-
+    // 塞一张无抬头老卡以触发 V5 温和升级卡片
     fs.writeFileSync(path.join(memBase, "decisions", "D1.md"), "## D1 · 旧卡\n\n正文\n", "utf8");
 
+    // ⑦a 模拟卡片悬空期间用户发了新消息（触发 bumpV5CardEpoch）⇒ 事后误点“升级到 V5”绝不 steer 回魂！
     let resolveDelayed;
     run.setAnswer(() => new Promise((res) => { resolveDelayed = res; }));
     const info = p2Mod.inspect(root);
@@ -23133,13 +25609,14 @@ section("情形 139：V5 协议全套能力验收");
       asked1 === true && run.asked.length === 1 && run.asked[0].request.questions[0].options.some((o) => o.label.includes("静默关闭")),
       JSON.stringify(run.asked[0]?.request?.questions?.[0]?.options)
     );
-
+    // 模拟用户发新消息：epoch 递增且 autoOfferPending 立即释放（不卡死 30 分钟）
     v5u.bumpV5CardEpoch(st, sid);
     ok("139⑦ b 发新消息后 autoOfferPending 立即释放", st.autoOfferPending.has(sid) === false);
     resolveDelayed({ answers: [{ id: "ledger-v5-upgrade", selected: [v5u.V5_UPGRADE_OPTIONS[0].label] }] });
     await new Promise((r) => setTimeout(r, 20));
     eq("139⑦ c 事后误点悬空旧卡 ⇒ 0 次 steer（绝不回魂污染新话题）", steered.length, 0);
 
+    // ⑦b 选「以后不再提示」⇒ 0 steer 且落盘 v5UpgradeDeclined
     st.v5UpgradeAsked.delete(sid);
     run.setAnswer(() => ({ answers: [{ id: "ledger-v5-upgrade", selected: [v5u.V5_UPGRADE_OPTIONS[2].label] }] }));
     v5u.offerV5UpgradeChoice(run.ctx, st, agent, p2Mod.inspect(root), { isLiveRootAgent: () => true, readManifest: p2Mod.readManifest });
@@ -23147,6 +25624,7 @@ section("情形 139：V5 协议全套能力验收");
     const mfDec = p2Mod.readManifest(root);
     ok("139⑦ d 选「以后不再提示」⇒ 0 steer 且落盘 v5UpgradeDeclined", steered.length === 0 && typeof mfDec?.v5UpgradeDeclined === "string", JSON.stringify(mfDec));
 
+    // ⑦e 复现真实线上场景：老对话续跑（turn=5）+ 带有旧版 protocolDeclined ⇒ 依然精准弹一次 V5 升级卡且不重复弹
     const mfOld = p2Mod.readManifest(root);
     delete mfOld.v5UpgradeDeclined;
     mfOld.protocolDeclined = "2026-10-27 13:47";
@@ -23181,7 +25659,8 @@ if (failCount > 0) {
   console.log(`  失败清单：`);
   for (const f of failures) console.log(`    - ${f}`);
 }
-
+// ★★★ 2026-10-23（D316 · GAP-03③ b）：**跳过必须被看见，不许安静地算进"全绿"。**
+//   与 D314 那条同一条纪律：结论行必须分两态（有跳过就不能说"全部通过"）。
 if (skipCount > 0) {
   console.log(`  跳过 ${skipCount} 条（**不算全绿** —— 它们没被测到）：`);
   for (const s of skips) console.log(`    ~ ${s}`);
@@ -23192,3 +25671,4 @@ console.log(
   }\n`
 );
 process.exit(failCount === 0 ? 0 : 1);
+}

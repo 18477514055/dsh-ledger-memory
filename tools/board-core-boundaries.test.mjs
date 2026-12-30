@@ -1,3 +1,4 @@
+// Legacy tool regression boundaries. Fixtures and fault injection are confined to one temp home.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";

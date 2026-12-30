@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-
+// Explicitly selected historical session only. Read-only; no files are written.
+// No fixed home or user identity. Pass --through-seq to freeze a historical window.
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { createHash } from 'node:crypto';

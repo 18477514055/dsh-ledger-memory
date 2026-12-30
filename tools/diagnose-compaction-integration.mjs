@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-
+// Offline diagnosis only: imports production functions, never edits production source.
+// Fixtures and DSH_HOME are isolated under one fresh temporary directory.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,6 +33,7 @@ check('gate: ready without phase can compact', gate({ ...params, gapsOk: true })
 check('CONTRACT owed + completed obligations must advance', gate({ ...params, phase: 'owed', gapsOk: true }).act === 'compact');
 check('gate: owed + missing obligations waits', gate({ ...params, phase: 'owed', gapsOk: false }).act === 'wait');
 
+// Drive the actual state machine across steps, rather than testing unrelated static states.
 const st = newState();
 st.turnObligation.set(sid, { wrote: false, triaged: false });
 let calls = 0;
@@ -42,6 +44,7 @@ st.turnObligation.set(sid, ready());
 const second = await runMidTurnCompact(ctx, st, agent, deps);
 check('CONTRACT flow: completed obligations invoke runner without new user input', calls === 1 && second.compacted === true, JSON.stringify({ calls, second, phase: st.turnCompact.get(sid)?.phase }));
 
+// The budget-exhausted route currently bypasses the missing-obligation check.
 configure({ turnEndPull: 0, hardMaintenanceGate: true });
 const bypass = newState();
 bypass.turnObligation.set(sid, { wrote: false, triaged: false });
@@ -49,6 +52,7 @@ let bypassCalls = 0;
 const bypassResult = await runMidTurnCompact(ctx, bypass, agent, { ...deps, runTurnCompact: async () => { bypassCalls++; return { compacted: true }; } });
 check('CONTRACT missing obligations + exhausted pull budget must not silently compact', bypassCalls === 0, JSON.stringify({ bypassCalls, bypassResult }));
 
+// autoCompact and highFidelityCompact switches are not consulted by this entry.
 for (const patch of [{ autoCompact: false }, { highFidelityCompact: false }]) {
   configure(patch);
   const s = newState(); s.turnObligation.set(sid, ready());
@@ -57,6 +61,7 @@ for (const patch of [{ autoCompact: false }, { highFidelityCompact: false }]) {
   check('CONTRACT automatic master switch respected ' + JSON.stringify(patch), n === 0, JSON.stringify({ calls: n, out }));
 }
 
+// Await sequencing works in the reachable ready path (fake runner, not a live LLM).
 configure();
 const waitState = newState(); waitState.turnObligation.set(sid, ready());
 let resolveRunner, finished = false;
@@ -67,6 +72,7 @@ resolveRunner({ compacted: true });
 const waited = await pending;
 check('flow: resumes after runner completes', finished && waited.compacted === true && waitState.turnCompact.get(sid)?.phase === 'done');
 
+// Real runner boundary, with a fake service: range selection and result classification.
 const events = [
   { type: 'system/message', seq: 1, data: {} },
   { type: 'user/message', seq: 2, data: {} },
@@ -88,6 +94,7 @@ check('runner: real range selection reaches fake compactRegion', regionCalls ===
 check('observation: runner success flag is not a measured reduction verdict', result.compacted === true && result.after === result.before, JSON.stringify(result));
 console.log('LIMITATION zero-change service above is synthetic; it does not prove the real kernel can return that result.');
 
+// An attempt result is not emitted immediately: reason only appears on a later gate pass.
 configure();
 const failedState = newState(); failedState.turnObligation.set(sid, ready());
 const logStart = logs.length;
@@ -98,6 +105,7 @@ check('observation: failure reason does appear on the next gate pass', logs.slic
 const notice = renderPressureNotice({ projectRoot: root, activeRel: 'LEDGER.md' }, { ratio: 0.75, total: 750, window: 1000 }, 0.7);
 check('CONTRACT mid-turn mode must not instruct the model to await turn end', !notice.includes('本回合结束之后'));
 
+// Aggregate both existing diagnostic locations, no session files are read by this tool.
 const logRows = [];
 for (const rel of ['.dsh-ledger-midturn.log', path.join(`${path.basename(ROOT)}-ledger-memory`, '.dsh-ledger-midturn.log')]) {
   const p = path.join(ROOT, rel);

@@ -1,3 +1,4 @@
+// Entirely isolated process homes; exercise the actual 25 DSH registrations.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

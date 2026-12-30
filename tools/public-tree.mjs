@@ -1,5 +1,12 @@
 #!/usr/bin/env node
-
+// 公开树守卫：把「哪些文件能进公开仓库」从人工记忆变成清单 + 判据。
+//
+//   node tools/public-tree.mjs --check            # 按本地 HEAD 算「将公开 / 被挡下」
+//   node tools/public-tree.mjs --check <ref>      # 指定提交
+//   node tools/public-tree.mjs --verify [<ref>]   # 与 origin/main 对比：会新增什么、会删掉什么
+//
+// ★ 判据只来自 .publicallow.json，不在这里硬编码任何路径或正则。
+// ★ 只读：不改工作区、不碰远端。
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,13 +20,14 @@ const GIT =
 const git = (...a) =>
   execFileSync(GIT, a, { cwd: repo, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
 
+// ── glob：只实现清单真正用到的两种通配 ────────────────────────────────
 function toRe(glob) {
   let s = "";
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i];
     if (c === "*") {
       if (glob[i + 1] === "*") {
-
+        // `**/` 吃掉任意层目录（含零层）；`**` 结尾 = 任意尾巴
         if (glob[i + 2] === "/") {
           s += "(?:.*/)?";
           i += 2;
@@ -55,9 +63,10 @@ const patterns = (M.content?.denyPatterns ?? []).map((p) => ({
 const args = process.argv.slice(2);
 const mode = args.find((a) => a.startsWith("--")) ?? "--check";
 const rest = args.filter((a) => !a.startsWith("--"));
-
+// ★ --build 的第一个位置参数是目标目录，不是 ref（否则 ref 会被当成路径 ⇒ git 报 not a valid object name）
 const ref = mode === "--build" ? (rest[1] ?? "HEAD") : (rest[0] ?? "HEAD");
 
+// ── 1. 候选文件（只看被跟踪的 ⇒ 未跟踪的本来就推不上去）───────────────
 const all = git("ls-tree", "-r", ref, "--name-only", "-z").split("\0").filter(Boolean);
 
 const rows = [];
@@ -70,14 +79,16 @@ const inScope = rows.filter((r) => r.included && !r.denied);
 const outside = rows.filter((r) => !r.included);
 const deniedByRule = rows.filter((r) => r.denied);
 
-const hitMap = new Map();
+// ── 2. 内容判据（一次 git grep / 每条规则，比逐文件 read 快两个数量级）──
+const hitMap = new Map(); // path -> [{id, severity, why}]
 for (const p of patterns) {
   let out = "";
   try {
-
+    // ★ 必须用 -e 传模式：有些模式以 "-" 开头（如条目正文的 "- [xxxx] **"），
+    //   直接跟在 -E 后面会被 git 当成命令行开关（本机实测报 unknown switch）。
     out = git("grep", "-l", "-I", "-E", "-e", p.re, ref, "--", ".");
   } catch (e) {
-    if (e.status !== 1) throw e;
+    if (e.status !== 1) throw e; // 1 = 没有命中，不是错
   }
   for (const line of out.split(/\r?\n/).filter(Boolean)) {
     const file = line.startsWith(`${ref}:`) ? line.slice(ref.length + 1) : line;
@@ -90,7 +101,8 @@ const blocked = [];
 const warned = [];
 const exempt = [];
 const pub = [];
-
+// ★ 默认拒绝：命中内容判据就算脏；只有**显式登记过理由**的例外才放行。
+//   例外的存在本身就是风险，所以报告里单独列出来，让它没法悄悄变多。
 const exemptWhy = new Map((M.content?.exceptions ?? []).map((e) => [e.path, e.why ?? ""]));
 for (const r of inScope) {
   const hits = hitMap.get(r.path) ?? [];
@@ -104,6 +116,10 @@ for (const r of inScope) {
   }
 }
 
+// ── 4b. --guard <ref>：这是 pre-push 用的闸门 ─────────────────────────
+// 它不问“白名单”，只问一件更硬的事：**这棵树里有没有带条目前缀的文件**（例外除外）。
+// 因为白名单决定“应该有什么”，而泄露是“已经有什么” —— 已经混进去的脏文件，白名单拦不住。
+// ★ 放在报告之前 ⇒ hook 里只看到一行结论，不被判定表刷屏。
 if (mode === "--guard") {
   const guardRef = rest[0] ?? "HEAD";
   const gHits = hitsFor(guardRef);
@@ -123,6 +139,7 @@ if (mode === "--guard") {
   process.exit(0);
 }
 
+// 按任意 ref 重扫（★ 不能用默认 ref 的结果去判另一棵树：那两棵树的文件集可能不同）
 function hitsFor(r) {
   if (r === ref) return hitMap;
   const m = new Map();
@@ -151,6 +168,7 @@ const show = (arr, label, n = 15) => {
   if (arr.length > n) console.log(`  …另有 ${arr.length - n} 个`);
 };
 
+// ── 3. 报告 ───────────────────────────────────────────────────────────
 console.log(`=== 公开树判定（ref=${ref}）===`);
 console.log(`  被跟踪总数        ${all.length}`);
 console.log(`  白名单外（跳过）  ${outside.length}`);
@@ -185,6 +203,7 @@ if (mode === "--verify") {
   }
 }
 
+// ── 4. --build：按清单真正铺出一棵公开树（只读仓库，只写目标目录）─────
 if (mode === "--build") {
   const dest = rest[0];
   const buildRef = rest[1] ?? ref;
@@ -204,7 +223,7 @@ if (mode === "--build") {
     console.error(`内部不一致：判定 ${pub.length} 个，取到 blob ${want.length} 个`);
     process.exit(1);
   }
-
+  // 一次 cat-file --batch 读全部 blob：比逐个 git show 快两个数量级
   const r = spawnSync(GIT, ["cat-file", "--batch"], {
     cwd: repo,
     input: want.map((e) => e.sha).join("\n") + "\n",

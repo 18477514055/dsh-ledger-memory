@@ -8,7 +8,7 @@
 
 ## 安装与升级
 
-需要 Node.js **22.19.0 或更高版本**。插件面向 DSH 桌面端和 Web 端，声明的宿主范围为 `>=0.1.2-alpha.2 <0.4.0-0`。范围声明不表示其中每个预发布版均通过实测。插件使用宿主提供的 `@deepseek-ai/cordis`（peer 版本 `^4.0.1`），不要求安装独立的记忆管理器。
+需要 Node.js **22.19.0 或更高版本**。插件面向 DSH 桌面端和 Web 端，声明的宿主范围为 `>=0.1.2-alpha.2 <0.5.0-0`，当前针对官方 **0.4.0-rc.2** 适配。范围声明不表示其中每个预发布版均通过实测。插件使用宿主提供的 `@deepseek-ai/cordis`（peer 版本 `^4.0.1`），不要求安装独立的记忆管理器。
 
 在 DSH 的插件管理界面搜索 `dsh-ledger-memory` 并安装，或使用 DSH 命令：
 
@@ -19,9 +19,9 @@ dsh plugin add dsh-ledger-memory
 **升级已有安装**时，先备份项目清单和记忆目录，再用原来的插件管理方式更新。如果自行维护 DSH 配置档的依赖，请在该配置档的包目录中使用原来的包管理器，以下命令任选其一。不要在业务项目里安装插件来更新宿主。
 
 ```sh
-npm install dsh-ledger-memory@1.10.0
+npm install dsh-ledger-memory@latest
 # 或
-pnpm add dsh-ledger-memory@1.10.0
+pnpm add dsh-ledger-memory@latest
 ```
 
 重新启动对应的 DSH 宿主，在插件列表核对实际加载的版本，再在项目对话中执行 `/ledger status`。若仍加载旧版，先确认修改的是当前配置档，再检查依赖范围、锁文件、所用 registry 和包管理器的发布时间限制。升级插件与迁移旧台账是两件事，**不必为升级而重新初始化项目**。
@@ -45,14 +45,14 @@ pnpm add dsh-ledger-memory@1.10.0
 | `/ledger init`、`/ledger update`、`/ledger archive` | 请求模型初始化、更新进度或整理旧条目 |
 | `/ledger log` | 查看各档日志开关与文件统计；查询具体内容用 `ledger_log` |
 | `/ledger lock`、`/ledger lock off` | 查看或解除当前对话的项目锁；指定子项目时在 `lock` 后加路径 |
-| `/ledger compact`、`/ledger light` | 请求全量压缩，或仅压缩最近一个已结束的回合 |
+| `/ledger compact` | 请求一次全量压缩 |
 | `/ledger mode` | 查看兼容旧清单的模式字段；常规流程统一先分流再压缩 |
 | `/ledger principles` | 查看根本原则；`pending` 列出提案，`approve <id>` 批准，`deny <id>` 否决 |
 | `/ledger handoff` | 请求导出独立交接摘要 |
 
 ### 设置面板
 
-**设置 → 项目台账** 共 **46 项**配置，涵盖压缩、注入、活动日志和跨项目访问等。默认以设置面板为准。切换为“以项目清单为准”后，项目中明确指定的 `mode`、`blockInjection`、`fileAnchor`、`maxActiveLines`、`changeRegisterMax` 和 `logLevels` 优先，其余选项仍由面板控制。
+**设置 → 项目台账** 共 **41 项**配置，涵盖压缩、注入、活动日志和跨项目访问等。默认以设置面板为准。切换为“以项目清单为准”后，项目中明确指定的 `mode`、`blockInjection`、`fileAnchor`、`maxActiveLines`、`changeRegisterMax` 和 `logLevels` 优先，其余选项仍由面板控制。
 
 需要在回合结束时手动决定是否记录或压缩，可开启 `turnEndOffer`。关闭选择卡不等于批准写入。
 
@@ -164,9 +164,11 @@ ledger_write({
 
 ## 上下文压缩机制
 
-插件默认以全量压缩为主。在达到设定的上下文占用比例（默认 70%）后检查触发条件，不保证恰好在该比例压缩。增量压缩提醒默认关闭；开启后仅提醒模型按需操作。`/ledger light` 是单独的手动操作。关闭插件自动压缩不会关闭宿主自身的压缩。
+插件**只支持全量压缩**，不再提供增量或轻量压缩模式。在达到设定的上下文占用比例（默认 70%）后检查触发条件，不保证恰好在该比例压缩。官方 DSH 0.4.0-rc.2 的内核压缩线按 `min(窗口 × 90%, 窗口 − 32768 tokens)` 估算（默认 `thresholdRatio=0.9`、`headroomTokens=32768`）；窗口较小时内核可能先于插件触发压缩。关闭插件自动压缩不会关闭宿主自身的压缩。
 
 启用 `requireFlushBeforeCompact` 和 `hardMaintenanceGate` 时，常规全量压缩会按顺序检查同一项目、同一会话、本轮的三项结果：**有效写入 → L1 小结（启用时）→ 分流**。分流用 `keep` 保留接下来必需的内容，`stash` 保存可稍后回查的材料，`drop` 标识已被取代的内容。保留条数和素材长度均有限制。
+
+普通模式和 PTC 模式使用同一套检查。PTC 可以在一次 `run_code` 中依次等待三项操作，也可以分多次执行。子调用结果和外层程序都需要完成；并发发起、只打印成功文字或跨项目写入不能代替本项目的成功回执。已经发出正式答复后，如果收到补漏提示，先核对已有记录，不要重复追加。最后一次补分流应单独执行，避免与其他工作混在一起。结束回合本身不授予压缩资格。
 
 没有台账时，插件不主动发起常规全量压缩，也不为此催写。回合末 78% 的紧急路径、用户手动执行 `/ledger compact` 和宿主自身的压缩不受上述检查限制。排查触发原因时，可查看插件数据中 `shadowed.json` 对应 `summarySeq` 的 `gateAudit`；旧记录可能没有此字段。
 

@@ -1,3 +1,4 @@
+// Reproducible validation entrypoint: keep full stdout/stderr, report failures without hiding them.
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -17,7 +18,7 @@ const suites = [
   ['kind-mapping',['tools/_probe-d386-board-read.mjs']],
   ['recent-roots',['tools/_probe-d388-follow-recent.mjs']],
   ['persisted-roots',['tools/_probe-d389-board-roots-store.mjs']],
-
+  // ★ 2026-11-21（D402）：看板「归档」标签（只读浏览 + 路径越界守卫）。
   ['archive-view',['tools/_probe-d402-archive.mjs']],
   ['v5-regression',['--test', ...['archive','edit','events','legacy','migration','search','state'].map(name => `tools/v5-${name}.test.mjs`)]],
   ['selftest',['tools/selftest.mjs']],

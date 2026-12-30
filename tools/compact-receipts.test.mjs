@@ -1,3 +1,5 @@
+// node --test tools/compact-receipts.test.mjs
+// 只模拟宿主：工具、项目解析、落盘、事件跟踪、排队与闸门全部走真实 apply。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -5,13 +7,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+// 项目、插件家、Core 家彼此独立；跨项目写入不能落在受保护的 DSH_HOME 内。
 const sandbox = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'compact-receipts-'));
 process.env.DSH_HOME = path.join(sandbox, 'dsh');
 process.env.DSH_PROFILE = 'test';
 process.env.LEDGER_NO_DAEMON_BRIDGE = '1';
 process.env.LEDGER_MEMORY_HOME = path.join(sandbox, 'core');
 fs.mkdirSync(process.env.DSH_HOME);
-
+// 动态导入失败时 node:test 的 after 未必运行，退出时也必须清理这一份隔离目录。
 process.once('exit', () => fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 3 }));
 const { apply } = await import('../lib/index.js');
 const { readShadowedStore } = await import('../lib/part1.js');
@@ -29,11 +32,16 @@ function project({ ledger = true, logDir = true, projectL1 = true } = {}) {
   return cwd;
 }
 
+// X 是普通只读工具；R 是台账只读工具，不应使回执过期。
 const maintenance = {
   W: ['ledger_write', { target: 'active', mode: 'append', content: '- 保存进展\n' }],
   L: ['ledger_log_write', { title: '本轮摘要' }],
   T: ['ledger_triage', { drop: [{ what: '过时信息' }] }],
   R: ['ledger_status', {}],
+  Q: ['ledger_log', {levels:['L1']}],
+  G: ['grep', {path:'LEDGER.md',pattern:'保存进展'}],
+  X: ['edit', {}],
+  A: ['ledger_triage', {answerDelivered:true,keep:[{what:'已交付'}]}],
   C: ['ledger_compact', { mode: 'full' }],
 };
 
@@ -102,6 +110,55 @@ function host(t, route, opts = {}) {
     log.push(event);
     await fire('session/event', session, event);
   }
+  // PTC dispatches are not top-level tool/call pairs. The transport can log
+  // child results after the next awaited binding has already started.
+  async function program(order, options={}) {
+    const rootCallId=`run${log.length}`;
+    const marked=new WeakSet();let original;
+    const outer={name:'run_code',callId:rootCallId,rootCallId,agent,token:{},arguments:{code:'/* fixture */'},
+      signal:{aborted:!!options.cancelled},concludeTurn(){assert.equal(this,outer);marked.add(this);}};
+    await emit('assistant/message',{message:{role:'assistant',content:[{type:'tool-call',id:rootCallId,name:'run_code',arguments:'{}'},...(options.parallel?[{type:'tool-call',id:'other',name:'edit'}]:[])]}});
+    await emit('tool/call',{name:'run_code',callId:rootCallId,arguments:'{}'});
+    const body=async()=>{
+      const deferred=[];let i=0;
+      for(const token of order){
+        const [name,defaults]=maintenance[token];const args={...defaults,...options.patch?.[token]};
+        const subCallId=`${rootCallId}:ptc:${++i}`;
+        const data={rootCallId,parentCallId:rootCallId,subCallId,name,arguments:args,turn:undefined};
+        if(options.orphan!==token)await emit('tool/ptc-dispatch-start',data);
+        const child={agent,name,arguments:args,callId:subCallId,rootCallId,parent:{token:outer.token},
+          concludeTurn(){conclusions.push('premature-child')}};
+        const tool=tools.get(name);
+        const value=tool?await tool.execute(args,child):{ok:true};
+        if(token==='W' && !args.root)assert.match(fs.readFileSync(path.join(cwd,'LEDGER.md'),'utf8'),/保存进展/);
+        if(token==='L' && value.ok)assert.match(fs.readFileSync(value.path,'utf8'),/本轮摘要/);
+        const isError=options.fail===token;
+        const content=tool?tool.output.render(args,value):[];
+        const settle=async()=>{if(!options.noObserver)for(const fn of hooks.get('tools/result')??[])await fn(child,{isError,value,content});};
+        if(!options.overlap)await settle();
+        const send=async()=>{
+          if(options.overlap)await settle();
+          const evt={...data,isError,content:options.preview?[{type:'text',text:'preview'}]:content};
+          if(options.wrong===token)evt.parentCallId='other';
+          if(options.omit!==token)await emit('tool/ptc-dispatch',evt);
+          if(options.duplicate)await emit('tool/ptc-dispatch',evt);
+        };
+        if(options.delay||options.overlap)deferred.push(send);else await send();
+      }
+      for(const send of deferred)await send();
+      if(options.interrupt)await emit('user/message',{source:{kind:'user'},content:[{type:'text',text:'新问题'}]});
+      original=Object.freeze({isError:!!options.error,value:{logs:[]},content:[]});
+      return original;
+    };
+    const result=await (hooks.get('tools/execute')??[]).reduceRight((next,fn)=>()=>fn(outer,next),body)();
+    // DSH reprojects a wrapper-owned result, not a cached projection. A later
+    // policy rejection discards the execution's terminal signal.
+    const isError=!!options.block||result.isError;
+    if(result!==original && marked.has(outer) && !isError)conclusions.push('parent');
+    const commit=()=>emit('tool/result',{message:{role:'tool',toolCallId:rootCallId,isError,content:[]}});
+    if(options.pending)return commit;
+    await commit();
+  }
   async function invoke(token, { patch = {}, ok = true, callOnly = false, pending = false, extraCalls = [], noConclusion = false } = {}) {
     const [name, defaults] = maintenance[token];
     const args = { ...defaults, ...patch };
@@ -167,7 +224,7 @@ function host(t, route, opts = {}) {
   }
   const lock=async()=>assert.equal((await tools.get('ledger_lock').execute({root:local},{agent})).ok,true);
   const stopping=()=>fire('agent/turn-stopping',{agent,turn});
-  return { cwd:local, agent, commands, steers, step, close, nextTurn, invoke, actions, expectCalls, check, emit, lock, stopping, wakes, conclusions };
+  return { cwd:local, agent, commands, steers, step, close, nextTurn, invoke, actions, expectCalls, check, emit, lock, stopping, wakes, conclusions,program };
 }
 
 const closingHost=t=>host(t,'idle',{hostShape:true,total:46000});
@@ -176,6 +233,71 @@ async function toolAfter(h,name) {
   await h.emit('tool/call',{name,callId:'meta',arguments:'{}'});
   await h.emit('tool/result',{message:{role:'tool',toolCallId:'meta',content:[{type:'text',text:'{}'}],isError:false}});
 }
+for(const route of ['idle','mid']){
+  for(const [label,batches,options,allow] of [
+    ['连续三项',['WLT'],{},true],['跨父批次',['W','L','T'],{},true],['先工作后维护',['XWLT'],{},true],
+    ['仅完整事件',['WLT'],{noObserver:true},true],['只有预览而无确认',['WLT'],{noObserver:true,preview:true},false],
+    ['普通文件搜索仍是新工作',['WLTG'],{},false],
+    ['日志延迟和投影裁剪',['WLT'],{delay:true,preview:true},true],['重复完成事件',['WLT'],{duplicate:true},true],
+    ['父程序失败',['WLT'],{error:true},false],['宿主最终拒绝',['WLT'],{block:true},false],
+    ['未返回父结果',['WLT'],{pending:true},false],['子项执行失败',['WLT'],{fail:'L'},false],
+    ['缺少开始',['WLT'],{orphan:'W'},false],['缺少完成',['WLT'],{omit:'L'},false],['父标识错配',['WLT'],{wrong:'T'},false],
+    ['并发而非顺序',['WLT'],{overlap:true},false],['顺序错误',['WTL'],{},false],
+    ['维护后修改',['WLTX'],{},false],['另起无子调用的程序',['WLT',''],{},false],
+    ['软失败',['WLT'],{patch:{L:{title:''}}},false],['缺少日志',['WT'],{},false],
+  ])test(`PTC ${route}：${label}`,async t=>{
+    const h=host(t,route,{hostShape:true,total:70000});
+    for(const batch of batches)await h.program(batch,options);
+    await h.check(allow);if(allow)assert.deepEqual(h.steers,[]);
+  });
+  test(`PTC ${route}：跨项目写入不能抵扣`,async t=>{
+    const h=host(t,route,{hostShape:true,config:{allowCrossProjectWrite:true}});
+    await h.program('WLT',{patch:{W:{root:project()}}});await h.check(false);
+  });
+  test(`PTC ${route}：混合入口保持次序`,async t=>{
+    const h=host(t,route,{hostShape:true});await h.invoke('W');await h.program('L');await h.invoke('T');await h.check(true);
+  });
+  test(`PTC ${route}：关闭 L1 后仍须写入及分流`,async t=>{
+    const h=host(t,route,{hostShape:true,config:{logLevels:{L1:false}}});await h.program('WT');await h.check(true);
+  });
+  test(`PTC ${route}：下一轮不接受旧父回执`,async t=>{
+    const h=host(t,route,{hostShape:true});const done=await h.program('WLT',{pending:true});await h.nextTurn();await done();await h.check(false);
+  });
+}
+test('PTC：正文前三项已完成，无补漏也无历史欠账',async t=>{
+  const h=closingHost(t);await h.program('WLT');await reply(h);await h.close();
+  assert.deepEqual(h.wakes,[]);assert.equal(owedFor(h.agent.session.id),undefined);
+});
+for(const mode of ['native','ptc'])test(`${mode}：已答后核对台账与 L1 再单独分流，正常结束`,async t=>{
+  const h=closingHost(t);if(mode==='ptc')await h.program('WL');else await h.actions('WL');
+  await reply(h);await h.stopping();assert.equal(h.wakes.length,1);assert.match(h.steers[0],/缺：ledger_triage/);
+  await h.emit('user/message',h.wakes[0]);
+  if(mode==='ptc'){await h.program('RGQ');await h.program('A');}
+  else {await h.invoke('R');await h.emit('assistant/message',{message:{role:'assistant',content:[{type:'tool-call',name:'grep',id:'g'}]}});
+    await h.emit('tool/call',{name:'grep',callId:'g',arguments:JSON.stringify(maintenance.G[1])});
+    await h.emit('tool/result',{message:{role:'tool',toolCallId:'g',isError:false,content:[]}});await h.invoke('Q');await h.invoke('A');}
+  assert.deepEqual(h.conclusions,[mode==='ptc'?'parent':'A']);await h.close();assert.equal(owedFor(h.agent.session.id),undefined);
+});
+for(const [label,batch,opts] of [['插话','A',{interrupt:true}],['并行工具','A',{parallel:true}],['后续编辑','AX',{}],['前置编辑','XA',{}],['父失败','A',{error:true}],['子失败','A',{fail:'A'}],['未标记','T',{}],['未完成','A',{omit:'A'}],['已取消','A',{cancelled:true}],['最终被拒','A',{block:true}],['最后一批混有查询','QA',{}]]){
+  test(`PTC 补漏：${label}不能提前结束`,async t=>{
+    const h=closingHost(t);await h.actions('WL');await reply(h);await h.stopping();await h.emit('user/message',h.wakes[0]);
+    await h.program(batch,opts);assert.deepEqual(h.conclusions,[]);
+  });
+}
+test('PTC：先按本会话短号和时间查证，再单独补分流',async t=>{
+  const h=closingHost(t);await h.program('WL');await reply(h);await h.stopping();await h.emit('user/message',h.wakes[0]);
+  await h.program('RGQ',{patch:{G:{path:'.',pattern:h.agent.session.id.slice(0,4)+'.*20:42.*测试'}}});
+  await h.program('A');await h.close();assert.deepEqual(h.conclusions,['parent']);assert.equal(owedFor(h.agent.session.id),undefined);
+});
+test('PTC：别的项目同名文件搜索不获补漏豁免',async t=>{
+  const h=closingHost(t);await h.program('WL');await reply(h);await h.stopping();await h.emit('user/message',h.wakes[0]);
+  await h.program('RGQ',{patch:{G:{path:'../other/LEDGER.md'}}});await h.program('A');await h.close();
+  assert.deepEqual(h.conclusions,[]);assert.equal(owedFor(h.agent.session.id).audit.write,'stale');
+});
+test('PTC：关闭信号不能代替最终成功回执来压缩',async t=>{
+  const h=host(t,'idle',{hostShape:true});await h.program('WL');await reply(h);await h.stopping();await h.emit('user/message',h.wakes[0]);
+  await h.program('A',{block:true});await h.check(false);assert.deepEqual(h.conclusions,[]);assert.ok(owedFor(h.agent.session.id));
+});
 test('收尾：锁定子项目按容器相对路径执行和认账一致',async t=>{
   const h=host(t,'idle',{hostShape:true,pinned:true,total:46000});await h.lock();
   for(const token of 'WLT')await h.invoke(token,{patch:{root:'child'}});
@@ -269,6 +391,7 @@ for (const route of ['mid', 'idle']) {
     });
   }
 
+  // 当前工具不允许跨项目分流。另模拟旧宿主送达的成功事件，确保事件层也能独立排除。
   test(`${route}: 异项目分流即使收到成功事件也不算本项目回执`, async t => {
     const h = host(t, route);
     await h.actions('WL');
